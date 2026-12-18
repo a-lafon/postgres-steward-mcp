@@ -739,3 +739,27 @@ func waitStats(t *testing.T, c *pgx.Conn, want string) {
 	}
 	t.Fatalf("statistics of public.orders: %q, want %q", got, want)
 }
+
+// Aurora refuses pg_stat_wal_receiver, which only a replica needs: a primary must report its slots without reading
+// it. Revoking the view in a throwaway database makes that one read fail the same way on the fixture.
+func TestReplicationWithoutWalReceiver(t *testing.T) {
+	name := testpg.TempDB(t)
+	exec(t, admin(t, testpg.DSN(testpg.Admin(t), name)), "REVOKE SELECT ON pg_catalog.pg_stat_wal_receiver FROM PUBLIC")
+	exec(t, admin(t, testpg.Admin(t)), "SELECT pg_create_physical_replication_slot('health_receiver_slot')")
+	t.Cleanup(func() {
+		c, err := pgx.Connect(context.Background(), testpg.Admin(t))
+		if err == nil {
+			_, _ = c.Exec(context.Background(), "SELECT pg_drop_replication_slot('health_receiver_slot')")
+			_ = c.Close(context.Background())
+		}
+	})
+	ro := admin(t, testpg.DSN(testpg.RO(t), name))
+	if _, err := ro.Exec(context.Background(), "SELECT * FROM pg_stat_wal_receiver"); err == nil {
+		t.Fatal("pg_stat_wal_receiver still readable: the test would prove nothing")
+	}
+
+	text, isErr := callHealth(t, testpg.DSN(testpg.RO(t), name), str("replication"))
+	if want := "replication  ! inactive slot health_receiver_slot (physical)"; isErr || !hasLine(text, want) {
+		t.Errorf("missing %q (error %v) in:\n%s", want, isErr, text)
+	}
+}

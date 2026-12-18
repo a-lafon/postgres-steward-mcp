@@ -11,6 +11,9 @@ import (
 //go:embed replication.sql
 var replicationSQL string
 
+//go:embed wal_receiver.sql
+var walReceiverSQL string
+
 type inactiveSlot struct {
 	Name, Type, Database string // Database is empty for physical slots
 }
@@ -34,7 +37,7 @@ func checkReplication(ctx context.Context, tx pgx.Tx) (result, error) {
 	var res replicationResult
 	for rows.Next() {
 		var name, typ, database *string
-		if err := rows.Scan(&res.Replica, &res.Replicas, &res.Slots, &res.Streaming, &res.Lag, &name, &typ, &database); err != nil {
+		if err := rows.Scan(&res.Replica, &res.Replicas, &res.Slots, &res.Lag, &name, &typ, &database); err != nil {
 			return nil, fmt.Errorf("replication state: %w", err)
 		}
 		if name != nil {
@@ -50,6 +53,11 @@ func checkReplication(ctx context.Context, tx pgx.Tx) (result, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("replication state: %w", err)
+	}
+	if res.Replica {
+		if err := tx.QueryRow(ctx, walReceiverSQL).Scan(&res.Streaming); err != nil {
+			return nil, fmt.Errorf("wal receiver state: %w", err)
+		}
 	}
 	return res, nil
 }
