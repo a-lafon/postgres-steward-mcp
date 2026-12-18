@@ -103,6 +103,9 @@ func (s *session) printReport(r report) {
 	}
 	// The startup log's wording, after "role <r>: ", so that both count and name the tables the same way.
 	s.say(mark, "Role %s %s%s", r.role, strings.TrimPrefix(r.access.String(), "role "+r.access.Role+": "), why)
+	if w := r.access.UncountedWarning(); w != "" {
+		s.say("!", "%s", w)
+	}
 	for _, w := range r.warnings {
 		s.say("!", "%s", w)
 	}

@@ -315,6 +315,21 @@ func TestSetupSaysWhyTheRoleReadsEveryTable(t *testing.T) {
 	}
 }
 
+// Setup names, as the startup log does, the extension tables left out of the count whose statistics pg_stats shows
+// the role: here one every role may read, as pg_cron's cron.job.
+func TestSetupReportsUncountedExtensionTables(t *testing.T) {
+	out := bareRole(t, "setup_uncounted", "CREATE SCHEMA cronx", "CREATE TABLE cronx.job (command text)",
+		"ALTER EXTENSION pg_stat_statements ADD TABLE cronx.job", "GRANT SELECT ON cronx.job TO PUBLIC")
+	for _, want := range []string{
+		"✓ Role setup_uncounted reads 0 of 0 tables and views\n",
+		"! WARNING: role setup_uncounted: pg_stats shows it the column statistics, samples of values included, of 1 extension table(s) that PUBLIC or pg_monitor may read, which the count above and --require-observer leave out: cronx.job\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, out)
+		}
+	}
+}
+
 // The report names the server's sessions as the server will: after the system account, or after the
 // application_name of the URI.
 func TestSetupReportsTheApplicationName(t *testing.T) {

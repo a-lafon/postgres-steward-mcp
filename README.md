@@ -164,7 +164,7 @@ Install the 4 DBA skills? [Y/n]
 ✓ Done. Restart Claude Code and Codex, then ask: "which queries cost the most on this database?"
 ```
 
-Before registering anything, `setup` checks the role. It counts the tables and views the role reads, as the [startup log](#read-only-role) does, and marks the line with `!` when the role reads one, and when it reads every table, as a superuser or a member of `pg_read_all_data` does, which the line then says. It says, with a `!` line, when the role does not have `pg_read_all_stats`, when it cannot read the `pg_stat_statements` view, and when it cannot use `hypopg`, usually for want of `USAGE` on the schema of the extension. It only reports: it changes nothing in the database. Running it again updates the server entry, the version and the skills. For several databases, run it once per database with its own `--name`; the skills are shared.
+Before registering anything, `setup` checks the role. It counts the tables and views the role reads, as the [startup log](#read-only-role) does, and marks the line with `!` when the role reads one, and when it reads every table, as a superuser or a member of `pg_read_all_data` does, which the line then says. It names the extension tables left out of the count whose values `pg_stats` shows the role, such as pg_cron's `cron.job`. It says, with a `!` line, when the role does not have `pg_read_all_stats`, when it cannot read the `pg_stat_statements` view, and when it cannot use `hypopg`, usually for want of `USAGE` on the schema of the extension. It only reports: it changes nothing in the database. Running it again updates the server entry, the version and the skills. For several databases, run it once per database with its own `--name`; the skills are shared.
 
 | Flag | |
 |---|---|
