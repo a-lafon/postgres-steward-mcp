@@ -23,7 +23,8 @@ type wraparoundTable struct {
 type deadRowsTable struct {
 	Schema, Table string
 	Dead, Live    int64
-	LastVacuum    *time.Time // nil when never vacuumed
+	LastVacuum    *time.Time // nil when no vacuum was recorded since Since
+	Since         time.Time  // start of the statistics window
 }
 
 // vacuumResult is what the vacuum check found.
@@ -51,7 +52,7 @@ func checkVacuum(ctx context.Context, tx pgx.Tx) (result, error) {
 		return nil, fmt.Errorf("dead rows: %w", err)
 	}
 	res.Dead, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (d deadRowsTable, err error) {
-		err = r.Scan(&d.Schema, &d.Table, &d.Dead, &d.Live, &d.LastVacuum)
+		err = r.Scan(&d.Schema, &d.Table, &d.Dead, &d.Live, &d.LastVacuum, &d.Since)
 		return
 	})
 	if err != nil {

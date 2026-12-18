@@ -166,11 +166,12 @@ func (r vacuumResult) render() section {
 			w.Schema, w.Table, format.Approx(w.Left), format.Approx(xidThreshold))})
 	}
 	for _, d := range r.Dead {
-		last := "never"
+		// A statistics reset clears the vacuum times: without one, only the window can be told, not "never".
+		last := "no vacuum recorded since " + d.Since.UTC().Format("2006-01-02 15:04 UTC")
 		if d.LastVacuum != nil {
-			last = d.LastVacuum.UTC().Format("2006-01-02 15:04 UTC")
+			last = "last vacuum " + d.LastVacuum.UTC().Format("2006-01-02 15:04 UTC")
 		}
-		s.items = append(s.items, item{"dead rows", fmt.Sprintf("dead rows: %s.%s %s (%s dead, %s live), last vacuum %s",
+		s.items = append(s.items, item{"dead rows", fmt.Sprintf("dead rows: %s.%s %s (%s dead, %s live), %s",
 			d.Schema, d.Table, format.Percent(float64(d.Dead)/float64(d.Dead+d.Live)),
 			format.Approx(d.Dead), format.Approx(d.Live), last)})
 	}

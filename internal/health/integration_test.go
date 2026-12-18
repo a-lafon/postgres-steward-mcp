@@ -147,7 +147,6 @@ func TestFixtureWithTraps(t *testing.T) {
 		"index        ! invalid: health.ix_invalid on health.dups",
 		"             ! duplicate: health.ix_dup_a (account_id) covered by health.ix_dup_b (account_id, created_at)",
 		"             ! duplicate on 3 partitions of health.payment_p: <partition>_customer_id_idx (customer_id) covered by idx_fk_<partition>_customer_id (customer_id); e.g. payment_p_2023",
-		"vacuum       ! dead rows: health.bloated 28.6% (40k dead, 100k live), last vacuum never",
 		"sequence     ! seqcol.narrow_id_seq (seqcol.narrow.id, integer): 97.8% used, 47M left",
 		"             ! health.legacy_id_seq (health.legacy.id, integer): 91.0% used, 193M left",
 		"replication  ! inactive slot health_test_slot (physical)",
@@ -161,6 +160,7 @@ func TestFixtureWithTraps(t *testing.T) {
 	for _, re := range []string{
 		`(?m)^             ! rarely used \(<= 50 scans, over up to \d+ days? since \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\): \d+ indexes, [\d.]+ [kMG]B: .*health\.ix_unused [\d.]+ [kM]B 0 scans`,
 		`(?m)^             ! rarely used .*health\.<partition>_customer_id_idx \(3 partitions of health\.payment_p\) [\d.]+ [kM]?B \d+ scans?`,
+		`(?m)^vacuum       ! dead rows: health\.bloated 28\.6% \(40k dead, 100k live\), no vacuum recorded since \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$`,
 		`(?m)^connection   OK \(cluster: \d+ total, \d+ idle in transaction\)$`,
 		`(?m)^buffer       (OK \(cache hit [\d.]+% (tables|indexes).*\)|! .*)$`,
 	} {
@@ -692,4 +692,50 @@ func TestIndexBloatFailureIsolated(t *testing.T) {
 	if !strings.Contains(text, "! rarely used (") {
 		t.Errorf("rarely used indexes hidden:\n%s", text)
 	}
+}
+
+// n_live_tup restarts from zero with the statistics while pg_class.reltuples keeps the size of the table: after a
+// reset, a few deletes on a large table must not read as most of it.
+func TestDeadRowsAfterStatsReset(t *testing.T) {
+	name := testpg.TempDB(t)
+	dsn := testpg.DSN(testpg.Admin(t), name)
+	// The inserts are sent to the statistics when this session ends, so that they are not counted after the reset.
+	setup := admin(t, dsn)
+	exec(t, setup, "CREATE TABLE public.orders (id integer) WITH (autovacuum_enabled = false)")
+	exec(t, setup, "INSERT INTO public.orders SELECT g FROM generate_series(1, 200000) g")
+	if err := setup.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	a := admin(t, dsn)
+	waitStats(t, a, "200000/0")
+	exec(t, a, "ANALYZE public.orders")
+	exec(t, a, "SELECT pg_stat_reset()")
+	waitStats(t, a, "0/0")
+	exec(t, a, "INSERT INTO public.orders SELECT g FROM generate_series(200001, 220000) g")
+	exec(t, a, "DELETE FROM public.orders WHERE id <= 15000")
+	if err := a.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitStats(t, admin(t, dsn), "5000/15000")
+
+	text, isErr := callHealth(t, testpg.DSN(testpg.RO(t), name), str("vacuum"))
+	if isErr || text != "vacuum       OK\n" {
+		t.Errorf("about 7 %% dead rows reported (error %v):\n%s", isErr, text)
+	}
+}
+
+// waitStats waits until public.orders shows n_live_tup/n_dead_tup as want.
+func waitStats(t *testing.T, c *pgx.Conn, want string) {
+	t.Helper()
+	var got string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		err := c.QueryRow(context.Background(), "SELECT coalesce(max(n_live_tup || '/' || n_dead_tup), '') FROM pg_stat_user_tables WHERE relname = 'orders'").Scan(&got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == want {
+			return
+		}
+	}
+	t.Fatalf("statistics of public.orders: %q, want %q", got, want)
 }
