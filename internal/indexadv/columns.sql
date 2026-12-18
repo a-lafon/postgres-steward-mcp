@@ -23,7 +23,11 @@ WITH req AS (
                       OR EXISTS (SELECT 1 FROM pg_stat_user_tables st
                                  WHERE st.relid = l.oid AND (st.last_analyze IS NOT NULL OR st.last_autoanalyze IS NOT NULL))) AS analyzed
     FROM req
+    -- to_regclass raises 42501 on a schema without USAGE: such a relation stays unresolved, and EXPLAIN then skips
+    -- its query with the error PostgreSQL gives the role. The CASE keeps to_regclass from ever seeing that schema.
     JOIN pg_class c ON c.oid = to_regclass(CASE WHEN req.s = '' THEN quote_ident(req.n)
+                                                WHEN EXISTS (SELECT 1 FROM pg_namespace x WHERE x.nspname = req.s
+                                                             AND NOT has_schema_privilege(x.oid, 'USAGE')) THEN NULL
                                                 ELSE quote_ident(req.s) || '.' || quote_ident(req.n) END)
     JOIN pg_namespace ns ON ns.oid = c.relnamespace
 )
