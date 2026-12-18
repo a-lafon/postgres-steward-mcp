@@ -221,6 +221,9 @@ func TestBufferCases(t *testing.T) {
 			"! table cache hit 33.3% (below 95%): public.events 99% of disk reads, 7.8k seq scans; public.x 29% of disk reads, 2 seq scans"},
 		{"culprits ignored when rate is fine", bufferResult{Tables: fptr(0.96), Culprits: []culprit{{"public.a", 1, 3}}}, "OK (cache hit 96.0% tables)"},
 		{"at threshold", bufferResult{Tables: fptr(0.95), Indexes: fptr(0.95)}, "OK (cache hit 95.0% tables, 95.0% indexes)"},
+		{"rounds to threshold", bufferResult{Tables: fptr(0.9496), Indexes: fptr(0.9496)}, "OK (cache hit 95.0% tables, 95.0% indexes)"},
+		{"rounds below threshold", bufferResult{Tables: fptr(0.9494), Indexes: fptr(0.9494)},
+			"! table cache hit 94.9% (below 95%)\n             ! index cache hit 94.9% (below 95%)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

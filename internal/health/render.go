@@ -240,10 +240,15 @@ func (r bufferResult) culpritText() string {
 func (r bufferResult) render() section {
 	var s section
 	limit := strconv.FormatFloat(cacheHitThreshold*100, 'f', -1, 64) + "%"
-	if r.Tables != nil && *r.Tables < cacheHitThreshold {
+	// The rate is compared as shown, so that 94.96% reads 95.0% and is not reported below 95%.
+	below := func(rate float64) bool {
+		shown, _ := strconv.ParseFloat(strings.TrimSuffix(format.Percent(rate), "%"), 64)
+		return shown < cacheHitThreshold*100
+	}
+	if r.Tables != nil && below(*r.Tables) {
 		s.items = append(s.items, item{"table cache", fmt.Sprintf("table cache hit %s (below %s)%s", format.Percent(*r.Tables), limit, r.culpritText())})
 	}
-	if r.Indexes != nil && *r.Indexes < cacheHitThreshold {
+	if r.Indexes != nil && below(*r.Indexes) {
 		s.items = append(s.items, item{"index cache", fmt.Sprintf("index cache hit %s (below %s)", format.Percent(*r.Indexes), limit)})
 	}
 	var parts []string
