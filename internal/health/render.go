@@ -200,17 +200,31 @@ func (r sequenceResult) render() section {
 
 func (r replicationResult) render() section {
 	var s section
+	// As in failedSection: a receiver read the server does not implement (0A000) is a fact, any other failure an item.
+	var receiverMsg, receiverCode string
+	if r.ReceiverErr != nil {
+		receiverMsg, receiverCode = errText(r.ReceiverErr)
+		if receiverMsg == "" {
+			receiverMsg = receiverCode
+		}
+	}
 	if r.Replica {
-		if !r.Streaming {
+		if r.ReceiverErr == nil && !r.Streaming {
 			s.items = append(s.items, item{"replica", "replica is not streaming from its primary"})
 		} else {
-			s.facts = "replica, streaming"
+			s.facts = "replica"
+			if r.ReceiverErr == nil {
+				s.facts += ", streaming"
+			}
 			switch {
 			case r.Lag == nil:
 			case *r.Lag == 0:
 				s.facts += ", lag 0"
 			default:
 				s.facts += ", lag " + format.Duration(time.Duration(*r.Lag*float64(time.Second)))
+			}
+			if receiverCode == "0A000" {
+				s.facts += ", receiver state not available: " + receiverMsg
 			}
 		}
 	} else {
@@ -222,6 +236,9 @@ func (r replicationResult) render() section {
 			text += ", database " + sl.Database
 		}
 		s.items = append(s.items, item{"inactive slot", text})
+	}
+	if r.ReceiverErr != nil && receiverCode != "0A000" {
+		s.items = append(s.items, item{"check failed", "receiver check failed: " + receiverMsg})
 	}
 	return s
 }

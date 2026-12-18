@@ -763,3 +763,32 @@ func TestReplicationWithoutWalReceiver(t *testing.T) {
 		t.Errorf("missing %q (error %v) in:\n%s", want, isErr, text)
 	}
 }
+
+// On a replica the receiver state is read under its own savepoint. The fixture is a primary, so the check is told it
+// is a replica, and the receiver read raises a real error: 0A000 (as Aurora answers) is a fact, any other an item.
+func TestReplicaReceiverFailureIsolated(t *testing.T) {
+	const replica = "SELECT true, 0::bigint, %d::bigint, 0::float8, %s::text, 'physical'::text, NULL::text"
+	tests := []struct {
+		name, slot, receiver, want string
+	}{
+		{"not implemented", "NULL", "SELECT count(*) > 0 FROM pg_class FOR UPDATE",
+			"replication  OK (replica, lag 0, receiver state not available: FOR UPDATE is not allowed with aggregate functions)\n"},
+		{"other error", "'fake_slot'", "SELECT EXISTS (SELECT FROM pg_catalog.no_such_relation)",
+			"replication  ! inactive slot fake_slot (physical)\n" +
+				"             ! receiver check failed: relation \"pg_catalog.no_such_relation\" does not exist\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			slots := 0
+			if tt.slot != "NULL" {
+				slots = 1
+			}
+			setVar(t, &replicationSQL, fmt.Sprintf(replica, slots, tt.slot))
+			setVar(t, &walReceiverSQL, tt.receiver)
+			text, isErr := callHealth(t, testpg.RO(t), str("replication"))
+			if isErr || text != tt.want {
+				t.Errorf("error %v, got:\n%s\nwant:\n%s", isErr, text, tt.want)
+			}
+		})
+	}
+}
