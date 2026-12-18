@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
@@ -227,6 +229,57 @@ func TestSetupReportsTheReadOnlyRole(t *testing.T) {
 	}
 	if !r.statements || !r.hypopg {
 		t.Errorf("the fixture has both extensions: %+v", r)
+	}
+}
+
+// bareRole creates a role name that has CONNECT on a new database and nothing else, not even pg_read_all_stats.
+// In that database PUBLIC has no USAGE on schema public, which holds pg_stat_statements, and stmts then run as
+// postgres. It runs setup for that role and returns its output.
+func bareRole(t *testing.T, name string, stmts ...string) string {
+	t.Helper()
+	ctx := context.Background()
+	exec := func(dsn string, stmts ...string) {
+		t.Helper()
+		c, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close(ctx) }()
+		for _, s := range stmts {
+			if _, err := c.Exec(ctx, s); err != nil {
+				t.Fatalf("%s: %v", s, err)
+			}
+		}
+	}
+	t.Cleanup(func() { exec(testpg.Admin(t), "DROP OWNED BY "+name, "DROP ROLE "+name) })
+	exec(testpg.Admin(t), "CREATE ROLE "+name+" LOGIN PASSWORD 'pgdba'")
+	dbName := testpg.TempDB(t)
+	admin := testpg.DSN(testpg.Admin(t), dbName)
+	exec(admin, "GRANT CONNECT ON DATABASE "+dbName+" TO "+name,
+		"REVOKE USAGE ON SCHEMA public FROM PUBLIC", "CREATE EXTENSION pg_stat_statements")
+	exec(admin, stmts...)
+	u, err := url.Parse(testpg.DSN(testpg.RO(t), dbName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(name, "pgdba")
+	dir := fakeClients(t)
+	var out, errOut bytes.Buffer
+	if code := Run(ctx, []string{"--client=codex", "--no-skills", u.String()}, "1.2.3", env(dir), strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("code %d\n%s%s", code, out.String(), errOut.String())
+	}
+	return out.String()
+}
+
+// Setup says when the role cannot read pg_stat_statements, and stops saying it once the role has USAGE on
+// the schema of the extension.
+func TestSetupReportsUnreadablePgStatStatements(t *testing.T) {
+	const want = "! Role setup_nousage cannot read pg_stat_statements: get_top_queries and analyze_workload_indexes will not work; it needs USAGE on schema public, which the script of postgres-steward-mcp role grants\n"
+	if out := bareRole(t, "setup_nousage"); !strings.Contains(out, want) {
+		t.Errorf("stdout lacks %q:\n%s", want, out)
+	}
+	if out := bareRole(t, "setup_usage", "GRANT USAGE ON SCHEMA public TO setup_usage"); strings.Contains(out, "cannot read pg_stat_statements") {
+		t.Errorf("stdout:\n%s", out)
 	}
 }
 

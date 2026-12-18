@@ -14,15 +14,20 @@ import (
 
 const checkTimeout = 15 * time.Second
 
-// checkSQL reads the server version, the role, the schemas the role may create objects in, and the extensions the
-// skills rely on. Whether the role may write to a table is read by the server's own role audit.
+// checkSQL reads the server version, the role, the schemas the role may create objects in, the extensions the
+// skills rely on, and whether the role may read the pg_stat_statements view, which takes USAGE on its schema.
+// Whether the role may write to a table is read by the server's own role audit.
 // Before PostgreSQL 15 every role may create in schema public unless that grant was revoked.
 const checkSQL = `SELECT current_setting('server_version'), current_user,
   coalesce((SELECT array_agg(n.nspname::text ORDER BY n.nspname) FROM pg_namespace n
             WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'
               AND n.nspname NOT LIKE 'pg_temp%' AND has_schema_privilege(n.oid, 'CREATE')), '{}'),
   EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements'),
-  EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'hypopg')`
+  EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'hypopg'),
+  coalesce((SELECT n.nspname::text FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
+            JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = 'pg_stat_statements'
+            WHERE e.extname = 'pg_stat_statements'
+              AND NOT (has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT'))), '')`
 
 // report is what check found on the database.
 type report struct {
@@ -30,6 +35,7 @@ type report struct {
 	canWrite           bool
 	createIn           []string // schemas the role may create objects in
 	statements, hypopg bool
+	statementsHiddenIn string   // schema of pg_stat_statements when the role cannot read the view
 	warnings           []string // the server's own role audit
 	app                string   // the application_name of the server's sessions
 	appGiven           bool     // the URI or PGAPPNAME names who runs the server
@@ -57,7 +63,7 @@ func check(ctx context.Context, dsn string) (report, error) {
 		return r, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	if err := tx.QueryRow(ctx, checkSQL).Scan(&r.version, &r.role, &r.createIn, &r.statements, &r.hypopg); err != nil {
+	if err := tx.QueryRow(ctx, checkSQL).Scan(&r.version, &r.role, &r.createIn, &r.statements, &r.hypopg, &r.statementsHiddenIn); err != nil {
 		return r, fmt.Errorf("check the role: %w", err)
 	}
 	if r.warnings, r.canWrite, err = db.AuditRole(ctx, tx); err != nil {
@@ -88,6 +94,9 @@ func (s *session) printReport(r report) {
 	s.say("✓", "PostgreSQL will show the server's sessions as %s%s", r.app, hint)
 	if !r.statements {
 		s.say("!", "pg_stat_statements is not installed: get_top_queries and analyze_workload_indexes will not work (skills pg-index-audit and pg-slow-query lose part of their steps)")
+	}
+	if r.statementsHiddenIn != "" {
+		s.say("!", "Role %s cannot read pg_stat_statements: get_top_queries and analyze_workload_indexes will not work; it needs USAGE on schema %s, which the script of postgres-steward-mcp role grants", r.role, r.statementsHiddenIn)
 	}
 	if !r.hypopg {
 		s.say("!", "hypopg is not installed: hypothetical indexes and index advice will not work (skills pg-slow-query and pg-index-audit lose part of their steps)")
