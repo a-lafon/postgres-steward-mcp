@@ -130,6 +130,10 @@ func TestRenderNullPercentagesAndTruncation(t *testing.T) {
 	if !strings.Contains(got, "-- 1 row, truncated (more than 1), ") {
 		t.Errorf("truncation not reported: %q", got)
 	}
+	// The tool takes no SQL: the advice names its own arguments.
+	if !strings.HasSuffix(got, "ms\n-- Change limit (at most 100) or sort_by to see other queries.\n") {
+		t.Errorf("truncation advice: %q", got)
+	}
 }
 
 func TestRenderShortensQueryAt500IgnoringMaxCell(t *testing.T) {

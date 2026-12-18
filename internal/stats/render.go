@@ -40,6 +40,7 @@ func renderTopQueries(res topQueries, cfg *config.Config) (string, error) {
 		Limit:   len(res.Rows),
 		More:    res.More,
 		Prefix:  prefix,
+		Refine:  "-- Change limit (at most " + strconv.Itoa(maxLimit) + ") or sort_by to see other queries.",
 	}
 	return format.Render(t, cfg.MaxBytes, cfg.MaxCell, res.Elapsed)
 }
