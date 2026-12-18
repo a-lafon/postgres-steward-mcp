@@ -202,7 +202,8 @@ func TestValidate(t *testing.T) {
 		{"analyze write unrestricted", config.Unrestricted, withHypopg, args{SQL: "UPDATE orders SET status = 'x'", Analyze: true},
 			"analyze is only allowed on SELECT, VALUES, TABLE or WITH … SELECT queries"},
 		{"write unrestricted ok", config.Unrestricted, withHypopg, args{SQL: "DELETE FROM orders"}, ""},
-		{"write restricted", config.Restricted, withHypopg, args{SQL: "DELETE FROM orders"}, "restricted mode:"},
+		{"write restricted", config.Restricted, withHypopg, args{SQL: "DELETE FROM orders"},
+			"restricted mode: DELETE statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW); start the server with --access-mode=unrestricted to explain it"},
 		{"show restricted", config.Restricted, withHypopg, args{SQL: "SHOW work_mem"},
 			"restricted mode: only SELECT, VALUES, TABLE or WITH … SELECT queries can be explained"},
 		{"denied function", config.Restricted, withHypopg, args{SQL: "SELECT * FROM pg_read_file('/etc/passwd')"},
@@ -220,6 +221,34 @@ func TestValidate(t *testing.T) {
 				t.Fatalf("err = %v, want %q", err, tt.want)
 			}
 		})
+	}
+}
+
+// The flag is named only when unrestricted mode would explain the statement: EXPLAIN takes it, and neither a
+// denied function nor a read of other sessions' query texts is what was refused.
+func TestValidateUnrestrictedHint(t *testing.T) {
+	policy, err := safesql.NewPolicy(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const hint = "; start the server with --access-mode=unrestricted to explain it"
+	for _, tt := range []struct {
+		in   args
+		want bool
+	}{
+		{args{SQL: "DELETE FROM orders"}, true},
+		{args{SQL: "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d"}, true},
+		{args{SQL: "SELECT * INTO o2 FROM orders"}, true},
+		{args{SQL: "SELECT * FROM orders FOR UPDATE"}, true},
+		{args{SQL: "SELECT * FROM orders FOR UPDATE", Analyze: true}, false}, // a read-only transaction cannot run it
+		{args{SQL: "VACUUM orders"}, false},                                  // EXPLAIN does not take it
+		{args{SQL: "SELECT pg_read_file('/etc/passwd')"}, false},
+		{args{SQL: "SELECT query FROM pg_stat_activity"}, false},
+	} {
+		_, _, err := validate(&config.Config{AccessMode: config.Restricted}, policy, func() (db.Info, error) { return db.Info{}, nil }, tt.in)
+		if err == nil || strings.HasSuffix(err.Error(), hint) != tt.want {
+			t.Errorf("%+v: err = %v, want hint %v", tt.in, err, tt.want)
+		}
 	}
 }
 

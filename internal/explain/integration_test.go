@@ -202,7 +202,8 @@ func TestRefusals(t *testing.T) {
 		args map[string]any
 		want string
 	}{
-		{"delete restricted", config.Restricted, map[string]any{"sql": "DELETE FROM orders"}, "ERROR: restricted mode:"},
+		{"delete restricted", config.Restricted, map[string]any{"sql": "DELETE FROM orders"},
+			"ERROR: restricted mode: DELETE statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW); start the server with --access-mode=unrestricted to explain it"},
 		{"denied function", config.Restricted, map[string]any{"sql": "SELECT * FROM pg_read_file('/etc/passwd')"},
 			"ERROR: restricted mode: function pg_read_file() is not allowed"},
 		{"activity view", config.Restricted, map[string]any{"sql": "SELECT query FROM pg_stat_activity"},

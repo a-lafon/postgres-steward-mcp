@@ -160,7 +160,7 @@ func TestIntake(t *testing.T) {
 		skippedKeys []string
 	}{
 		{config.Restricted, []string{"Q1", "Q5"}, map[string]string{
-			"Q2": "restricted mode: DeleteStmt statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW)",
+			"Q2": "restricted mode: DELETE statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW)",
 			"Q3": "restricted mode: only one statement per call is allowed",
 		}, []string{"Q2", "Q3", "Q4"}},
 		{config.Unrestricted, []string{"Q1", "Q5"}, map[string]string{

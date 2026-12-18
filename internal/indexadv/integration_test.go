@@ -202,7 +202,7 @@ func TestSizeBudget(t *testing.T) {
 
 func TestSkippedQueries(t *testing.T) {
 	text := queryTool(t, "SELECT * FROM events WHERE account_id = 1", "DELETE FROM events")
-	want := "Skipped: Q2 (restricted mode: DeleteStmt statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW))"
+	want := "Skipped: Q2 (restricted mode: DELETE statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW))"
 	if !strings.Contains(text, want) {
 		t.Errorf("missing %q in:\n%s", want, text)
 	}
