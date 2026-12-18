@@ -307,6 +307,14 @@ func TestSetupReportsWhatTheRoleReads(t *testing.T) {
 	}
 }
 
+// A role that reads every table gets the read-count line marked even when it counts none, and the line says why.
+func TestSetupSaysWhyTheRoleReadsEveryTable(t *testing.T) {
+	out := bareRole(t, "setup_readall", "GRANT pg_read_all_data TO setup_readall")
+	if want := "! Role setup_readall reads 0 of 0 tables and views; it reads every table, those created later too (superuser or pg_read_all_data)\n"; !strings.Contains(out, want) {
+		t.Errorf("stdout lacks %q:\n%s", want, out)
+	}
+}
+
 // The report names the server's sessions as the server will: after the system account, or after the
 // application_name of the URI.
 func TestSetupReportsTheApplicationName(t *testing.T) {

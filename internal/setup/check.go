@@ -94,12 +94,15 @@ func (s *session) printReport(r report) {
 	if !r.canWrite && len(r.createIn) == 0 {
 		s.say("✓", "Role %s can only read", r.role)
 	}
-	mark := "✓"
-	if r.access.Readable > 0 || r.access.ReadsAll {
+	mark, why := "✓", ""
+	if r.access.Readable > 0 {
 		mark = "!"
 	}
+	if r.access.ReadsAll {
+		mark, why = "!", "; it reads every table, those created later too (superuser or pg_read_all_data)"
+	}
 	// The startup log's wording, after "role <r>: ", so that both count and name the tables the same way.
-	s.say(mark, "Role %s %s", r.role, strings.TrimPrefix(r.access.String(), "role "+r.access.Role+": "))
+	s.say(mark, "Role %s %s%s", r.role, strings.TrimPrefix(r.access.String(), "role "+r.access.Role+": "), why)
 	for _, w := range r.warnings {
 		s.say("!", "%s", w)
 	}
