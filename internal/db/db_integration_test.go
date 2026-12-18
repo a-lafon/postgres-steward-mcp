@@ -241,6 +241,118 @@ func TestSessionSettings(t *testing.T) {
 	})
 }
 
+// The three timeouts take the smaller of the server's value and the one the role or the database configures, and
+// a configured 0 means no limit, so the server's value then holds.
+func TestTimeoutsNeverExceedTheDatabaseSettings(t *testing.T) {
+	ctx := context.Background()
+	a := admin(t)
+	exec := func(t *testing.T, stmts ...string) {
+		t.Helper()
+		for _, s := range stmts {
+			if _, err := a.Exec(ctx, s); err != nil {
+				t.Fatalf("%s: %v", s, err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		set   []string // {db} is the database
+		reset []string
+		flags []string
+		want  [3]string // statement_timeout, lock_timeout, idle_in_transaction_session_timeout
+	}{
+		{name: "nothing configured", want: [3]string{"30s", "10s", "1min"}},
+		{
+			name: "role in database lower",
+			set:  []string{"ALTER ROLE pgdba_ro IN DATABASE {db} SET statement_timeout = '3s'", "ALTER ROLE pgdba_ro IN DATABASE {db} SET lock_timeout = '500ms'"},
+			want: [3]string{"3s", "500ms", "1min"},
+		},
+		{
+			name: "database lower",
+			set:  []string{"ALTER DATABASE {db} SET idle_in_transaction_session_timeout = '20s'", "ALTER DATABASE {db} SET statement_timeout = '1min'"},
+			want: [3]string{"30s", "10s", "20s"},
+		},
+		{
+			name:  "role lower",
+			set:   []string{"ALTER ROLE pgdba_ro SET lock_timeout = '2s'"},
+			reset: []string{"ALTER ROLE pgdba_ro RESET lock_timeout"},
+			want:  [3]string{"30s", "2s", "1min"},
+		},
+		{
+			name:  "flag lower",
+			set:   []string{"ALTER ROLE pgdba_ro IN DATABASE {db} SET statement_timeout = '1min'"},
+			flags: []string{"--statement-timeout=1500ms"},
+			want:  [3]string{"1500ms", "10s", "1min"},
+		},
+		{
+			name: "zero is no limit",
+			set:  []string{"ALTER ROLE pgdba_ro IN DATABASE {db} SET statement_timeout = 0", "ALTER DATABASE {db} SET lock_timeout = 0", "ALTER DATABASE {db} SET idle_in_transaction_session_timeout = 0"},
+			want: [3]string{"30s", "10s", "1min"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := testpg.TempDB(t)
+			for _, s := range tc.set {
+				exec(t, strings.ReplaceAll(s, "{db}", name))
+			}
+			t.Cleanup(func() { exec(t, tc.reset...) })
+			d := open(t, testpg.DSN(testpg.RO(t), name), append(tc.flags, "--access-mode=unrestricted")...)
+			// Twice: the second call reuses the connection on which the first one set the server's values.
+			for range 2 {
+				var got [3]string
+				err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
+					return tx.QueryRow(ctx, "SELECT current_setting('statement_timeout'), current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout')").Scan(&got[0], &got[1], &got[2])
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != tc.want {
+					t.Errorf("timeouts = %v, want %v", got, tc.want)
+				}
+				for deadline := time.Now().Add(5 * time.Second); d.pool.Stat().IdleConns() != d.pool.Stat().TotalConns(); time.Sleep(10 * time.Millisecond) {
+					if time.Now().After(deadline) {
+						t.Fatal("the connection did not come back to the pool")
+					}
+				}
+			}
+			if n := d.pool.Stat().NewConnsCount(); n != 1 {
+				t.Errorf("%d connections opened, want 1", n)
+			}
+		})
+	}
+
+	t.Run("the role's statement timeout stops the statement", func(t *testing.T) {
+		name := testpg.TempDB(t)
+		exec(t, "ALTER ROLE pgdba_ro IN DATABASE "+name+" SET statement_timeout = '1s'")
+		d := open(t, testpg.DSN(testpg.RO(t), name), "--access-mode=unrestricted")
+		start := time.Now()
+		err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(ctx, "SELECT pg_sleep(5)")
+			return err
+		})
+		if got := sqlstate(t, err); got != "57014" {
+			t.Errorf("SQLSTATE = %s, want 57014", got)
+		}
+		if el := time.Since(start); el > 2*time.Second {
+			t.Errorf("took %v, want under 2s", el)
+		}
+	})
+
+	// PgBouncer opens its server connections as the client's role, so they carry the role's settings too.
+	t.Run("behind PgBouncer in transaction mode", func(t *testing.T) {
+		// Only new server connections read the setting: close those PgBouncer holds, before and after.
+		kill := "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'pgdba_ro' AND datname = 'pgdba'"
+		exec(t, "ALTER ROLE pgdba_ro IN DATABASE pgdba SET statement_timeout = '2s'", kill)
+		t.Cleanup(func() { exec(t, "ALTER ROLE pgdba_ro IN DATABASE pgdba RESET statement_timeout", kill) })
+		d := open(t, testpg.Bouncer(t), "--access-mode=unrestricted")
+		for range 2 {
+			if got := scalar[string](t, d, "SELECT current_setting('statement_timeout')"); got != "2s" {
+				t.Errorf("statement_timeout = %q behind PgBouncer, want 2s", got)
+			}
+		}
+	})
+}
+
 func TestRunners(t *testing.T) {
 	ctx := context.Background()
 

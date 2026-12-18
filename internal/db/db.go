@@ -65,32 +65,42 @@ func ApplicationName(params map[string]string) string {
 }
 
 // settingsSQL returns the statement that sets the session values for the current transaction only, so they hold
-// behind any pooler, for the application name app.
+// behind any pooler, for the application name app, and the search_path of the connection URI when withSearchPath.
 // application_name is set again: behind PgBouncer, the DISCARD ALL of afterRelease resets it to the value the
 // server connection started with, and PgBouncer keeps that value for the client. It is a literal on the first
 // line, not a parameter, so that a server that logs statements shows it on the log line that opens each transaction.
-// $1 is the statement timeout in milliseconds. standard_conforming_strings is forced on because the parser
-// assumes it: off, the server reads \' as an escaped quote and the two disagree on where a string ends.
+// $1 is the statement timeout in milliseconds. Each timeout is the smaller of the server's value and the value the
+// session started with, read from pg_settings.reset_val, in milliseconds for these three: what ALTER ROLE, ALTER
+// DATABASE, ALTER ROLE … IN DATABASE or the server configuration set, which neither set_config nor SET changes. A 0
+// there means no limit, hence the nullif, which least then ignores.
+// standard_conforming_strings is forced on because the parser assumes it: off, the server reads \' as an escaped
+// quote and the two disagree on where a string ends.
 // client_encoding is forced to UTF8 for the same reason: the parser reads UTF-8, and under SJIS, BIG5, GBK or
 // GB18030 the server reads a byte of a UTF-8 character and the \ after it as one character.
-func settingsSQL(app string) string {
-	return `SELECT set_config('application_name', '` + app + `', true),
-  set_config('statement_timeout', $1, true),
-  set_config('lock_timeout', '10s', true),
-  set_config('idle_in_transaction_session_timeout', '60s', true),
+// $2 is the search_path; it is set per transaction, because PgBouncer before 1.21 refuses a search_path in the
+// startup packet.
+func settingsSQL(app string, withSearchPath bool) string {
+	sql := `SELECT set_config('application_name', '` + app + `', true),
+  set_config('statement_timeout', least(nullif(r.st, 0), $1::bigint)::text, true),
+  set_config('lock_timeout', least(nullif(r.lt, 0), 10000)::text, true),
+  set_config('idle_in_transaction_session_timeout', least(nullif(r.it, 0), 60000)::text, true),
   set_config('TimeZone', 'UTC', true),
   set_config('DateStyle', 'ISO, YMD', true),
   set_config('IntervalStyle', 'postgres', true),
   set_config('bytea_output', 'hex', true),
   set_config('standard_conforming_strings', 'on', true),
   set_config('client_encoding', 'UTF8', true)`
-}
-
-// searchPathSQL extends settingsSQL when the connection URI carried a search_path.
-// $2 is that value; it is set per transaction, because PgBouncer before 1.21 refuses
-// a search_path in the startup packet.
-const searchPathSQL = `,
+	if withSearchPath {
+		sql += `,
   set_config('search_path', $2, true)`
+	}
+	// One scan of pg_settings: it builds every setting, so one per timeout cost three times as much.
+	return sql + `
+FROM (SELECT max(reset_val::bigint) FILTER (WHERE name = 'statement_timeout') AS st,
+    max(reset_val::bigint) FILTER (WHERE name = 'lock_timeout') AS lt,
+    max(reset_val::bigint) FILTER (WHERE name = 'idle_in_transaction_session_timeout') AS it
+  FROM pg_settings WHERE name IN ('statement_timeout', 'lock_timeout', 'idle_in_transaction_session_timeout')) AS r`
+}
 
 // logWriter receives the log lines of this package; tests replace it.
 var (
@@ -139,7 +149,7 @@ type DB struct {
 	cfg  *config.Config
 	// searchPath is what the connection URI asked for, empty when it asked for nothing.
 	searchPath string
-	// settings is settingsSQL for the application name of this server.
+	// settings is settingsSQL for the application name of this server and its search_path.
 	settings string
 
 	mu          sync.Mutex
@@ -206,7 +216,7 @@ func New(cfg *config.Config) (*DB, error) {
 		return nil, err
 	}
 	d := &DB{cfg: cfg, searchPath: searchPath, auditDone: make(chan struct{})}
-	d.settings = settingsSQL(pc.ConnConfig.RuntimeParams["application_name"])
+	d.settings = settingsSQL(pc.ConnConfig.RuntimeParams["application_name"], searchPath != "")
 	pc.AfterRelease = d.afterRelease
 	d.pool, err = pgxpool.NewWithConfig(context.Background(), pc)
 	if err != nil {
@@ -383,11 +393,11 @@ func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, readOnly bool) (tx, err
 	}
 	t := tx{pt}
 	ms := max(1, int64(math.Ceil(float64(d.cfg.StatementTimeout)/float64(time.Millisecond))))
-	sql, args := d.settings, []any{strconv.FormatInt(ms, 10)}
+	args := []any{strconv.FormatInt(ms, 10)}
 	if d.searchPath != "" {
-		sql, args = sql+searchPathSQL, append(args, d.searchPath)
+		args = append(args, d.searchPath)
 	}
-	if _, err := t.Exec(ctx, sql, args...); err != nil {
+	if _, err := t.Exec(ctx, d.settings, args...); err != nil {
 		_ = pt.Rollback(context.WithoutCancel(ctx))
 		return tx{}, err
 	}
