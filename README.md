@@ -151,6 +151,7 @@ Database URI (postgres://user@host:5432/db): postgres://steward_observer@db.exam
 Password:
 ✓ Connected to PostgreSQL 17.6 as steward_observer
 ✓ Role steward_observer can only read
+✓ Role steward_observer reads 0 of 42 tables and views
 ✓ PostgreSQL will show the server's sessions as postgres-steward-mcp/alice, after the system account; add ?application_name=<name> to the URI to choose the name
 Configure Claude Code and Codex? [Y/n]
 Store the password in ~/.pgpass? [Y/n]
@@ -163,7 +164,7 @@ Install the 4 DBA skills? [Y/n]
 ✓ Done. Restart Claude Code and Codex, then ask: "which queries cost the most on this database?"
 ```
 
-Before registering anything, `setup` checks the role and says, with a `!` line, when it cannot read the `pg_stat_statements` view, usually for want of `USAGE` on its schema. Running it again updates the server entry, the version and the skills. For several databases, run it once per database with its own `--name`; the skills are shared.
+Before registering anything, `setup` checks the role. It counts the tables and views the role reads, as the [startup log](#read-only-role) does, and marks the line with `!` when the role reads one. It says, with a `!` line, when the role does not have `pg_read_all_stats`, and when it cannot read the `pg_stat_statements` view, usually for want of `USAGE` on its schema. It only reports: it changes nothing in the database. Running it again updates the server entry, the version and the skills. For several databases, run it once per database with its own `--name`; the skills are shared.
 
 | Flag | |
 |---|---|
@@ -191,6 +192,7 @@ $ npx -y postgres-steward-mcp setup --print postgres://steward_observer@db.examp
 Password:
 ✓ Connected to PostgreSQL 17.6 as steward_observer
 ✓ Role steward_observer can only read
+✓ Role steward_observer reads 0 of 42 tables and views
 ✓ PostgreSQL will show the server's sessions as postgres-steward-mcp/alice, after the system account; add ?application_name=<name> to the URI to choose the name
 Store the password in ~/.pgpass? [Y/n]
 ✓ Password stored in ~/.pgpass (readable by you only)

@@ -15,8 +15,9 @@ import (
 const checkTimeout = 15 * time.Second
 
 // checkSQL reads the server version, the role, the schemas the role may create objects in, the extensions the
-// skills rely on, and whether the role may read the pg_stat_statements view, which takes USAGE on its schema.
-// Whether the role may write to a table is read by the server's own role audit.
+// skills rely on, whether the role may read the pg_stat_statements view, which takes USAGE on its schema, and
+// whether it holds the rights of pg_read_all_stats, which PostgreSQL 14 gives on membership alone.
+// What the role reads and whether it may write to a table are read by the server's own role audit.
 // Before PostgreSQL 15 every role may create in schema public unless that grant was revoked.
 const checkSQL = `SELECT current_setting('server_version'), current_user,
   coalesce((SELECT array_agg(n.nspname::text ORDER BY n.nspname) FROM pg_namespace n
@@ -27,7 +28,8 @@ const checkSQL = `SELECT current_setting('server_version'), current_user,
   coalesce((SELECT n.nspname::text FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace
             JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = 'pg_stat_statements'
             WHERE e.extname = 'pg_stat_statements'
-              AND NOT (has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT'))), '')`
+              AND NOT (has_schema_privilege(n.oid, 'USAGE') AND has_table_privilege(c.oid, 'SELECT'))), ''),
+  pg_has_role('pg_read_all_stats', CASE WHEN current_setting('server_version_num')::int >= 150000 THEN 'USAGE' ELSE 'MEMBER' END)`
 
 // report is what check found on the database.
 type report struct {
@@ -35,7 +37,9 @@ type report struct {
 	canWrite           bool
 	createIn           []string // schemas the role may create objects in
 	statements, hypopg bool
-	statementsHiddenIn string   // schema of pg_stat_statements when the role cannot read the view
+	statementsHiddenIn string // schema of pg_stat_statements when the role cannot read the view
+	readAllStats       bool
+	access             db.Access
 	warnings           []string // the server's own role audit
 	app                string   // the application_name of the server's sessions
 	appGiven           bool     // the URI or PGAPPNAME names who runs the server
@@ -63,7 +67,10 @@ func check(ctx context.Context, dsn string) (report, error) {
 		return r, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	if err := tx.QueryRow(ctx, checkSQL).Scan(&r.version, &r.role, &r.createIn, &r.statements, &r.hypopg, &r.statementsHiddenIn); err != nil {
+	if err := tx.QueryRow(ctx, checkSQL).Scan(&r.version, &r.role, &r.createIn, &r.statements, &r.hypopg, &r.statementsHiddenIn, &r.readAllStats); err != nil {
+		return r, fmt.Errorf("check the role: %w", err)
+	}
+	if r.access, err = db.ReadAccess(ctx, tx); err != nil {
 		return r, fmt.Errorf("check the role: %w", err)
 	}
 	if r.warnings, r.canWrite, err = db.AuditRole(ctx, tx); err != nil {
@@ -84,8 +91,17 @@ func (s *session) printReport(r report) {
 	if !r.canWrite && len(r.createIn) == 0 {
 		s.say("✓", "Role %s can only read", r.role)
 	}
+	mark := "✓"
+	if r.access.Readable > 0 || r.access.ReadsAll {
+		mark = "!"
+	}
+	// The startup log's wording, after "role <r>: ", so that both count and name the tables the same way.
+	s.say(mark, "Role %s %s", r.role, strings.TrimPrefix(r.access.String(), "role "+r.access.Role+": "))
 	for _, w := range r.warnings {
 		s.say("!", "%s", w)
+	}
+	if !r.readAllStats {
+		s.say("!", "Role %s does not have pg_read_all_stats: the tools will hide the query texts and session details of other roles", r.role)
 	}
 	hint := ""
 	if !r.appGiven {

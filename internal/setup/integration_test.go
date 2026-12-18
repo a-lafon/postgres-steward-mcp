@@ -283,6 +283,25 @@ func TestSetupReportsUnreadablePgStatStatements(t *testing.T) {
 	}
 }
 
+// Setup counts the tables the role reads, so that an observer and a role that reads tables through
+// grants are told apart, and says when the role lacks pg_read_all_stats.
+func TestSetupReportsWhatTheRoleReads(t *testing.T) {
+	out := bareRole(t, "setup_reader", "CREATE TABLE public.t (id int)", "CREATE TABLE public.u (id int)",
+		"GRANT USAGE ON SCHEMA public TO setup_reader", "GRANT SELECT ON public.t TO setup_reader")
+	for _, want := range []string{
+		"! Role setup_reader reads 1 of 2 tables and views: public.t\n",
+		"! Role setup_reader does not have pg_read_all_stats: the tools will hide the query texts and session details of other roles\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, out)
+		}
+	}
+	out = bareRole(t, "setup_observer", "CREATE TABLE public.t (id int)", "GRANT pg_read_all_stats TO setup_observer")
+	if want := "✓ Role setup_observer reads 0 of 1 tables and views\n"; !strings.Contains(out, want) || strings.Contains(out, "pg_read_all_stats") {
+		t.Errorf("stdout lacks %q or names pg_read_all_stats:\n%s", want, out)
+	}
+}
+
 // The report names the server's sessions as the server will: after the system account, or after the
 // application_name of the URI.
 func TestSetupReportsTheApplicationName(t *testing.T) {
