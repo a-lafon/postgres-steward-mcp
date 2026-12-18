@@ -185,7 +185,13 @@ func objectDetail(ctx context.Context, run readOnlyRunner, schemaName, name, obj
 			if !ok {
 				kind = "relation of kind " + d.Relation.Kind
 			}
-			return inputErrorf("\"%s.%s\" is %s, not %s", schemaName, name, article(kind), article(objectType))
+			hint := ""
+			for _, t := range objectTypes {
+				if strings.Contains(relkindsOf[t], d.Relation.Kind) {
+					hint = "; pass object_type=" + t
+				}
+			}
+			return inputErrorf("\"%s.%s\" is %s, not %s%s", schemaName, name, article(kind), article(objectType), hint)
 		}
 		return readParts(ctx, tx, &d)
 	})
