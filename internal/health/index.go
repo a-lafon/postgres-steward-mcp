@@ -59,6 +59,8 @@ type indexResult struct {
 	// the role may not read, or that has none, or an expression in their keys.
 	Unreadable, Unanalysed, Expression int64
 	Role                               string
+
+	BloatErr error // why the bloat estimate failed; the other findings stand
 }
 
 func checkIndex(ctx context.Context, tx pgx.Tx) (result, error) {
@@ -74,23 +76,17 @@ func checkIndex(ctx context.Context, tx pgx.Tx) (result, error) {
 	}
 	res.Duplicates = duplicateIndexes(indexes)
 
-	rows, err := tx.Query(ctx, indexBloatSQL, bloatMinBytes)
-	if err != nil {
-		return nil, fmt.Errorf("index bloat: %w", err)
-	}
-	res.Bloated, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (b bloatedIndex, err error) {
-		err = r.Scan(&b.Schema, &b.Table, &b.Name, &b.Wasted, &b.Size)
-		return
-	})
-	if err != nil {
-		return nil, fmt.Errorf("index bloat: %w", err)
+	// The bloat estimate runs under its own savepoint: its failure is reported with the other findings, not instead.
+	if _, err := runOne(ctx, tx, check{"bloat", func(ctx context.Context, tx pgx.Tx) (result, error) {
+		return nil, indexBloat(ctx, tx, &res)
+	}}); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		res.BloatErr = err
 	}
 
-	if err := tx.QueryRow(ctx, indexUnestimatedSQL, bloatMinBytes).Scan(&res.Unreadable, &res.Unanalysed, &res.Role, &res.Expression); err != nil {
-		return nil, fmt.Errorf("index bloat: %w", err)
-	}
-
-	rows, err = tx.Query(ctx, unusedIndexesSQL, unusedMaxScans)
+	rows, err := tx.Query(ctx, unusedIndexesSQL, unusedMaxScans)
 	if err != nil {
 		return nil, fmt.Errorf("unused indexes: %w", err)
 	}
@@ -102,6 +98,22 @@ func checkIndex(ctx context.Context, tx pgx.Tx) (result, error) {
 		return nil, fmt.Errorf("unused indexes: %w", err)
 	}
 	return res, nil
+}
+
+// indexBloat fills the bloated indexes of res and the counts of those whose bloat could not be estimated.
+func indexBloat(ctx context.Context, tx pgx.Tx, res *indexResult) error {
+	rows, err := tx.Query(ctx, indexBloatSQL, bloatMinBytes)
+	if err != nil {
+		return err
+	}
+	res.Bloated, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (b bloatedIndex, err error) {
+		err = r.Scan(&b.Schema, &b.Table, &b.Name, &b.Wasted, &b.Size)
+		return
+	})
+	if err != nil {
+		return err
+	}
+	return tx.QueryRow(ctx, indexUnestimatedSQL, bloatMinBytes).Scan(&res.Unreadable, &res.Unanalysed, &res.Role, &res.Expression)
 }
 
 func listIndexes(ctx context.Context, tx pgx.Tx) ([]indexInfo, error) {

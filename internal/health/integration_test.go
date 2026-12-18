@@ -646,3 +646,50 @@ func TestSequenceUnreadableCounted(t *testing.T) {
 		t.Errorf("unreadable sequence:\n%s", text)
 	}
 }
+
+// A table in a schema the role has no USAGE on still shows in pg_stats when the role may select it, as cron.job does
+// for an observer. Resolving its name needs USAGE, so the bloat estimate must join by oid and name, not by a cast.
+func TestIndexSchemaWithoutUsage(t *testing.T) {
+	setVar(t, &bloatMinBytes, 0)
+	closed := loginRole(t, testpg.RO(t), "health_closed")
+	name := testpg.TempDB(t)
+	a := admin(t, testpg.DSN(testpg.Admin(t), name))
+	exec(t, a, "CREATE SCHEMA closed")
+	exec(t, a, "CREATE TABLE closed.job (id integer)")
+	exec(t, a, "INSERT INTO closed.job SELECT g FROM generate_series(1, 1000) g")
+	exec(t, a, "CREATE INDEX job_id_idx ON closed.job (id)")
+	exec(t, a, "GRANT SELECT ON closed.job TO health_closed")
+	exec(t, a, "CREATE TABLE public.d (a integer, b integer)")
+	exec(t, a, "CREATE INDEX d_a_idx ON public.d (a)")
+	exec(t, a, "CREATE INDEX d_a_b_idx ON public.d (a, b)")
+	exec(t, a, "ANALYZE closed.job, public.d")
+
+	text, isErr := callHealth(t, testpg.DSN(closed, name), str("index"))
+	if isErr || strings.Contains(text, "failed") {
+		t.Errorf("index check failed (error %v):\n%s", isErr, text)
+	}
+	if want := "index        ! duplicate: public.d_a_idx (a) covered by public.d_a_b_idx (a, b)"; !hasLine(text, want) {
+		t.Errorf("missing %q in:\n%s", want, text)
+	}
+}
+
+// A failure of the bloat estimate is reported in the index section, after the other index findings it no longer hides.
+func TestIndexBloatFailureIsolated(t *testing.T) {
+	setVar(t, &indexBloatSQL, "SELECT 'x', 'x', 'x', 0::bigint, 0::bigint FROM pg_catalog.no_such_relation WHERE $1::bigint > 0")
+	text, isErr := callHealth(t, testpg.RO(t), str("index"))
+	if isErr {
+		t.Fatalf("error: %s", text)
+	}
+	for _, line := range []string{
+		"index        ! invalid: health.ix_invalid on health.dups",
+		"             ! duplicate: health.ix_dup_a (account_id) covered by health.ix_dup_b (account_id, created_at)",
+		`             ! bloat check failed: relation "pg_catalog.no_such_relation" does not exist`,
+	} {
+		if !hasLine(text, line) {
+			t.Errorf("missing line %q in:\n%s", line, text)
+		}
+	}
+	if !strings.Contains(text, "! rarely used (") {
+		t.Errorf("rarely used indexes hidden:\n%s", text)
+	}
+}

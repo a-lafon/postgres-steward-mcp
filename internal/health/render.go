@@ -108,6 +108,10 @@ func (r indexResult) render() section {
 		s.items = append(s.items, item{"bloated", fmt.Sprintf("bloated: %s.%s on %s.%s, ~%s wasted of %s",
 			b.Schema, b.Name, b.Schema, b.Table, format.Size(b.Wasted), format.Size(b.Size))})
 	}
+	if r.BloatErr != nil {
+		msg, _ := errText(r.BloatErr)
+		s.items = append(s.items, item{"check failed", "bloat check failed: " + msg})
+	}
 	if r.Unreadable > 0 {
 		s.items = append(s.items, item{"bloat not estimated", fmt.Sprintf("bloat not estimated for %s of %s or more: statistics not readable by %s (estimating bloat needs SELECT on the indexed columns)",
 			plural(r.Unreadable, "index", "indexes"), format.Size(bloatMinBytes), line(r.Role))})

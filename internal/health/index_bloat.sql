@@ -30,7 +30,6 @@ index_item_sizes AS (
         i.reltuples,
         i.relpages,
         i.relam,
-        (quote_ident(s.schemaname) || '.' || quote_ident(s.tablename))::regclass AS starelid,
         a.attrelid AS table_oid, index_oid,
         current_setting('block_size')::numeric AS bs,
         CASE
@@ -44,10 +43,13 @@ index_item_sizes AS (
         END AS index_tuple_hdr,
         sum((1 - coalesce(s.null_frac, 0)) * coalesce(s.avg_width, 2048)) AS nulldatawidth
     FROM pg_attribute AS a
-    JOIN pg_stats AS s ON (quote_ident(s.schemaname) || '.' || quote_ident(s.tablename))::regclass = a.attrelid AND s.attname = a.attname
+    -- Joined by name: a cast to regclass needs USAGE on the schema, which pg_stats does not require (cron.job).
+    JOIN pg_class AS t ON t.oid = a.attrelid
+    JOIN pg_namespace AS tn ON tn.oid = t.relnamespace
+    JOIN pg_stats AS s ON s.schemaname = tn.nspname AND s.tablename = t.relname AND s.attname = a.attname
     JOIN btree_index_atts AS i ON i.indrelid = a.attrelid AND a.attnum = i.attnum
     WHERE a.attnum > 0
-    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
+    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
 ),
 index_aligned AS (
     SELECT
