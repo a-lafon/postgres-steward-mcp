@@ -19,16 +19,19 @@ func TestObserverScript(t *testing.T) {
 	}
 	for _, want := range []string{
 		"BEGIN;\n",
-		"CREATE ROLE steward_observer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS\n  CONNECTION LIMIT 5;\n",
+		"\n  IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'steward_observer') THEN\n" +
+			"    RAISE NOTICE 'role steward_observer already exists: its attributes and settings are left untouched and it keeps the rights it has; only the grants of this script are applied';\n" +
+			"    RETURN;\n  END IF;\n",
+		"\n  CREATE ROLE steward_observer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS\n    CONNECTION LIMIT 5;\n",
 		"CONNECTION LIMIT is 5 times the number of server\n-- instances",
 		"\\password steward_observer",
 		"format('GRANT CONNECT ON DATABASE %I TO steward_observer', current_database())",
 		"-- Remove this block for the strict setting",
 		"\n  GRANT pg_read_all_stats TO steward_observer;\nEXCEPTION WHEN insufficient_privilege THEN\n  RAISE WARNING 'pg_read_all_stats not granted: %;",
 		"-- Defaults a session can change, not protections",
-		"\nALTER ROLE steward_observer SET default_transaction_read_only = on;\n",
-		"\nALTER ROLE steward_observer SET statement_timeout = '30s';\n",
-		"\n  ALTER ROLE steward_observer SET log_statement = 'all';\nEXCEPTION WHEN insufficient_privilege THEN\n  RAISE WARNING 'log_statement not set: %;",
+		"\n  ALTER ROLE steward_observer SET default_transaction_read_only = on;\n",
+		"\n  ALTER ROLE steward_observer SET statement_timeout = '30s';\n",
+		"\n    ALTER ROLE steward_observer SET log_statement = 'all';\n  EXCEPTION WHEN insufficient_privilege THEN\n    RAISE WARNING 'log_statement not set: %;",
 		"format('GRANT SELECT ON SEQUENCE %s TO steward_observer', s)",
 		"EXCEPTION WHEN insufficient_privilege THEN",
 		"ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON SEQUENCES TO steward_observer",
@@ -72,6 +75,43 @@ COMMIT;
 	}
 }
 
+// One script for several names: each role is created on its own, when it does not exist, and every grant goes to
+// all of them, the tables opened included.
+func TestSeveralNames(t *testing.T) {
+	code, out, errOut := run("--name", "a_one", "--table", "app.orders", "--name", "b_two")
+	if code != 0 || errOut != "" {
+		t.Fatalf("code %d, stderr %q", code, errOut)
+	}
+	if strings.Count(out, "BEGIN;\n") != 1 || strings.Count(out, "\nCOMMIT;\n") != 1 {
+		t.Errorf("not one transaction:\n%s", out)
+	}
+	for _, n := range []string{"a_one", "b_two"} {
+		for _, want := range []string{
+			"rolname = '" + n + "') THEN\n    RAISE NOTICE 'role " + n + " already exists",
+			"  CREATE ROLE " + n + " LOGIN",
+			"  ALTER ROLE " + n + " SET log_statement = 'all';",
+		} {
+			if strings.Count(out, want) != 1 {
+				t.Errorf("script holds %q %d times, want once:\n%s", want, strings.Count(out, want), out)
+			}
+		}
+	}
+	for _, want := range []string{
+		"-- Roles a_one, b_two of postgres-steward-mcp, observer with 1 table(s) opened.\n",
+		"\\password a_one, \\password b_two in psql",
+		"format('GRANT CONNECT ON DATABASE %I TO a_one, b_two', current_database())",
+		"\n  GRANT pg_read_all_stats TO a_one, b_two;\n",
+		"format('GRANT USAGE ON SCHEMA %I TO a_one, b_two', s)",
+		"format('GRANT SELECT ON SEQUENCE %s TO a_one, b_two', s)",
+		"GRANT SELECT ON SEQUENCES TO a_one, b_two', s)",
+		"GRANT USAGE ON SCHEMA \"app\" TO a_one, b_two;\nGRANT SELECT ON TABLE \"app\".\"orders\" TO a_one, b_two;\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("script lacks %q:\n%s", want, out)
+		}
+	}
+}
+
 func TestArgs(t *testing.T) {
 	tests := []struct {
 		args []string
@@ -80,6 +120,8 @@ func TestArgs(t *testing.T) {
 		{[]string{"--table", "orders"}, `error: invalid value "orders" for flag -table: "orders" is not schema.table` + "\n"},
 		{[]string{"--table", "a.b.c"}, `error: invalid value "a.b.c" for flag -table: "a.b.c" is not schema.table` + "\n"},
 		{[]string{"--name", "Bad-Name"}, `error: --name: "Bad-Name": use lower-case letters, digits and _, starting with a letter or _` + "\n"},
+		{[]string{"--name", "a_one", "--name", "Bad-Name"}, `error: --name: "Bad-Name": use lower-case letters, digits and _, starting with a letter or _` + "\n"},
+		{[]string{"--name", "a_one", "--name", "b_two", "--name", "a_one"}, `error: --name: "a_one" is given twice` + "\n"},
 		{[]string{"postgres://x"}, `error: unexpected argument "postgres://x"` + "\n"},
 	}
 	for _, tt := range tests {
