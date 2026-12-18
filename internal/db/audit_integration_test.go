@@ -398,6 +398,18 @@ func TestRoleAuditCountsEveryWayToRead(t *testing.T) {
 		"CREATE TABLE public.via_set (v text)",
 		"GRANT SELECT ON public.via_set TO audit_setter_group",
 		"CREATE TABLE public.closed (v text)",
+		// As pg_cron's cron.job: an extension table every role may read, in a schema the role cannot use. It is
+		// left out of the count, and pg_stats shows its values; under row-level security pg_stats hides them.
+		"CREATE SCHEMA cronx",
+		"CREATE TABLE cronx.job (command text)",
+		"CREATE TABLE cronx.run (command text)",
+		"ALTER TABLE cronx.run ENABLE ROW LEVEL SECURITY",
+		"ALTER EXTENSION pg_stat_statements ADD TABLE cronx.job",
+		"ALTER EXTENSION pg_stat_statements ADD TABLE cronx.run",
+		"GRANT SELECT ON cronx.job, cronx.run TO PUBLIC",
+		"INSERT INTO cronx.job SELECT 'VACUUM secret_' || i % 3 FROM generate_series(1, 100) i",
+		"INSERT INTO cronx.run SELECT * FROM cronx.job",
+		"ANALYZE cronx.job, cronx.run",
 	} {
 		if _, err := tdb.Exec(ctx, s); err != nil {
 			t.Fatalf("%s: %v", s, err)
@@ -419,6 +431,14 @@ func TestRoleAuditCountsEveryWayToRead(t *testing.T) {
 	}
 	if want := "role audit_setter: reads 3 of 4 tables and views: hidden.t, public.ext, public.via_set"; acc.String() != want || acc.ReadsAll {
 		t.Errorf("access = %q, reads all = %v; want %q, false", acc.String(), acc.ReadsAll, want)
+	}
+	if want := "WARNING: role audit_setter: pg_stats shows it the column statistics, samples of values included, of 1 extension table(s) that PUBLIC or pg_monitor may read, which the count above and --require-observer leave out: cronx.job"; acc.UncountedWarning() != want {
+		t.Errorf("uncounted = %q, want %q", acc.UncountedWarning(), want)
+	}
+	// What the line says, seen by the role itself.
+	got := scalar[string](t, d, "SELECT coalesce(string_agg(tablename, ', '), '') FROM pg_stats WHERE schemaname = 'cronx' AND most_common_vals::text LIKE '%VACUUM secret_%'")
+	if want := "job"; got != want {
+		t.Errorf("pg_stats of cronx = %q, want %q", got, want)
 	}
 }
 

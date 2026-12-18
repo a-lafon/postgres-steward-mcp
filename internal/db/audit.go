@@ -85,21 +85,28 @@ FROM pg_roles r WHERE r.rolname = current_user`
 // one of its columns, held or reached by SET ROLE, as anyone holding its password can. Schema USAGE is not needed:
 // pg_stats shows the most common values of every table the role may select from. Extension objects count too,
 // except those PUBLIC or pg_monitor may read (the pg_stat_statements view, pg_buffercache). It names at most 6
-// readable ones, and says whether the role reads every table: superuser or member of pg_read_all_data.
+// readable ones, and says whether the role reads every table: superuser or member of pg_read_all_data. It also
+// counts and names the extension tables left out whose statistics pg_stats shows the role, as pg_cron's cron.job:
+// readable, not a view, and not under row-level security for the role, as the filter of pg_stats.
 const readAccessSQL = `WITH ` + auditLabel + ` setroles AS (
   SELECT oid FROM pg_roles WHERE pg_has_role(oid, 'MEMBER') AND NOT pg_has_role(oid, 'USAGE')
 )
-SELECT current_user::text, count(*) FILTER (WHERE readable), count(*),
-  coalesce((array_agg(name ORDER BY name) FILTER (WHERE readable))[1:6], '{}'),
-  pg_has_role('pg_read_all_data', 'MEMBER')
+SELECT current_user::text, count(*) FILTER (WHERE readable AND NOT uncounted), count(*) FILTER (WHERE NOT uncounted),
+  coalesce((array_agg(name ORDER BY name) FILTER (WHERE readable AND NOT uncounted))[1:6], '{}'),
+  pg_has_role('pg_read_all_data', 'MEMBER'),
+  count(*) FILTER (WHERE stats), coalesce((array_agg(name ORDER BY name) FILTER (WHERE stats))[1:6], '{}')
 FROM (
-  SELECT format('%I.%I', n.nspname, c.relname) AS name,
-    coalesce(has_any_column_privilege(c.oid, 'SELECT')
-      OR EXISTS (SELECT 1 FROM setroles s WHERE has_any_column_privilege(s.oid, c.oid, 'SELECT')), false) AS readable
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE ` + userRelations + `
-    AND NOT (` + extensionObject + ` AND (has_any_column_privilege('public', c.oid, 'SELECT')
-                                    OR has_any_column_privilege('pg_monitor', c.oid, 'SELECT')))
+  SELECT name, readable, uncounted,
+    uncounted AND readable AND relkind <> 'v' AND NOT coalesce(relrowsecurity AND row_security_active(oid), false) AS stats
+  FROM (
+    SELECT format('%I.%I', n.nspname, c.relname) AS name, c.oid, c.relkind, c.relrowsecurity,
+      coalesce(has_any_column_privilege(c.oid, 'SELECT')
+        OR EXISTS (SELECT 1 FROM setroles s WHERE has_any_column_privilege(s.oid, c.oid, 'SELECT')), false) AS readable,
+      ` + extensionObject + ` AND (has_any_column_privilege('public', c.oid, 'SELECT')
+                                    OR has_any_column_privilege('pg_monitor', c.oid, 'SELECT')) AS uncounted
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE ` + userRelations + `
+  ) r
 ) t`
 
 // newestTestedMajor is the newest PostgreSQL major of the CI matrix, the newest one whose volatile built-in functions
@@ -157,7 +164,11 @@ func (d *DB) runAudit() {
 			return err
 		}
 		warnings, _, err := AuditRole(ctx, tx)
-		lines = append([]string{a.String()}, warnings...)
+		lines = []string{a.String()}
+		if w := a.UncountedWarning(); w != "" {
+			lines = append(lines, w)
+		}
+		lines = append(lines, warnings...)
 		return err
 	})
 
@@ -188,6 +199,10 @@ type Access struct {
 	Readable, Total int64
 	Names           []string // the first readable ones, by name, at most 6
 	ReadsAll        bool     // superuser or member of pg_read_all_data: every table, those created later too
+	// Uncounted are the extension tables left out of Readable and Total, which PUBLIC or pg_monitor may read, whose
+	// column statistics pg_stats shows the role; UncountedNames are the first ones, at most 6.
+	Uncounted      int64
+	UncountedNames []string
 }
 
 // String returns "role <r>: reads <n> of <m> tables and views", followed by the first readable names.
@@ -199,10 +214,20 @@ func (a Access) String() string {
 	return s
 }
 
+// UncountedWarning returns the warning naming the extension tables left out of the count whose statistics pg_stats
+// shows the role, or "".
+func (a Access) UncountedWarning() string {
+	if a.Uncounted == 0 {
+		return ""
+	}
+	return fmt.Sprintf("WARNING: role %s: pg_stats shows it the column statistics, samples of values included, of %d extension table(s) that PUBLIC or pg_monitor may read, which the count above and --require-observer leave out: %s",
+		a.Role, a.Uncounted, names(a.UncountedNames, a.Uncounted))
+}
+
 // ReadAccess counts the user tables and views the role of tx may read.
 func ReadAccess(ctx context.Context, tx pgx.Tx) (Access, error) {
 	var a Access
-	err := tx.QueryRow(ctx, readAccessSQL).Scan(&a.Role, &a.Readable, &a.Total, &a.Names, &a.ReadsAll)
+	err := tx.QueryRow(ctx, readAccessSQL).Scan(&a.Role, &a.Readable, &a.Total, &a.Names, &a.ReadsAll, &a.Uncounted, &a.UncountedNames)
 	return a, err
 }
 
