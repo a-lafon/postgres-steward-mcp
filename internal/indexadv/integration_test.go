@@ -222,6 +222,18 @@ func TestClosedSchemaSkipped(t *testing.T) {
 	}
 }
 
+// The same holds for a call to a function of a closed schema.
+func TestClosedSchemaFunctionSkipped(t *testing.T) {
+	// One row: ANALYZE of an empty table is only known through last_analyze, reported late on PostgreSQL 14.
+	name := tempDB(t, true, "CREATE TABLE t (id int, k int)", "INSERT INTO t VALUES (1, 1)", "ANALYZE t",
+		"CREATE SCHEMA closed", "CREATE FUNCTION closed.f(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1'")
+	text, isErr := call(t, testpg.DSN(testpg.RO(t), name), "analyze_query_indexes", map[string]any{"queries": []string{
+		"SELECT * FROM t WHERE k = 1", "SELECT closed.f(id) FROM t WHERE k = 1"}})
+	if isErr || !strings.Contains(text, "(1 query, ") || !strings.HasSuffix(text, "\nSkipped: Q2 (permission denied for schema closed)\n") {
+		t.Errorf("got %v:\n%s", isErr, text)
+	}
+}
+
 func TestWorkloadClosedSchemaSkipped(t *testing.T) {
 	lowerThresholds(t)
 	resetStatements(t)
