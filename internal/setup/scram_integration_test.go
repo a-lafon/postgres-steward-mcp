@@ -63,6 +63,21 @@ func TestScramVerifierLogin(t *testing.T) {
 	if err := login(password); err != nil {
 		t.Errorf("login with the password: %v", err)
 	}
+	// The plain SQL way of the README: ALTER ROLE … PASSWORD '<verifier>' on a role that exists.
+	old := password
+	password = newPassword()
+	if verifier, err = scramVerifier(password); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.Exec(ctx, "ALTER ROLE "+role+" PASSWORD '"+verifier+"'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := login(password); err != nil {
+		t.Errorf("login with the password of the verifier given to ALTER ROLE: %v", err)
+	}
+	if err := login(old); err == nil {
+		t.Error("login with the password replaced by ALTER ROLE succeeded")
+	}
 	for name, pw := range map[string]string{"the verifier": verifier, "another password": newPassword()} {
 		var pgErr *pgconn.PgError
 		err := login(pw)

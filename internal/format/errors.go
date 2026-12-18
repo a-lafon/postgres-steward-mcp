@@ -85,7 +85,7 @@ func sqlContext(sql string, pos int) string {
 var deniedRelation = regexp.MustCompile(`^permission denied for (?:table|view|materialized view|foreign table) (.+)$`)
 
 // accessHint returns what to do about a privilege error of role, or "": the GRANT that opens a table it may not
-// read, or the CONNECTION LIMIT of the role it has reached.
+// read, the role a DBA may not have created yet, or the CONNECTION LIMIT of the role it has reached.
 func accessHint(pe *pgconn.PgError, role string) string {
 	switch {
 	case pe.Code == "42501":
@@ -97,6 +97,8 @@ func accessHint(pe *pgconn.PgError, role string) string {
 			"(schema-qualified, with USAGE on its schema; postgres-steward-mcp role --table prints both). "+
 			"The rows of that table will then be sent to the model provider with the tool results.",
 			role, m[1], pgx.Identifier{m[1]}.Sanitize(), pgx.Identifier{role}.Sanitize())
+	case pe.Code == "28P01": // only at connection time; PostgreSQL also says it for a role that does not exist
+		return fmt.Sprintf("if this password comes from postgres-steward-mcp setup --request, the DBA may not have created role %s yet", role)
 	case pe.Code == "53300" && strings.Contains(pe.Message, "for role"):
 		return fmt.Sprintf("each server instance opens up to %d connections: the CONNECTION LIMIT of role %s must be %d times "+
 			"the number of instances that share it (ALTER ROLE %s CONNECTION LIMIT <n>)",

@@ -43,15 +43,8 @@ func displayPath(p string) string {
 // storePassword writes the password of the bare URI to the pgpass file, then connects with the bare URI to prove
 // the driver finds it there.
 func (s *session) storePassword(ctx context.Context, bare, password string) error {
-	path := pgpassPath(s.getenv)
-	if path == "" {
-		return errors.New("no home directory to put the pgpass file in: set PGPASSFILE, or use --inline")
-	}
-	key, err := pgpassKey(bare)
+	path, err := s.writePassword(bare, password)
 	if err != nil {
-		return err
-	}
-	if err := writePgpass(path, key, password); err != nil {
 		return err
 	}
 	if _, err := check(ctx, bare); err != nil {
@@ -59,6 +52,37 @@ func (s *session) storePassword(ctx context.Context, bare, password string) erro
 	}
 	s.say("✓", "Password stored in %s (readable by you only)", displayPath(path))
 	return nil
+}
+
+// writePassword writes the password of the bare URI to the pgpass file and returns its path.
+func (s *session) writePassword(bare, password string) (string, error) {
+	path := pgpassPath(s.getenv)
+	if path == "" {
+		return "", errors.New("no home directory to put the pgpass file in: set PGPASSFILE, or use --inline")
+	}
+	key, err := pgpassKey(bare)
+	if err != nil {
+		return "", err
+	}
+	return path, writePgpass(path, key, password)
+}
+
+// readPgpass returns the password of the first line of the pgpass file at path whose four fields are key, without
+// wildcards; a missing file holds none.
+func readPgpass(path string, key [4]string) (string, bool, error) {
+	b, err := os.ReadFile(path) // #nosec G304 -- the pgpass file of the user
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if f := pgpassFields(strings.TrimSuffix(l, "\r")); len(f) == 5 && [4]string(f[:4]) == key && !strings.HasPrefix(l, "#") {
+			return f[4], true, nil
+		}
+	}
+	return "", false, nil
 }
 
 // pgpassKey returns the host, port, database and user under which the driver looks the password up for dsn:

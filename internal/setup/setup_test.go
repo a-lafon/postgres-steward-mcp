@@ -758,3 +758,76 @@ func TestSecondInterruptStopsACriticalStep(t *testing.T) {
 	}
 	critical.Unlock() // the step itself: the handler stopped without the lock
 }
+
+func TestParseArgsRequest(t *testing.T) {
+	for _, args := range [][]string{
+		{"--request", "postgres://alice@h/d", "--print", "--yes"},
+		{"postgres://alice@h/d", "--print", "--yes", "--request"}, // the flag takes no value: the URI may come first
+	} {
+		o, err := parseArgs(args)
+		if err != nil || o.dsn != "postgres://alice@h/d" || !o.request || !o.print || !o.yes {
+			t.Errorf("%v: got %+v, %v", args, o, err)
+		}
+	}
+	for args, want := range map[string][]string{
+		"--request generates the password: drop --password-stdin":         {"--request", "postgres://alice@h/d", "--password-stdin"},
+		"--request stores the password in the pgpass file: drop --inline": {"--inline", "--request", "postgres://alice@h/d"},
+		`unexpected argument "postgres://bob@h/d"`:                        {"--request", "postgres://alice@h/d", "postgres://bob@h/d"},
+	} {
+		if _, err := parseArgs(want); err == nil || err.Error() != args {
+			t.Errorf("%v: error %v, want %q", want, err, args)
+		}
+	}
+}
+
+// --request generates the password: one in the URI, or in PGPASSWORD, is refused or ignored, and never printed.
+func TestRequestRefusesAPasswordInTheURI(t *testing.T) {
+	for _, uri := range []string{"postgres://alice:hunter2@h/d", "postgres://alice@h/d?password=hunter2"} {
+		var out, errOut bytes.Buffer
+		code := Run(context.Background(), []string{"--request", uri}, "dev", func(string) string { return "" }, strings.NewReader(""), &out, &errOut)
+		if want := "error: --request generates the password: remove it from the URI\n"; code != 1 || errOut.String() != want || out.String() != "" {
+			t.Errorf("%s: code %d, stdout %q, stderr %q", uri, code, out.String(), errOut.String())
+		}
+	}
+	// A user that role --from would refuse is refused before anything is written or sent.
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), []string{"--request", "postgres://Alice@h/d"}, "dev", func(string) string { return "" }, strings.NewReader(""), &out, &errOut)
+	if want := `error: --request: the user of the URI, "Alice", is the role the DBA creates: use lower-case letters, digits and _, starting with a letter or _` + "\n"; code != 1 || errOut.String() != want {
+		t.Errorf("code %d, stderr %q", code, errOut.String())
+	}
+}
+
+// Running --request again reuses the password of the pgpass file for the same host, port, database and user, so
+// that the verifier sent matches the role a DBA may have created; any other line is left alone.
+func TestRequestPasswordReusesThePgpassEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pgpass")
+	s := &session{getenv: func(k string) string {
+		if k == "PGPASSFILE" {
+			return path
+		}
+		return ""
+	}}
+	first, err := s.requestPassword("postgres://alice@db.example.com:5432/app")
+	if err != nil || len(first) != 26 {
+		t.Fatalf("no pgpass file: %q, %v", first, err)
+	}
+	lines := "*:*:*:alice:wildcard\n# db.example.com:5432:app:alice:comment\ndb.example.com:5432:app:bob:other\r\n" +
+		"db.example.com:5432:app:alice:s\\:ored\r\ndb.example.com:5432:app:alice:second\n"
+	if err := os.WriteFile(path, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for uri, want := range map[string]string{
+		"postgres://alice@db.example.com:5432/app": "s:ored",
+		"postgres://alice@db.example.com/app":      "s:ored", // the default port
+		"postgres://bob@db.example.com:5432/app":   "other",
+	} {
+		if got, err := s.requestPassword(uri); err != nil || got != want {
+			t.Errorf("%s: %q, %v; want %q", uri, got, err, want)
+		}
+	}
+	for _, uri := range []string{"postgres://alice@db.example.com:5433/app", "postgres://alice@other.example.com:5432/app"} {
+		if got, err := s.requestPassword(uri); err != nil || len(got) != 26 {
+			t.Errorf("%s: %q, %v; want a new password", uri, got, err)
+		}
+	}
+}

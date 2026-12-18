@@ -30,7 +30,8 @@ Without --table the role is an observer: it reads no table. It keeps the schema,
 slow queries, health and migration review, and loses plans and index advice.
 
 With --from, each line names a role and gives its password as a SCRAM-SHA-256 verifier, which
-the person computed on their machine: "<role name> SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>".
+the person computed on their machine with setup --request:
+"<role name> SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>".
 A role that does not exist is created with it; the password of a role that exists is not changed.
 
 Flags:
@@ -44,6 +45,9 @@ const defaultName = "steward_observer"
 
 // validName keeps the role name a plain identifier: it is written unquoted in the script and inside its DO blocks.
 var validName = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
+
+// ValidName reports whether name can be the name of a role of the script, given to --name or in a line of --from.
+func ValidName(name string) bool { return validName.MatchString(name) }
 
 // validVerifier is a SCRAM-SHA-256 verifier as PostgreSQL stores it, keys of 32 bytes. The lines of --from come from
 // other people and end inside a literal of a script a superuser runs: this pattern lets through no quote, backslash,
