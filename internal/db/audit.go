@@ -156,8 +156,10 @@ func (d *DB) runAudit() {
 	defer d.mu.Unlock()
 	if err != nil {
 		// Logged once: an audit that always fails would otherwise repeat the line on every call. A pool closed
-		// under the audit is a shutdown, not a failure.
-		if !d.auditFailed && !errors.Is(err, puddle.ErrClosedPool) {
+		// under the audit is a shutdown, not a failure: it says so, or cancels the connection being opened while
+		// the audit's own context is still live.
+		closed := errors.Is(err, puddle.ErrClosedPool) || errors.Is(err, context.Canceled) && ctx.Err() == nil
+		if !d.auditFailed && !closed {
 			d.auditFailed = true
 			logf("WARNING: role audit failed: %v", err)
 		}

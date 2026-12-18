@@ -406,3 +406,67 @@ func TestRoleAuditCountsEveryWayToRead(t *testing.T) {
 		t.Errorf("access = %q, reads all = %v; want %q, false", acc.String(), acc.ReadsAll, want)
 	}
 }
+
+// slowProxy forwards TCP connections to target, every one after the first only after delay.
+func slowProxy(t *testing.T, target string, delay time.Duration) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var n atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(first bool) {
+				defer func() { _ = c.Close() }()
+				if !first {
+					time.Sleep(delay)
+				}
+				up, err := net.Dial("tcp", target)
+				if err != nil {
+					return
+				}
+				defer func() { _ = up.Close() }()
+				go func() { _, _ = io.Copy(up, c) }()
+				_, _ = io.Copy(c, up)
+			}(n.Add(1) == 1)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// Closing the pool while the audit waits for its connection, as a refusal of --require-observer does, is a
+// shutdown: no "role audit failed" line.
+func TestRoleAuditStoppedByClose(t *testing.T) {
+	u, err := url.Parse(testpg.RO(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The caller holds the first connection, so the audit dials the second one, which waits.
+	u.Host = slowProxy(t, u.Host, 2*time.Second)
+	logs := captureLog(t)
+	d := open(t, u.String())
+	scalar[int](t, d, "SELECT 1")
+	d.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		d.mu.Lock()
+		st := d.audit
+		d.mu.Unlock()
+		if st != auditRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the audit still runs after the pool was closed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if strings.Contains(logs(), "role audit failed") {
+		t.Errorf("log = %q, want no audit failure", logs())
+	}
+}
