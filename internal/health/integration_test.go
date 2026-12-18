@@ -792,3 +792,55 @@ func TestReplicaReceiverFailureIsolated(t *testing.T) {
 		})
 	}
 }
+
+// The live count must follow the deletes when reltuples is stale, and fall back to n_live_tup when the table was
+// never analysed. Each session ends before the next one, so that its counts reach the statistics in order.
+func TestDeadRowsLiveCount(t *testing.T) {
+	const since = `, no vacuum recorded since \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\n$`
+	type session struct {
+		sql   []string
+		stats string // n_live_tup/n_dead_tup once the session's counts are visible
+	}
+	create := session{[]string{
+		"CREATE TABLE public.orders (id integer) WITH (autovacuum_enabled = false)",
+		"INSERT INTO public.orders SELECT g FROM generate_series(1, 100000) g",
+	}, "100000/0"}
+	tests := []struct {
+		name     string
+		sessions []session
+		want     string
+	}{
+		// 22 % dead against the analysed size; greatest(n_live_tup, reltuples) made it 22k / 122k = 18 %.
+		{"stale reltuples after deletes", []session{create,
+			{[]string{"ANALYZE public.orders"}, "100000/0"},
+			{[]string{"DELETE FROM public.orders WHERE id <= 22000"}, "78000/22000"}},
+			`^vacuum       ! dead rows: public\.orders 22\.0% \(22k dead, 78k live\)` + since},
+		{"never analysed", []session{create,
+			{[]string{"DELETE FROM public.orders WHERE id <= 25000"}, "75000/25000"}},
+			`^vacuum       ! dead rows: public\.orders 25\.0% \(25k dead, 75k live\)` + since},
+		{"analysed after the deletes", []session{create,
+			{[]string{"DELETE FROM public.orders WHERE id <= 25000"}, "75000/25000"},
+			{[]string{"ANALYZE public.orders"}, "75000/25000"}},
+			`^vacuum       ! dead rows: public\.orders 25\.0% \(25k dead, 75k live\)` + since},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			name := testpg.TempDB(t)
+			dsn := testpg.DSN(testpg.Admin(t), name)
+			for _, s := range tt.sessions {
+				c := admin(t, dsn)
+				for _, sql := range s.sql {
+					exec(t, c, sql)
+				}
+				if err := c.Close(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				waitStats(t, admin(t, dsn), s.stats)
+			}
+			text, isErr := callHealth(t, testpg.DSN(testpg.RO(t), name), str("vacuum"))
+			if isErr || !regexp.MustCompile(tt.want).MatchString(text) {
+				t.Errorf("error %v, want %s, got:\n%s", isErr, tt.want, text)
+			}
+		})
+	}
+}
