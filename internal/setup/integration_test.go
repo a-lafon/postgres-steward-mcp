@@ -271,14 +271,19 @@ func bareRole(t *testing.T, name string, stmts ...string) string {
 	return out.String()
 }
 
-// Setup says when the role cannot read pg_stat_statements, and stops saying it once the role has USAGE on
-// the schema of the extension.
+// Setup says when the role cannot read pg_stat_statements or use hypopg, and stops saying it once the role
+// has USAGE on the schema of the extensions.
 func TestSetupReportsUnreadablePgStatStatements(t *testing.T) {
-	const want = "! Role setup_nousage cannot read pg_stat_statements: get_top_queries and analyze_workload_indexes will not work; it needs USAGE on schema public, which the script of postgres-steward-mcp role grants\n"
-	if out := bareRole(t, "setup_nousage"); !strings.Contains(out, want) {
-		t.Errorf("stdout lacks %q:\n%s", want, out)
+	out := bareRole(t, "setup_nousage", "CREATE EXTENSION hypopg")
+	for _, want := range []string{
+		"! Role setup_nousage cannot read pg_stat_statements: get_top_queries and analyze_workload_indexes will not work; it needs USAGE on schema public, which the script of postgres-steward-mcp role grants\n",
+		"! Role setup_nousage cannot use hypopg: hypothetical indexes and index advice will not work; it needs USAGE on schema public, which the script of postgres-steward-mcp role grants\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, out)
+		}
 	}
-	if out := bareRole(t, "setup_usage", "GRANT USAGE ON SCHEMA public TO setup_usage"); strings.Contains(out, "cannot read pg_stat_statements") {
+	if out := bareRole(t, "setup_usage", "CREATE EXTENSION hypopg", "GRANT USAGE ON SCHEMA public TO setup_usage"); strings.Contains(out, "cannot read pg_stat_statements") || strings.Contains(out, "cannot use hypopg") {
 		t.Errorf("stdout:\n%s", out)
 	}
 }
