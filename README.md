@@ -428,7 +428,7 @@ psql -d app -c '\password steward_observer'
 
 The script runs in one transaction. `--name` can be repeated: one script then covers every name, and each grant below goes to all of them. The script can be run again, to open a table later or after a batch stopped half-way: a role that already exists is left as it is, its attributes, password and settings unchanged, and receives the grants only, with a `NOTICE` that says so. It keeps every right it already had: the [startup audit](#read-only-role) reports what it reads, whatever this script granted. It:
 
-- creates the role (`--name`, default `steward_observer`), when it does not exist, with `LOGIN`, no password (set it with `\password`), and `CONNECTION LIMIT 5`. The server opens up to 5 connections, so the limit must be 5 times the number of server instances that share the role; a session refused by the limit gets an error that says so;
+- creates the role (`--name`, default `steward_observer`), when it does not exist, with `LOGIN`, no password (set it with `\password`) or the one of `--from`, and `CONNECTION LIMIT 5`. The server opens up to 5 connections, so the limit must be 5 times the number of server instances that share the role; a session refused by the limit gets an error that says so;
 - grants `CONNECT` on the current database;
 - grants `pg_read_all_stats`. Removing that line is the strict setting: PostgreSQL then hides the query texts and session details of other roles, and slow-query analysis is lost (see below);
 - grants `USAGE` on the schema that holds `pg_stat_statements` and on the one that holds `hypopg`, for those installed when the script runs. Without it, `get_top_queries` and the hypothetical indexes fail on a database where `PUBLIC` has no `USAGE` on that schema, often `public`. The role can then call the functions of that schema too; the startup log warns about the `SECURITY DEFINER` ones. Run by a role that may not grant it, a grant is skipped with a `WARNING`;
@@ -438,6 +438,15 @@ The script runs in one transaction. `--name` can be repeated: one script then co
 - with `--table schema.table`, repeatable, grants `USAGE` on the schema and `SELECT` on the whole table. Names are taken as the catalog writes them, case included. Column grants are not generated. On a table under row-level security the grant is not enough: the role is created `NOBYPASSRLS`, so it reads only the rows a policy opens to it, and none when no policy applies to it. The script creates no policy, and the startup log still counts the table among those the role reads.
 
 It grants no write privilege of any kind.
+
+`--from <file>`, or `--from -` for standard input, takes the roles from lines of the form `<role name> <SCRAM-SHA-256 verifier>`, one per person, in place of `--name`:
+
+```sh
+postgres-steward-mcp role --from - | psql -v ON_ERROR_STOP=1 -d app          # paste the lines, then Ctrl-D
+postgres-steward-mcp role --from requests.txt | psql -v ON_ERROR_STOP=1 -d app
+```
+
+A verifier is what PostgreSQL stores for a password, `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`, computed on the person's machine: the password itself never leaves it. A role that does not exist is created with the verifier as its password, stored as it is. A role that exists keeps its password, so that a line cannot take over a role such as the application's: the `NOTICE` gives the `ALTER ROLE <role> PASSWORD '<verifier>'` to run to change it on purpose. A line that is not a lower-case name and a well-formed verifier refuses the whole input, with its line number, and no script is printed.
 
 | Level | What the role reads | What the tools keep |
 |---|---|---|
