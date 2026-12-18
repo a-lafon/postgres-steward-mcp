@@ -111,8 +111,8 @@ func TestPoolConfig(t *testing.T) {
 			if pc.MaxConns != 5 || pc.MinConns != 0 || pc.MinIdleConns != 0 {
 				t.Errorf("conns max/min/minIdle = %d/%d/%d, want 5/0/0", pc.MaxConns, pc.MinConns, pc.MinIdleConns)
 			}
-			if pc.MaxConnIdleTime != 5*time.Minute {
-				t.Errorf("MaxConnIdleTime = %v, want 5m", pc.MaxConnIdleTime)
+			if pc.MaxConnIdleTime != 30*time.Second || pc.HealthCheckPeriod != 10*time.Second {
+				t.Errorf("MaxConnIdleTime, HealthCheckPeriod = %v, %v, want 30s, 10s", pc.MaxConnIdleTime, pc.HealthCheckPeriod)
 			}
 			if pc.PingTimeout != 5*time.Second {
 				t.Errorf("PingTimeout = %v, want 5s", pc.PingTimeout)

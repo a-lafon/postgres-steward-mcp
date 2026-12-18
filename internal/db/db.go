@@ -28,11 +28,15 @@ const MaxConns = 5
 
 const (
 	// serverName starts the application_name of every session of the server.
-	serverName      = "postgres-steward-mcp"
-	maxConnIdleTime = 5 * time.Minute
-	pingTimeout     = 5 * time.Second
-	connectTimeout  = 10 * time.Second
-	cleanupTimeout  = 5 * time.Second
+	serverName = "postgres-steward-mcp"
+	// An idle connection is closed after maxConnIdleTime, at the next pass of the pool's health check, so up to
+	// maxConnIdleTime + healthCheckPeriod after its last use: short, because the CONNECTION LIMIT of the role counts
+	// the idle connections of every server instance that shares it.
+	maxConnIdleTime   = 30 * time.Second
+	healthCheckPeriod = 10 * time.Second
+	pingTimeout       = 5 * time.Second
+	connectTimeout    = 10 * time.Second
+	cleanupTimeout    = 5 * time.Second
 	// MaxRowBytes caps one message from the server, a result row included. The driver holds a row whole before
 	// any cell is cut, so without it one large value takes up to a gigabyte per connection.
 	MaxRowBytes = 64 << 20
@@ -205,6 +209,7 @@ func poolConfig(cfg *config.Config) (*pgxpool.Config, string, error) {
 	pc.MinConns = 0
 	pc.MinIdleConns = 0
 	pc.MaxConnIdleTime = maxConnIdleTime
+	pc.HealthCheckPeriod = healthCheckPeriod
 	pc.PingTimeout = pingTimeout
 	return pc, searchPath, nil
 }
