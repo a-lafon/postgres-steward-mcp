@@ -262,8 +262,23 @@ func TestRoleAuditWritePrivileges(t *testing.T) {
 
 	run("GRANT TRUNCATE ON public.c TO audit_wset", "GRANT INSERT ON public.a TO audit_wgroup", "GRANT DELETE ON public.d TO PUBLIC")
 	if got, want := audit(), "role audit_writer: reads 1 of 4 tables and views: public.a\n"+
-		fmt.Sprintf(warning, "4 table(s) or view(s)"+how+"public.a, public.b, public.c, public.d"); got != want {
+		fmt.Sprintf(warning, "3 table(s) or view(s)"+how+"public.a, public.b, public.c")+
+		fmt.Sprintf(warning, "1 table(s) or view(s) through a grant to PUBLIC, which every role holds: public.d"); got != want {
 		t.Errorf("group, SET ROLE and PUBLIC, log:\n%s\nwant:\n%s", got, want)
+	}
+
+	// A table is written only through a role that may use its schema, as pg_cron's job_run_details, whose DELETE
+	// PUBLIC holds, in a schema the role cannot use. audit_wset uses half: through it, PUBLIC's DELETE on half.p
+	// and its own TRUNCATE on half.x write; audit_writer's own DELETE on half.y does not, nor anything in shut.
+	run("CREATE SCHEMA shut", "CREATE TABLE shut.p (id int)", "CREATE TABLE shut.o (id int)",
+		"GRANT DELETE ON shut.p TO PUBLIC", "GRANT DELETE ON shut.o TO audit_writer",
+		"CREATE SCHEMA half", "GRANT USAGE ON SCHEMA half TO audit_wset",
+		"CREATE TABLE half.p (id int)", "CREATE TABLE half.x (id int)", "CREATE TABLE half.y (id int)",
+		"GRANT DELETE ON half.p TO PUBLIC", "GRANT TRUNCATE ON half.x TO audit_wset", "GRANT DELETE ON half.y TO audit_writer")
+	if got, want := audit(), "role audit_writer: reads 1 of 9 tables and views: public.a\n"+
+		fmt.Sprintf(warning, "4 table(s) or view(s)"+how+"half.x, public.a, public.b, public.c")+
+		fmt.Sprintf(warning, "2 table(s) or view(s) through a grant to PUBLIC, which every role holds: half.p, public.d"); got != want {
+		t.Errorf("schema USAGE, log:\n%s\nwant:\n%s", got, want)
 	}
 }
 

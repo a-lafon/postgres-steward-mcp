@@ -32,7 +32,9 @@ const extensionObject = `EXISTS (SELECT 1 FROM pg_depend d
 // auditRoleSQL reads the attributes of the current role, its (transitive) memberships, the user tables PUBLIC may
 // select from (on the table or on a column), the SECURITY DEFINER functions the role may execute, and the user
 // tables and views it may write to: INSERT or UPDATE on the table or on a column, DELETE or TRUNCATE, held or
-// reached by SET ROLE, as anyone holding its password can. Lists hold at most 6 names, for 5 shown and an ellipsis.
+// reached by SET ROLE, as anyone holding its password can, by a role that may also use the schema, without which no
+// statement reaches the table. Those PUBLIC may write to are listed apart. Lists hold at most 6 names, for 5 shown
+// and an ellipsis.
 const auditRoleSQL = `WITH RECURSIVE ` + auditLabel + ` m(roleid) AS (
   SELECT oid FROM pg_roles WHERE rolname = current_user
   UNION
@@ -54,11 +56,15 @@ setroles AS (
   SELECT oid FROM pg_roles WHERE pg_has_role(oid, 'MEMBER') AND NOT pg_has_role(oid, 'USAGE')
 ),
 writable AS (
-  SELECT format('%I.%I', n.nspname, c.relname) AS name FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  SELECT format('%I.%I', n.nspname, c.relname) AS name,
+    coalesce(has_any_column_privilege('public', c.oid, 'INSERT, UPDATE')
+      OR has_table_privilege('public', c.oid, 'DELETE, TRUNCATE'), false) AS public
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
   WHERE ` + userRelations + `
-    AND coalesce(has_any_column_privilege(c.oid, 'INSERT, UPDATE') OR has_table_privilege(c.oid, 'DELETE, TRUNCATE')
-      OR EXISTS (SELECT 1 FROM setroles s WHERE has_any_column_privilege(s.oid, c.oid, 'INSERT, UPDATE')
-                                             OR has_table_privilege(s.oid, c.oid, 'DELETE, TRUNCATE')), false)
+    AND coalesce(has_schema_privilege(n.oid, 'USAGE')
+          AND (has_any_column_privilege(c.oid, 'INSERT, UPDATE') OR has_table_privilege(c.oid, 'DELETE, TRUNCATE'))
+      OR EXISTS (SELECT 1 FROM setroles s WHERE has_schema_privilege(s.oid, n.oid, 'USAGE')
+          AND (has_any_column_privilege(s.oid, c.oid, 'INSERT, UPDATE') OR has_table_privilege(s.oid, c.oid, 'DELETE, TRUNCATE'))), false)
 )
 SELECT r.rolname, r.rolsuper, r.rolbypassrls,
   coalesce((SELECT array_agg(g.rolname::text ORDER BY g.rolname) FROM m JOIN pg_roles g ON g.oid = m.roleid
@@ -69,7 +75,10 @@ SELECT r.rolname, r.rolsuper, r.rolbypassrls,
   current_setting('server_version_num')::int,
   (SELECT count(*) FROM pub), coalesce((SELECT (array_agg(name ORDER BY name))[1:6] FROM pub), '{}'),
   (SELECT count(*) FROM secdef), coalesce((SELECT (array_agg(name ORDER BY name))[1:6] FROM secdef), '{}'),
-  (SELECT count(*) FROM writable), coalesce((SELECT (array_agg(name ORDER BY name))[1:6] FROM writable), '{}')
+  (SELECT count(*) FROM writable WHERE NOT public),
+  coalesce((SELECT (array_agg(name ORDER BY name))[1:6] FROM writable WHERE NOT public), '{}'),
+  (SELECT count(*) FROM writable WHERE public),
+  coalesce((SELECT (array_agg(name ORDER BY name))[1:6] FROM writable WHERE public), '{}')
 FROM pg_roles r WHERE r.rolname = current_user`
 
 // readAccessSQL counts the user tables and views, and those the current role may read: SELECT on the table or on
@@ -217,11 +226,11 @@ func names(list []string, total int64) string {
 func AuditRole(ctx context.Context, tx pgx.Tx) (warnings []string, writes bool, err error) {
 	var name string
 	var super, bypass, owns bool
-	var roles, pub, secdef, writable []string
+	var roles, pub, secdef, writable, pubWritable []string
 	var versionNum int
-	var pubCount, secdefCount, writableCount int64
+	var pubCount, secdefCount, writableCount, pubWritableCount int64
 	if err := tx.QueryRow(ctx, auditRoleSQL).Scan(&name, &super, &bypass, &roles, &owns, &versionNum,
-		&pubCount, &pub, &secdefCount, &secdef, &writableCount, &writable); err != nil {
+		&pubCount, &pub, &secdefCount, &secdef, &writableCount, &writable, &pubWritableCount, &pubWritable); err != nil {
 		return nil, false, err
 	}
 	if w := versionWarning(versionNum); w != "" {
@@ -246,6 +255,10 @@ func AuditRole(ctx context.Context, tx pgx.Tx) (warnings []string, writes bool, 
 		warnings = append(warnings, fmt.Sprintf("%scan write to %d table(s) or view(s), with its own rights or those of a role it is a member of: %s; restricted mode refuses writes, but only a role with SELECT only holds for every client",
 			prefix, writableCount, names(writable, writableCount)))
 	}
+	if pubWritableCount > 0 {
+		warnings = append(warnings, fmt.Sprintf("%scan write to %d table(s) or view(s) through a grant to PUBLIC, which every role holds: %s; restricted mode refuses writes, but only a role with SELECT only holds for every client",
+			prefix, pubWritableCount, names(pubWritable, pubWritableCount)))
+	}
 	if pubCount > 0 {
 		warnings = append(warnings, fmt.Sprintf("%s%d table(s) or view(s) readable by every role through a grant to PUBLIC: %s",
 			prefix, pubCount, names(pub, pubCount)))
@@ -255,5 +268,5 @@ func AuditRole(ctx context.Context, tx pgx.Tx) (warnings []string, writes bool, 
 			prefix, secdefCount, names(secdef, secdefCount)))
 	}
 	// A superuser and a member of pg_write_all_data write to tables that do not exist yet: the count alone misses them.
-	return warnings, writableCount > 0 || super || slices.Contains(roles, "pg_write_all_data"), nil
+	return warnings, writableCount > 0 || pubWritableCount > 0 || super || slices.Contains(roles, "pg_write_all_data"), nil
 }

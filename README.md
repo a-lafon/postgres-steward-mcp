@@ -455,7 +455,7 @@ After the first connection the server logs on stderr what the role reads, `role 
 
 - is a superuser, bypasses row-level security, or owns tables;
 - belongs to `pg_read_all_data`, to `pg_write_all_data` or to a powerful built-in role (`pg_read_server_files`, `pg_write_server_files`, `pg_execute_server_program`, `pg_signal_backend`, `pg_maintain`, `pg_checkpoint`, `pg_create_subscription`, `rds_superuser`, `azure_pg_admin`);
-- can write to a user table or view: `INSERT` or `UPDATE` on the table or on one column, `DELETE` or `TRUNCATE`, held by the role, by a role it is a member of, or by one it can switch to with `SET ROLE`. The warning names the first five. A membership in a role that only reads is no warning: the tables read through it are in the count above;
+- can write to a user table or view: `INSERT` or `UPDATE` on the table or on one column, `DELETE` or `TRUNCATE`, held by the role, by a role it is a member of, or by one it can switch to with `SET ROLE`, together with `USAGE` on the schema, without which no statement reaches the table. A right granted to `PUBLIC` gets a warning of its own that names `PUBLIC`, such as pg_cron's `DELETE` on `cron.job_run_details`. Each warning names the first five. A membership in a role that only reads is no warning: the tables read through it are in the count above;
 - can read user tables or views through a grant to `PUBLIC`, on the table or on a column;
 - can execute `SECURITY DEFINER` functions, which run with their owner's rights. PostgreSQL grants `EXECUTE` on a new function to `PUBLIC` by default.
 
