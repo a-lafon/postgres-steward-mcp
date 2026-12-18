@@ -440,6 +440,19 @@ func TestRoleAuditCountsEveryWayToRead(t *testing.T) {
 	if want := "job"; got != want {
 		t.Errorf("pg_stats of cronx = %q, want %q", got, want)
 	}
+
+	// setup takes its "can only read" from writes: a write that only PUBLIC holds still counts.
+	if _, err := tdb.Exec(ctx, "GRANT DELETE ON public.closed TO PUBLIC"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if _, writes, err := AuditRole(ctx, tx); err != nil || !writes {
+			t.Errorf("AuditRole: writes = %v, err = %v; want true for a DELETE granted to PUBLIC", writes, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // slowProxy forwards TCP connections to target, every one after the first only after delay.
