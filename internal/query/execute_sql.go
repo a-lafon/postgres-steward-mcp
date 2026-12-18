@@ -117,12 +117,15 @@ func (x *executor) handle(ctx context.Context, args json.RawMessage) (string, er
 
 // timeoutHint adds the limit and what to do to a statement timeout, which says neither. It sets the Postgres
 // HINT line, which format.Error already renders. 57014 is also a cancel by a DBA or a standby conflict, so the
-// message must say statement timeout too. It returns a copy: the PgError belongs to the chain pgx built.
+// message must say statement timeout too. It returns a copy: the PgError belongs to the chain pgx built. The limit
+// is the one the transaction ran under, which a lower setting of the role or the database makes smaller than the
+// flag.
 func (x *executor) timeoutHint(err error) error {
 	var pe *pgconn.PgError
-	if errors.As(err, &pe) && pe.Code == "57014" && strings.Contains(pe.Message, "statement timeout") && pe.Hint == "" {
+	var te *db.TimeoutError
+	if errors.As(err, &pe) && pe.Code == "57014" && strings.Contains(pe.Message, "statement timeout") && pe.Hint == "" && errors.As(err, &te) {
 		c := *pe
-		c.Hint = fmt.Sprintf("the statement timeout is %s; bound the query with a WHERE on an indexed column or a LIMIT, or look at its plan first; a cold cache can cause this, so a retry may succeed", x.cfg.StatementTimeout)
+		c.Hint = fmt.Sprintf("the statement timeout is %s; bound the query with a WHERE on an indexed column or a LIMIT, or look at its plan first; a cold cache can cause this, so a retry may succeed", te.Limit)
 		return &c
 	}
 	return err

@@ -17,7 +17,7 @@ Flags:
   --max-bytes          size cap of one tool result in bytes, at least 1024 (default 32768)
   --max-cell           longest cell in characters before it is shortened, at least 16 (default 200)
   --max-cell-limit     highest max_cell a client may ask for (default 10000)
-  --statement-timeout  server-side timeout of every statement, a Go duration above 0 (default 30s)
+  --statement-timeout  server-side timeout of every statement, a Go duration above 0; a lower statement_timeout of the role or the database wins (default 30s)
   --allow-function     function name or pattern to allow in restricted mode; repeatable
   --deny-function      function name or pattern to refuse in restricted mode; repeatable
   --require-observer   connect at startup and refuse to start when the role can read a table or view (default false)

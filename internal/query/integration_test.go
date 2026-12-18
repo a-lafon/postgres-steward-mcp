@@ -575,6 +575,24 @@ func TestUnrestrictedWithoutCursorIsBounded(t *testing.T) {
 	})
 }
 
+// The hint names the statement timeout the call ran under: the role's when it is below the flag, the flag's otherwise.
+func TestTimeoutHintNamesTheLimitInForce(t *testing.T) {
+	name := testpg.TempDB(t)
+	admin := adminConn(t)
+	if _, err := admin.Exec(context.Background(), "ALTER ROLE pgdba_ro IN DATABASE "+name+" SET statement_timeout = '1s'"); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ flag, want string }{
+		{"--statement-timeout=30s", "HINT: the statement timeout is 1s;"},
+		{"--statement-timeout=500ms", "HINT: the statement timeout is 500ms;"},
+	} {
+		c := newClient(t, testpg.DSN(testpg.RO(t), name), tc.flag)
+		if text, isErr := c.exec(t, "SELECT pg_sleep(5)"); !isErr || !strings.Contains(text, tc.want) {
+			t.Errorf("%s: got %v %q, want %q", tc.flag, isErr, text, tc.want)
+		}
+	}
+}
+
 func TestSettingsDoNotLeak(t *testing.T) {
 	c := newClient(t, testpg.RW(t), "--access-mode=unrestricted", "--statement-timeout=7s")
 	c.ok(t, "SET statement_timeout = 0")

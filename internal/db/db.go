@@ -372,7 +372,7 @@ func (d *DB) run(ctx context.Context, readOnly, audit bool, fn func(context.Cont
 		if audit {
 			d.startAudit()
 		}
-		t, err := d.begin(ctx, c, readOnly)
+		t, limit, err := d.begin(ctx, c, readOnly)
 		if err != nil {
 			// A connection pgx has closed under us (backend killed) counts as a connection error too.
 			dead := c.Conn().IsClosed() && ctx.Err() == nil
@@ -382,19 +382,39 @@ func (d *DB) run(ctx context.Context, readOnly, audit bool, fn func(context.Cont
 			}
 			return err
 		}
-		return d.finish(ctx, c, t, readOnly, fn)
+		err = d.finish(ctx, c, t, readOnly, fn)
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.Code == "57014" {
+			return &TimeoutError{Limit: limit, Err: err}
+		}
+		return err
 	}
 }
 
-// begin opens the transaction and applies the session settings; nothing of the caller's function has run yet.
-func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, readOnly bool) (tx, error) {
+// TimeoutError is an error of a runner's statement that PostgreSQL canceled (SQLSTATE 57014), with the
+// statement_timeout that was in force, written as PostgreSQL shows it ("3s", "1500ms"). That value is the smaller of
+// the flag and the role's or the database's, so only the transaction knows it, and an aborted one cannot be asked.
+type TimeoutError struct {
+	Limit string
+	Err   error
+}
+
+// Error returns the message of the underlying error.
+func (e *TimeoutError) Error() string { return e.Err.Error() }
+
+// Unwrap returns the underlying error.
+func (e *TimeoutError) Unwrap() error { return e.Err }
+
+// begin opens the transaction and applies the session settings; nothing of the caller's function has run yet. It
+// returns the statement_timeout in force, which set_config returns.
+func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, readOnly bool) (tx, string, error) {
 	opts := pgx.TxOptions{}
 	if readOnly {
 		opts.AccessMode = pgx.ReadOnly
 	}
 	pt, err := c.BeginTx(ctx, opts)
 	if err != nil {
-		return tx{}, err
+		return tx{}, "", err
 	}
 	t := tx{pt}
 	ms := max(1, int64(math.Ceil(float64(d.cfg.StatementTimeout)/float64(time.Millisecond))))
@@ -402,11 +422,26 @@ func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, readOnly bool) (tx, err
 	if d.searchPath != "" {
 		args = append(args, d.searchPath)
 	}
-	if _, err := t.Exec(ctx, d.settings, args...); err != nil {
-		_ = pt.Rollback(context.WithoutCancel(ctx))
-		return tx{}, err
+	var limit string
+	rows, err := t.Query(ctx, d.settings, args...)
+	if err == nil {
+		var v []any
+		if rows.Next() {
+			v, err = rows.Values()
+		}
+		rows.Close()
+		if err == nil {
+			err = rows.Err()
+		}
+		if err == nil && len(v) > 1 {
+			limit, _ = v[1].(string) // the column of statement_timeout
+		}
 	}
-	return t, nil
+	if err != nil {
+		_ = pt.Rollback(context.WithoutCancel(ctx))
+		return tx{}, "", err
+	}
+	return t, limit, nil
 }
 
 func (d *DB) finish(ctx context.Context, c *pgxpool.Conn, t tx, readOnly bool, fn func(context.Context, pgx.Tx) error) (err error) {
