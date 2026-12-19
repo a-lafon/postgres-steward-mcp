@@ -218,6 +218,24 @@ func TestNewestTestedMajorMatchesCI(t *testing.T) {
 	if last := strings.TrimSpace(majors[len(majors)-1]); last != strconv.Itoa(newestTestedMajor) {
 		t.Errorf("ci.yml tests up to PostgreSQL %s, newestTestedMajor is %d", last, newestTestedMajor)
 	}
+	if first := strings.TrimSpace(majors[0]); first != strconv.Itoa(oldestTestedMajor) {
+		t.Errorf("ci.yml tests from PostgreSQL %s, oldestTestedMajor is %d", first, oldestTestedMajor)
+	}
+}
+
+func TestCheckVersion(t *testing.T) {
+	for v, shown := range map[string]string{"13.14": "13.14", "13.14 (Debian 13.14-1.pgdg120+1)": "13.14", "9.6.24": "9.6.24", "13beta1": "13beta1"} {
+		want := "PostgreSQL 14 or later is needed: this server is PostgreSQL " + shown
+		if err := CheckVersion(v); err == nil || err.Error() != want {
+			t.Errorf("%q: got %v, want %q", v, err, want)
+		}
+	}
+	// The last two are not a version: a pooler that reports none refuses nothing.
+	for _, v := range []string{"14.0", "15.18", "18.1 (Debian 18.1-1.pgdg13+2)", "19devel", "", "unknown"} {
+		if err := CheckVersion(v); err != nil {
+			t.Errorf("%q: got %v, want no error", v, err)
+		}
+	}
 }
 
 // Everything the driver did not recognise as a connection option lands in RuntimeParams, which
