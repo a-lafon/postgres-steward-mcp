@@ -218,7 +218,9 @@ Each person gets a role of their own, and their password never leaves their mach
 
 The person's connection then works. Until then, a tool answers with the connection error, and a `HINT` says that the DBA may not have created the role yet. `setup --request` generates the password, so it refuses a URI that holds one, `--password-stdin` and `--inline`, and does not take `PGPASSWORD`. Run again, it reuses the password the pgpass file holds for the same host, port, database and user, prints the same request while the role does not exist, and once it does, checks the role and updates the configuration like a normal run. Before printing the request, it connects to check the host, the port and TLS; PostgreSQL checks the password before the database name, so a wrong database name only shows when the DBA runs the command.
 
-The shared way still works: one role from `role`, its password set with `\password`, and the same URI and password given to everyone.
+**For a team**, it is the same, once per person: each one runs `setup --request` and sends their line, and the DBA pastes them all at once, or keeps them in a file and runs `role --from requests.txt`. Nobody sets or sends a password. `--table` opens its tables to every role of the input; to manage them in one place, grant them to a group ([Who did what](#who-did-what)).
+
+The shared way still works, without any verifier: one role from `role`, its password set by the DBA with `\password`, and the same URI and password given to everyone. That password travels, and PostgreSQL then sees one role: people are told apart by the application name only, which it does not check.
 
 ### Any other client
 
