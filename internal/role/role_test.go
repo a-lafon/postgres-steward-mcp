@@ -33,14 +33,16 @@ func TestObserverScript(t *testing.T) {
 		"EXCEPTION WHEN insufficient_privilege THEN",
 		"ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON SEQUENCES TO steward_observer",
 		"column defaults, CHECK\n-- constraints",
+		"WHERE e.extname IN ('pg_stat_statements', 'hypopg') LOOP",
+		"format('GRANT USAGE ON SCHEMA %I TO steward_observer', s)",
 		"\nCOMMIT;\n",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("script lacks %q:\n%s", want, out)
 		}
 	}
-	// No password, no table, no write privilege of any kind.
-	for _, bad := range []string{"PASSWORD", "ON TABLE", "USAGE ON SCHEMA", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "CREATE ON", "pg_read_all_data", "pg_write"} {
+	// No password, no table, no write privilege of any kind. USAGE goes only to the schemas of the extensions.
+	for _, bad := range []string{"PASSWORD", "ON TABLE", "GRANT USAGE ON SCHEMA \"", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "CREATE ON", "pg_read_all_data", "pg_write"} {
 		if strings.Contains(out, bad) {
 			t.Errorf("observer script holds %q:\n%s", bad, out)
 		}

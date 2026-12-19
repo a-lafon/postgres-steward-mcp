@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
@@ -227,6 +229,104 @@ func TestSetupReportsTheReadOnlyRole(t *testing.T) {
 	}
 	if !r.statements || !r.hypopg {
 		t.Errorf("the fixture has both extensions: %+v", r)
+	}
+}
+
+// bareRole creates a role name that has CONNECT on a new database and nothing else, not even pg_read_all_stats.
+// In that database PUBLIC has no USAGE on schema public, which holds pg_stat_statements, and stmts then run as
+// postgres. It runs setup for that role and returns its output.
+func bareRole(t *testing.T, name string, stmts ...string) string {
+	t.Helper()
+	ctx := context.Background()
+	exec := func(dsn string, stmts ...string) {
+		t.Helper()
+		c, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close(ctx) }()
+		for _, s := range stmts {
+			if _, err := c.Exec(ctx, s); err != nil {
+				t.Fatalf("%s: %v", s, err)
+			}
+		}
+	}
+	t.Cleanup(func() { exec(testpg.Admin(t), "DROP OWNED BY "+name, "DROP ROLE "+name) })
+	exec(testpg.Admin(t), "CREATE ROLE "+name+" LOGIN PASSWORD 'pgdba'")
+	dbName := testpg.TempDB(t)
+	admin := testpg.DSN(testpg.Admin(t), dbName)
+	exec(admin, "GRANT CONNECT ON DATABASE "+dbName+" TO "+name,
+		"REVOKE USAGE ON SCHEMA public FROM PUBLIC", "CREATE EXTENSION pg_stat_statements")
+	exec(admin, stmts...)
+	u, err := url.Parse(testpg.DSN(testpg.RO(t), dbName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(name, "pgdba")
+	dir := fakeClients(t)
+	var out, errOut bytes.Buffer
+	if code := Run(ctx, []string{"--client=codex", "--no-skills", u.String()}, "1.2.3", env(dir), strings.NewReader(""), &out, &errOut); code != 0 {
+		t.Fatalf("code %d\n%s%s", code, out.String(), errOut.String())
+	}
+	return out.String()
+}
+
+// Setup says when the role cannot read pg_stat_statements or use hypopg, and stops saying it once the role
+// has USAGE on the schema of the extensions.
+func TestSetupReportsUnreadablePgStatStatements(t *testing.T) {
+	out := bareRole(t, "setup_nousage", "CREATE EXTENSION hypopg")
+	for _, want := range []string{
+		"! Role setup_nousage cannot read pg_stat_statements: get_top_queries and analyze_workload_indexes will not work; it needs USAGE on schema public, which the script of postgres-steward-mcp role grants\n",
+		"! Role setup_nousage cannot use hypopg: hypothetical indexes and index advice will not work; it needs USAGE on schema public, which the script of postgres-steward-mcp role grants\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, out)
+		}
+	}
+	if out := bareRole(t, "setup_usage", "CREATE EXTENSION hypopg", "GRANT USAGE ON SCHEMA public TO setup_usage"); strings.Contains(out, "cannot read pg_stat_statements") || strings.Contains(out, "cannot use hypopg") {
+		t.Errorf("stdout:\n%s", out)
+	}
+}
+
+// Setup counts the tables the role reads, so that an observer and a role that reads tables through
+// grants are told apart, and says when the role lacks pg_read_all_stats.
+func TestSetupReportsWhatTheRoleReads(t *testing.T) {
+	out := bareRole(t, "setup_reader", "CREATE TABLE public.t (id int)", "CREATE TABLE public.u (id int)",
+		"GRANT USAGE ON SCHEMA public TO setup_reader", "GRANT SELECT ON public.t TO setup_reader")
+	for _, want := range []string{
+		"! Role setup_reader reads 1 of 2 tables and views: public.t\n",
+		"! Role setup_reader does not have pg_read_all_stats: the tools will hide the query texts and session details of other roles\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, out)
+		}
+	}
+	out = bareRole(t, "setup_observer", "CREATE TABLE public.t (id int)", "GRANT pg_read_all_stats TO setup_observer")
+	if want := "✓ Role setup_observer reads 0 of 1 tables and views\n"; !strings.Contains(out, want) || strings.Contains(out, "pg_read_all_stats") {
+		t.Errorf("stdout lacks %q or names pg_read_all_stats:\n%s", want, out)
+	}
+}
+
+// A role that reads every table gets the read-count line marked even when it counts none, and the line says why.
+func TestSetupSaysWhyTheRoleReadsEveryTable(t *testing.T) {
+	out := bareRole(t, "setup_readall", "GRANT pg_read_all_data TO setup_readall")
+	if want := "! Role setup_readall reads 0 of 0 tables and views; it reads every table, those created later too (superuser or pg_read_all_data)\n"; !strings.Contains(out, want) {
+		t.Errorf("stdout lacks %q:\n%s", want, out)
+	}
+}
+
+// Setup names, as the startup log does, the extension tables left out of the count whose statistics pg_stats shows
+// the role: here one every role may read, as pg_cron's cron.job.
+func TestSetupReportsUncountedExtensionTables(t *testing.T) {
+	out := bareRole(t, "setup_uncounted", "CREATE SCHEMA cronx", "CREATE TABLE cronx.job (command text)",
+		"ALTER EXTENSION pg_stat_statements ADD TABLE cronx.job", "GRANT SELECT ON cronx.job TO PUBLIC")
+	for _, want := range []string{
+		"✓ Role setup_uncounted reads 0 of 0 tables and views\n",
+		"! WARNING: role setup_uncounted: pg_stats shows it the column statistics, samples of values included, of 1 extension table(s) that PUBLIC or pg_monitor may read, which the count above and --require-observer leave out: cronx.job\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout lacks %q:\n%s", want, out)
+		}
 	}
 }
 

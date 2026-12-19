@@ -157,6 +157,44 @@ func TestRoleOpenTable(t *testing.T) {
 	}
 }
 
+// On a database where PUBLIC has no USAGE on schema public, which holds pg_stat_statements and hypopg, the
+// script gives the role USAGE on that schema, so that get_top_queries and the hypothetical indexes still work.
+func TestRoleExtensionSchemaWithoutPublicUsage(t *testing.T) {
+	const name = "role_extschema"
+	t.Cleanup(func() {
+		adminExec(t, testpg.Admin(t), "DROP OWNED BY "+name, "DROP ROLE "+name)
+	})
+	db := testpg.TempDB(t)
+	admin := testpg.DSN(testpg.Admin(t), db)
+	adminExec(t, admin,
+		"REVOKE USAGE ON SCHEMA public FROM PUBLIC",
+		"CREATE EXTENSION pg_stat_statements",
+		"CREATE EXTENSION hypopg",
+		"CREATE SCHEMA app",
+		"CREATE TABLE app.orders (id bigserial PRIMARY KEY, total int)",
+		"INSERT INTO app.orders (total) SELECT g FROM generate_series(1, 100) g",
+		"ANALYZE")
+	out, err := exec.Command(binary, "role", "--name", name, "--table", "app.orders").Output()
+	if err != nil {
+		t.Fatalf("role: %v", err)
+	}
+	adminExec(t, admin, string(out), "ALTER ROLE "+name+" PASSWORD 'pgdba'")
+	u, err := url.Parse(testpg.DSN(testpg.RO(t), db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(name, "pgdba")
+	p := start(t, u.String())
+	p.initialize()
+	if isErr, text := p.callTool("get_top_queries", map[string]any{"limit": 1}); isErr {
+		t.Errorf("get_top_queries: %q", text)
+	}
+	if isErr, text := p.callTool("explain_query", map[string]any{"sql": "SELECT * FROM app.orders WHERE total = 1",
+		"hypothetical_indexes": []any{map[string]any{"table": "app.orders", "columns": []any{"total"}}}}); isErr {
+		t.Errorf("explain_query with a hypothetical index: %q", text)
+	}
+}
+
 // The flag checks before serving: a database it cannot reach is a refusal too, not a start.
 func TestRequireObserverUnreachable(t *testing.T) {
 	p := start(t, "--require-observer", "postgres://pgdba_ro:pgdba@127.0.0.1:1/pgdba?sslmode=disable")
@@ -188,7 +226,8 @@ func TestRoleConnectionLimit(t *testing.T) {
 // TestRoleWithoutSuperuser runs the script as the administrator of a managed service has it: no superuser, the
 // owner of the database, CREATEROLE, and pg_read_all_stats with ADMIN OPTION. A sequence that another role owns
 // can be neither granted nor given default privileges by that administrator: the script skips it with a NOTICE
-// and grants the rest, where it used to stop and roll everything back.
+// and grants the rest, where it used to stop and roll everything back. The same holds for USAGE on the schema of
+// an extension that the administrator has no right on.
 func TestRoleWithoutSuperuser(t *testing.T) {
 	const name, mgr, owner = "role_managed", "role_mgr", "role_seq_owner"
 	t.Cleanup(func() {
@@ -204,7 +243,10 @@ func TestRoleWithoutSuperuser(t *testing.T) {
 		"CREATE TABLE public.mine (id serial PRIMARY KEY)",
 		"ALTER TABLE public.mine OWNER TO "+mgr,
 		"CREATE SEQUENCE public.theirs",
-		"ALTER SEQUENCE public.theirs OWNER TO "+owner)
+		"ALTER SEQUENCE public.theirs OWNER TO "+owner,
+		// A schema the administrator has no right on: GRANT USAGE raises 42501 there, which the script skips.
+		"CREATE SCHEMA ext",
+		"CREATE EXTENSION pg_stat_statements SCHEMA ext")
 
 	out, err := exec.Command(binary, "role", "--name", name).Output()
 	if err != nil {
@@ -233,7 +275,7 @@ func TestRoleWithoutSuperuser(t *testing.T) {
 
 	got := strings.Join(notices, "\n")
 	// A CREATEROLE administrator may not set log_statement: skipped with a WARNING, like a refused grant.
-	for _, want := range []string{"public.theirs", owner, "log_statement not set"} {
+	for _, want := range []string{"public.theirs", owner, "log_statement not set", "USAGE on schema ext not granted: permission denied for schema ext"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("no notice names %s: %q", want, notices)
 		}

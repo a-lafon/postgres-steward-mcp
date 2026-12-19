@@ -31,7 +31,7 @@ An AI agent connected to a production database brings four risks. For each, the 
 |---|---|---|
 | 1. The agent writes | The role that [`role`](#read-only-role) creates is granted no write privilege on any object. It keeps what PostgreSQL grants `PUBLIC`: temporary tables, and `CREATE` in schema `public` on PostgreSQL 14 and on clusters upgraded from it. | [Restricted mode](#security-model), on by default: one `SELECT`-like statement, parsed with PostgreSQL's own parser, the functions it names checked, inside a read-only transaction that is rolled back. |
 | 2. The agent overloads the database | [`CONNECTION LIMIT 5`](#read-only-role) on the role. Its `statement_timeout` of 30 s is a default that a session can change. | [Timeouts](#security-model) on every transaction (statement, lock, idle in transaction), never above those the role or the database sets, a pool of at most 5 connections, and [results capped](#output-format) in rows, bytes and cell length. |
-| 3. The role has too many rights | The role holds what the [script](#read-only-role) grants: `CONNECT`, `pg_read_all_stats`, `SELECT` on sequences, and the tables opened with `--table`. | The [startup audit](#read-only-role) counts the tables the role reads and warns about superuser, write privileges, powerful memberships, grants to `PUBLIC` and `SECURITY DEFINER` functions. `--require-observer` refuses to start when the role reads a table. |
+| 3. The role has too many rights | The role holds what the [script](#read-only-role) grants: `CONNECT`, `pg_read_all_stats`, `SELECT` on sequences, `USAGE` on the schemas of `pg_stat_statements` and `hypopg`, and the tables opened with `--table`. | The [startup audit](#read-only-role) counts the tables the role reads and warns about superuser, write privileges, powerful memberships, grants to `PUBLIC` and `SECURITY DEFINER` functions. `--require-observer` refuses to start when the role reads a table. |
 | 4. Production data leaves for the model provider | The observer role is granted `SELECT` on no table; grants to `PUBLIC`, memberships and `SECURITY DEFINER` functions can still reach rows ([the list](#what-remains-readable)). `--table` opens whole tables only ([Production data](#production-data)). | Literals and comments [erased](#query-texts) from the query texts the tools show. In restricted mode, the views of other sessions' query texts and the `SECURITY DEFINER` functions a statement names are [refused](#security-model). Some values remain readable: [the list](#what-remains-readable). |
 
 Also:
@@ -151,6 +151,7 @@ Database URI (postgres://user@host:5432/db): postgres://steward_observer@db.exam
 Password:
 ✓ Connected to PostgreSQL 17.6 as steward_observer
 ✓ Role steward_observer can only read
+✓ Role steward_observer reads 0 of 42 tables and views
 ✓ PostgreSQL will show the server's sessions as postgres-steward-mcp/alice, after the system account; add ?application_name=<name> to the URI to choose the name
 Configure Claude Code and Codex? [Y/n]
 Store the password in ~/.pgpass? [Y/n]
@@ -163,7 +164,7 @@ Install the 4 DBA skills? [Y/n]
 ✓ Done. Restart Claude Code and Codex, then ask: "which queries cost the most on this database?"
 ```
 
-Running it again updates the server entry, the version and the skills. For several databases, run it once per database with its own `--name`; the skills are shared.
+Before registering anything, `setup` checks the role. It counts the tables and views the role reads, as the [startup log](#read-only-role) does, and marks the line with `!` when the role reads one, and when it reads every table, as a superuser or a member of `pg_read_all_data` does, which the line then says. It names the extension tables left out of the count whose values `pg_stats` shows the role, such as pg_cron's `cron.job`. It says, with a `!` line, when the role does not have `pg_read_all_stats`, when it cannot read the `pg_stat_statements` view, and when it cannot use `hypopg`, usually for want of `USAGE` on the schema of the extension. It only reports: it changes nothing in the database. Running it again updates the server entry, the version and the skills. For several databases, run it once per database with its own `--name`; the skills are shared.
 
 | Flag | |
 |---|---|
@@ -191,6 +192,7 @@ $ npx -y postgres-steward-mcp setup --print postgres://steward_observer@db.examp
 Password:
 ✓ Connected to PostgreSQL 17.6 as steward_observer
 ✓ Role steward_observer can only read
+✓ Role steward_observer reads 0 of 42 tables and views
 ✓ PostgreSQL will show the server's sessions as postgres-steward-mcp/alice, after the system account; add ?application_name=<name> to the URI to choose the name
 Store the password in ~/.pgpass? [Y/n]
 ✓ Password stored in ~/.pgpass (readable by you only)
@@ -429,6 +431,7 @@ The script runs in one transaction. It:
 - creates the role (`--name`, default `steward_observer`) with `LOGIN`, no password (set it with `\password`), and `CONNECTION LIMIT 5`. The server opens up to 5 connections, so the limit must be 5 times the number of server instances that share the role; a session refused by the limit gets an error that says so;
 - grants `CONNECT` on the current database;
 - grants `pg_read_all_stats`. Removing that line is the strict setting: PostgreSQL then hides the query texts and session details of other roles, and slow-query analysis is lost (see below);
+- grants `USAGE` on the schema that holds `pg_stat_statements` and on the one that holds `hypopg`, for those installed when the script runs. Without it, `get_top_queries` and the hypothetical indexes fail on a database where `PUBLIC` has no `USAGE` on that schema, often `public`. The role can then call the functions of that schema too; the startup log warns about the `SECURITY DEFINER` ones. Run by a role that may not grant it, a grant is skipped with a `WARNING`;
 - grants `SELECT` on the existing sequences of every schema, and on the sequences that today's table owners create later, so that the sequence check of `analyze_db_health` can read `last_value`. A sequence is a counter, not table rows. It is one separate block; without it, the check reports `! <n> sequences not checked`. Run by a role that is not a superuser, as on a managed service, a grant that role may not give (a sequence, or the future sequences of an owner, that it has no right over) is skipped with a `NOTICE` naming it, and the rest of the script still runs;
 - sets `default_transaction_read_only = on` and `statement_timeout = '30s'` for the role. These are defaults a session can change, not protections. The server never runs a timeout above the role's, so a `--statement-timeout` above 30 s has no effect until you change the role's value;
 - sets `log_statement = 'all'` for the role, so that PostgreSQL logs every statement the role runs ([Who did what](#who-did-what)). Unlike the two defaults above, a session cannot change it. It is one separate block: remove it to log nothing more. Run by a role that may not set `log_statement`, it is skipped with a `WARNING`;
