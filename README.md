@@ -170,6 +170,7 @@ Before registering anything, `setup` checks the role. It counts the tables and v
 |---|---|
 | `--client` | comma list of clients to configure, `claude`, `codex`, `copilot` and `gemini` (default: every one found) |
 | `--name` | name of the server entry (default `postgres-steward`) |
+| `--request` | for a role the DBA has not created yet: generate its password and print the line to send to the DBA ([One role per person](#one-role-per-person)) |
 | `--password-stdin` | read the password from standard input |
 | `--inline` | keep the password in the client configuration, in plain text, instead of the pgpass file |
 | `--no-skills` | register the server only |
@@ -182,6 +183,40 @@ Where the password is:
 - With `--inline`, or if you decline the pgpass file, the password is in the configuration or the printed entry, in plain text, and `setup` says so. Keep that for a machine where the pgpass file cannot be used, never for a file you commit.
 - A password in `PGPASSWORD` is taken like one written in the URI, and stored the same way: a client started from a desktop or an IDE does not see that variable.
 - Either way, an agent that has a shell and runs as you can read the password: what it can then do is decided by the [role](#read-only-role), so give the server a role that can only read.
+
+### One role per person
+
+Each person gets a role of their own, and their password never leaves their machine: the DBA receives only its SCRAM-SHA-256 verifier, which PostgreSQL stores as it is and which cannot be used to log in.
+
+1. The person runs `setup --request` with the URI and the role name they want, then sends the line it prints to the DBA, by any channel. Nothing more is to be done on their machine:
+
+   ```
+   $ npx -y postgres-steward-mcp setup --request postgres://alice@db.example.com:5432/app
+   Configure Claude Code and Codex? [Y/n]
+   Install the 4 DBA skills? [Y/n]
+   ✓ Password stored in ~/.pgpass (readable by you only)
+   ✓ Claude Code: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.0.0)
+   ✓ Claude Code: skills pg-incident, pg-index-audit, pg-migration-review, pg-slow-query in ~/.claude/skills
+   ✓ Codex: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.0.0)
+   ✓ Codex: skills pg-incident, pg-index-audit, pg-migration-review, pg-slow-query in ~/.codex/skills
+   ✓ Done. Restart Claude Code and Codex
+   Send this line to the DBA, by any channel; the password stays on this machine:
+   alice SCRAM-SHA-256$4096:HsxKJyWQLgK95Ap31SCYYQ==$OSEiO5lCPvwU3YmUcyTq…:Uhq8meiByVFD9d06wKKx…
+   The DBA pastes it into: postgres-steward-mcp role --from - | psql -v ON_ERROR_STOP=1 -d app
+   ! Role alice cannot connect yet: the tools answer with a connection error until the DBA has run it; nothing more is to be done on this machine
+   ```
+
+2. The DBA pastes the lines received, one per person, as a superuser connected to the database:
+
+   ```sh
+   postgres-steward-mcp role --from - | psql -v ON_ERROR_STOP=1 -d app    # paste the lines, then Ctrl-D
+   ```
+
+   Each role is created by the usual [script](#read-only-role), with the verifier as its password. A role that already exists keeps its password. The script is plain SQL, with no `psql` command in it: without `psql`, run `postgres-steward-mcp role --from -` alone and paste what it prints into any SQL client. Without `postgres-steward-mcp` at hand, the same in SQL: run the script of `role --name alice`, then `ALTER ROLE alice PASSWORD '<verifier>';` with the verifier of the line.
+
+The person's connection then works. Until then, a tool answers with the connection error, and a `HINT` says that the DBA may not have created the role yet. `setup --request` generates the password, so it refuses a URI that holds one, `--password-stdin` and `--inline`, and does not take `PGPASSWORD`. Run again, it reuses the password the pgpass file holds for the same host, port, database and user, prints the same request while the role does not exist, and once it does, checks the role and updates the configuration like a normal run. Before printing the request, it connects to check the host, the port and TLS; PostgreSQL checks the password before the database name, so a wrong database name only shows when the DBA runs the command.
+
+The shared way still works: one role from `role`, its password set with `\password`, and the same URI and password given to everyone.
 
 ### Any other client
 
@@ -489,7 +524,7 @@ It keeps letters, digits, `.`, `_` and `-`, any other character becomes `_`, and
 
 PostgreSQL does not check this name: whoever holds the credentials of the role can declare another one, with this server or with `psql`. It says whose agent ran a statement among people who do not lie about it. In a Docker container and with the [HTTP transports](#http-transport), the system account is the one the server runs as, not a person: give the name in the URI.
 
-**Verified: one role per person.** Create one role per person, `role --name steward_alice`, each with its own password. PostgreSQL then verifies who connects. The role is in PostgreSQL's log wherever `log_line_prefix` has `%u`, in `pg_stat_activity` and in `pg_stat_statements`, and no client can declare another. `CONNECTION LIMIT 5` then holds per person.
+**Verified: one role per person.** Each person runs `setup --request` and the DBA runs the lines they send through `role --from` ([One role per person](#one-role-per-person)); or create one role per person, `role --name steward_alice`, each with its own password. PostgreSQL then verifies who connects. The role is in PostgreSQL's log wherever `log_line_prefix` has `%u`, in `pg_stat_activity` and in `pg_stat_statements`, and no client can declare another. `CONNECTION LIMIT 5` then holds per person.
 
 To take one person's access away, as a superuser. Nobody else's role, password or configuration changes:
 

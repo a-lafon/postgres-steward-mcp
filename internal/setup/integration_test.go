@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
+	"github.com/a-lafon/postgres-steward-mcp/internal/role"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
@@ -380,5 +381,119 @@ func TestSetupMovesTheQueryPassword(t *testing.T) {
 	}
 	if log := readLog(t, dir, "codex"); strings.Contains(log, "password=") || !strings.Contains(log, "DATABASE_URI="+bare+" ") {
 		t.Errorf("codex:\n%s", log)
+	}
+}
+
+// pgpassLine returns the line of the pgpass file in dir that ends with the password of user, or "".
+func pgpassLine(t *testing.T, dir, user string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(dir, "pgpass"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range strings.Split(string(b), "\n") {
+		if f := pgpassFields(l); len(f) == 5 && f[3] == user {
+			return l
+		}
+	}
+	return ""
+}
+
+// The whole process of a role per person: setup --request on a role that does not exist stores a password and prints
+// a line; the DBA runs that line through role --from; the stored password then connects, and setup --request run
+// again finds the role working and keeps the same password.
+func TestSetupRequestEndToEnd(t *testing.T) {
+	const name = "steward_request"
+	ctx := context.Background()
+	adminExec := func(dsn string, stmts ...string) {
+		t.Helper()
+		c, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close(ctx) }()
+		for _, s := range stmts {
+			if _, err := c.Exec(ctx, s); err != nil {
+				t.Fatalf("%s: %v", s, err)
+			}
+		}
+	}
+	t.Cleanup(func() { adminExec(testpg.Admin(t), "DROP ROLE IF EXISTS "+name) })
+	dbName := testpg.TempDB(t)
+	u, err := url.Parse(testpg.DSN(testpg.RO(t), dbName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.User(name)
+	dir := fakeClients(t)
+	t.Setenv("PGPASSWORD", "pgdba") // the generated password wins over it
+	request := func() (int, string, string) {
+		var out, errOut bytes.Buffer
+		code := Run(ctx, []string{"--request", u.String(), "--print", "--yes"}, "1.2.3", env(dir), strings.NewReader(""), &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+
+	// A server that does not answer: an error, and nothing written. A database that does not exist cannot be told
+	// apart here: PostgreSQL checks the password first, and refuses it for a role that does not exist.
+	bad := *u
+	bad.Host = "127.0.0.1:1"
+	var out, errOut bytes.Buffer
+	if code := Run(ctx, []string{"--request", bad.String(), "--print", "--yes"}, "1.2.3", env(dir), strings.NewReader(""), &out, &errOut); code != 1 ||
+		!strings.HasPrefix(errOut.String(), "error: cannot connect to the database: ") || out.String() != "" {
+		t.Errorf("unreachable server: code %d\n%s%s", code, out.String(), errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(dir, "pgpass")); !os.IsNotExist(err) {
+		t.Errorf("unreachable server: pgpass file written (%v)", err)
+	}
+
+	code, got, stderr := request()
+	if code != 0 {
+		t.Fatalf("code %d\n%s%s", code, got, stderr)
+	}
+	stored := pgpassLine(t, dir, name)
+	password := pgpassFields(stored)[4]
+	if stored == "" || password == "pgdba" || strings.Contains(got+stderr, password) {
+		t.Fatalf("pgpass line %q, output:\n%s%s", stored, got, stderr)
+	}
+	var line string
+	for _, l := range strings.Split(got, "\n") {
+		if strings.HasPrefix(l, name+" SCRAM-SHA-256$4096:") {
+			line = l
+		}
+	}
+	for _, want := range []string{
+		"✓ Password stored in " + displayPath(filepath.Join(dir, "pgpass")) + " (readable by you only)\n",
+		"✓ Nothing registered. Add this entry to the MCP configuration of your client:\n",
+		"\nSend this line to the DBA, by any channel; the password stays on this machine:\n" + line + "\n" +
+			"The DBA pastes it into: postgres-steward-mcp role --from - | psql -v ON_ERROR_STOP=1 -d " + dbName + "\n" +
+			"! Role " + name + " cannot connect yet: the tools answer with a connection error until the DBA has run it; nothing more is to be done on this machine\n",
+	} {
+		if line == "" || !strings.Contains(got, want) {
+			t.Errorf("output lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "Connected to PostgreSQL") {
+		t.Errorf("pending request reported a role:\n%s", got)
+	}
+
+	// The DBA's side.
+	var script bytes.Buffer
+	if code := role.Run([]string{"--from", "-"}, strings.NewReader(line+"\n"), &script, &errOut); code != 0 {
+		t.Fatalf("role --from: code %d, %s", code, errOut.String())
+	}
+	adminExec(testpg.DSN(testpg.Admin(t), dbName), script.String())
+
+	// The client's connection: the URI without a password, the password from the pgpass file.
+	if _, err := check(ctx, u.String()); err != nil {
+		t.Errorf("connection with the stored password: %v", err)
+	}
+
+	code, got, stderr = request()
+	if code != 0 || !strings.Contains(got, "✓ Role "+name+" already works with this password: nothing to send to the DBA\n") ||
+		!strings.Contains(got, "✓ Connected to PostgreSQL") || strings.Contains(got, "SCRAM") {
+		t.Errorf("second run: code %d\n%s%s", code, got, stderr)
+	}
+	if again := pgpassLine(t, dir, name); again != stored {
+		t.Errorf("second run: pgpass line %q, was %q", again, stored)
 	}
 }

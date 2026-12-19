@@ -337,6 +337,19 @@ func TestError(t *testing.T) {
 			}
 		}
 	})
+	t.Run("password refused", func(t *testing.T) {
+		ce := &db.ConnectError{Err: &pgconn.PgError{Code: "28P01", Message: `password authentication failed for user "alice"`}}
+		got := Error(fmt.Errorf("list: %w", ce), "alice")
+		want := "\nHINT: if this password comes from postgres-steward-mcp setup --request, the DBA may not have created role alice yet"
+		if !strings.HasPrefix(got, "ERROR: cannot connect to the database: ") || !strings.HasSuffix(got, want) {
+			t.Errorf("Error() = %q", got)
+		}
+		// Another connection error gets no such hint.
+		ce = &db.ConnectError{Err: &pgconn.PgError{Code: "3D000", Message: `database "x" does not exist`}}
+		if got := Error(ce, "alice"); strings.Contains(got, "HINT") {
+			t.Errorf("Error() = %q", got)
+		}
+	})
 	t.Run("connection limit of the role", func(t *testing.T) {
 		ce := &db.ConnectError{Err: &pgconn.PgError{Code: "53300", Message: `too many connections for role "steward_observer"`}}
 		got := Error(fmt.Errorf("list: %w", ce), "steward_observer")

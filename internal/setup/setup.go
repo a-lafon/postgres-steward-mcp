@@ -27,6 +27,7 @@ import (
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
+	"github.com/a-lafon/postgres-steward-mcp/internal/role"
 )
 
 // Usage is printed by setup --help.
@@ -37,9 +38,15 @@ with the AI clients found on the PATH (Claude Code, Codex, Copilot CLI,
 Gemini CLI) and installs the DBA skills.
 Asks for what is missing; run it again to update the server version and the skills.
 
+With --request, for a role the DBA has not created yet: setup generates the password, stores it,
+configures the clients, and prints one line, the role name and the SCRAM-SHA-256 verifier of the
+password, to send to the DBA, who creates the role with postgres-steward-mcp role --from. The
+password never leaves this machine.
+
 Flags:
   --client          comma list of clients to configure: claude, codex, copilot, gemini (default: every one found)
   --name            name of the server entry (default postgres-steward)
+  --request         for a role the DBA has not created yet: generate its password and print the line to send to the DBA
   --password-stdin  read the password from standard input
   --inline          keep the password in the client configuration instead of the pgpass file
   --no-skills       register the server only, without the skills
@@ -60,6 +67,7 @@ type options struct {
 	clients       []string
 	name          string
 	dsn           string
+	request       bool // setup generates the password and prints the line to send to the DBA
 	passwordStdin bool
 	inline        bool
 	noSkills      bool
@@ -145,6 +153,7 @@ func parseArgs(args []string) (options, error) {
 	fs.SetOutput(io.Discard)
 	var clients string
 	fs.StringVar(&clients, "client", "", "")
+	fs.BoolVar(&o.request, "request", false, "")
 	fs.StringVar(&o.name, "name", defaultName, "")
 	fs.BoolVar(&o.passwordStdin, "password-stdin", false, "")
 	fs.BoolVar(&o.inline, "inline", false, "")
@@ -168,6 +177,12 @@ func parseArgs(args []string) (options, error) {
 	}
 	if len(positional) == 1 {
 		o.dsn = positional[0]
+	}
+	if o.request && o.passwordStdin {
+		return o, errors.New("--request generates the password: drop --password-stdin")
+	}
+	if o.request && o.inline {
+		return o, errors.New("--request stores the password in the pgpass file: drop --inline")
 	}
 	if !validName.MatchString(o.name) {
 		return o, fmt.Errorf("--name: %q: use letters, digits, - and _ only", o.name)
@@ -194,13 +209,19 @@ func (s *session) run(ctx context.Context) error {
 		return err
 	}
 	bare := withPassword(u, "")
+	if s.opts.request && password != "" {
+		return errors.New("--request generates the password: remove it from the URI")
+	}
+	if s.opts.request && !role.ValidName(u.User.Username()) {
+		return fmt.Errorf("--request: the user of the URI, %q, is the role the DBA creates: use lower-case letters, digits and _, starting with a letter or _", u.User.Username())
+	}
 	if err := validate(bare); err != nil {
 		return err
 	}
 	// A client started from a desktop or an IDE does not inherit PGPASSWORD: it is taken as the password given, so it
 	// is stored or inlined, and kept from the driver, so that the checks test what the client will have.
 	if p := s.getenv("PGPASSWORD"); p != "" {
-		if password == "" && !s.opts.passwordStdin {
+		if password == "" && !s.opts.passwordStdin && !s.opts.request {
 			password = p
 			s.say("!", "PGPASSWORD is set: a client started outside this shell will not have it, so it is taken as the password")
 		}
@@ -213,7 +234,22 @@ func (s *session) run(ctx context.Context) error {
 			return fmt.Errorf("read the password from standard input: %w", err)
 		}
 	}
+	if s.opts.request {
+		if password, err = s.requestPassword(bare); err != nil {
+			return err
+		}
+	}
 	rep, err := check(ctx, withPassword(u, password))
+	// The server says 28P01 for a role that does not exist too: the request waits for the DBA.
+	pending := s.opts.request && passwordRefused(err)
+	var verifier string
+	if pending {
+		if verifier, err = scramVerifier(password); err != nil {
+			return fmt.Errorf("the password of %s in %s cannot be sent as a verifier (%w): remove its line to generate a new one", u.User.Username(), displayPath(pgpassPath(s.getenv)), err)
+		}
+	} else if s.opts.request && err == nil {
+		s.say("✓", "Role %s already works with this password: nothing to send to the DBA", u.User.Username())
+	}
 	if password == "" && s.interactive && passwordRefused(err) {
 		// Without a password, only the pgpass file or the server's trust rules could have provided one.
 		_, _ = fmt.Fprint(s.out, "Password: ")
@@ -222,10 +258,12 @@ func (s *session) run(ctx context.Context) error {
 		}
 		rep, err = check(ctx, withPassword(u, password))
 	}
-	if err != nil {
+	if err != nil && !pending {
 		return err
 	}
-	s.printReport(rep)
+	if !pending {
+		s.printReport(rep)
+	}
 
 	var clients []*client
 	if !s.opts.print {
@@ -234,7 +272,7 @@ func (s *session) run(ctx context.Context) error {
 		}
 	}
 	inline := s.opts.inline
-	if password != "" && !inline {
+	if password != "" && !inline && !s.opts.request {
 		ok, err := s.confirm(fmt.Sprintf("Store the password in %s? [Y/n] ", displayPath(pgpassPath(s.getenv))))
 		if err != nil {
 			return err
@@ -250,10 +288,19 @@ func (s *session) run(ctx context.Context) error {
 
 	env := map[string]string{"DATABASE_URI": bare}
 	if password != "" {
-		if inline {
+		switch {
+		case inline:
 			env["DATABASE_URI"] = withPassword(u, password)
-		} else if err := s.storePassword(ctx, bare, password); err != nil {
-			return err
+		case pending: // no proof connection: the role does not log in yet
+			path, err := s.writePassword(bare, password)
+			if err != nil {
+				return err
+			}
+			s.say("✓", "Password stored in %s (readable by you only)", displayPath(path))
+		default:
+			if err := s.storePassword(ctx, bare, password); err != nil {
+				return err
+			}
 		}
 	}
 	if p := s.getenv("PGPASSFILE"); p != "" && !inline {
@@ -267,7 +314,11 @@ func (s *session) run(ctx context.Context) error {
 		return err
 	}
 	if s.opts.print {
-		return s.printEntry(env, command, inline && password != "", skills)
+		if err := s.printEntry(env, command, inline && password != "", skills); err != nil {
+			return err
+		}
+		s.printRequest(u, verifier)
+		return nil
 	}
 	var labels []string
 	for _, c := range clients {
@@ -284,8 +335,41 @@ func (s *session) run(ctx context.Context) error {
 		}
 		labels = append(labels, c.label)
 	}
-	s.say("✓", "Done. Restart %s, then ask: \"which queries cost the most on this database?\"", strings.Join(labels, " and "))
+	if verifier != "" { // the question would only get a connection error
+		s.say("✓", "Done. Restart %s", strings.Join(labels, " and "))
+	} else {
+		s.say("✓", "Done. Restart %s, then ask: \"which queries cost the most on this database?\"", strings.Join(labels, " and "))
+	}
+	s.printRequest(u, verifier)
 	return nil
+}
+
+// requestPassword returns the password of --request: the one the pgpass file holds for bare, so that running setup
+// again sends a verifier of the same password and never breaks a role the DBA created, or a new one.
+func (s *session) requestPassword(bare string) (string, error) {
+	key, err := pgpassKey(bare)
+	if err != nil {
+		return "", err
+	}
+	if path := pgpassPath(s.getenv); path != "" {
+		if pw, ok, err := readPgpass(path, key); err != nil || ok {
+			return pw, err
+		}
+	}
+	return newPassword(), nil
+}
+
+// printRequest prints, for a pending --request, the line to send to the DBA and what the DBA runs. It prints
+// nothing when verifier is empty.
+func (s *session) printRequest(u *url.URL, verifier string) {
+	if verifier == "" {
+		return
+	}
+	s.say("", "Send this line to the DBA, by any channel; the password stays on this machine:")
+	s.say("", "%s %s", u.User.Username(), verifier)
+	key, _ := pgpassKey(withPassword(u, "")) // parsed without error before
+	s.say("", "The DBA pastes it into: postgres-steward-mcp role --from - | psql -v ON_ERROR_STOP=1 -d %s", key[2])
+	s.say("!", "Role %s cannot connect yet: the tools answer with a connection error until the DBA has run it; nothing more is to be done on this machine", u.User.Username())
 }
 
 // printEntry prints the server entry in the mcpServers form most clients read, and where the skills are.
