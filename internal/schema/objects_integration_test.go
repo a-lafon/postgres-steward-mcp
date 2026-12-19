@@ -189,9 +189,10 @@ func TestDetailsErrors(t *testing.T) {
 	ro := testpg.RO(t)
 	for _, c := range []struct{ args, want string }{
 		{`{"schema_name":"schema_tools","object_name":"nope"}`, `ERROR: table "schema_tools.nope" not found`},
-		{`{"schema_name":"schema_tools","object_name":"active_customers"}`, `ERROR: "schema_tools.active_customers" is a view, not a table`},
-		{`{"schema_name":"schema_tools","object_name":"events_p","object_type":"view"}`, `ERROR: "schema_tools.events_p" is a partitioned table, not a view`},
+		{`{"schema_name":"schema_tools","object_name":"active_customers"}`, `ERROR: "schema_tools.active_customers" is a view, not a table; pass object_type=view`},
+		{`{"schema_name":"schema_tools","object_name":"events_p","object_type":"view"}`, `ERROR: "schema_tools.events_p" is a partitioned table, not a view; pass object_type=table`},
 		{`{"schema_name":"schema_tools","object_name":"orders_pkey","object_type":"sequence"}`, `ERROR: "schema_tools.orders_pkey" is an index, not a sequence`},
+		{`{"schema_name":"schema_tools","object_name":"invoice_seq"}`, `ERROR: "schema_tools.invoice_seq" is a sequence, not a table; pass object_type=sequence`},
 		{`{"schema_name":"nope","object_name":"x"}`, `ERROR: schema "nope" not found`},
 		{`{"schema_name":"x","object_name":"nope","object_type":"extension"}`, `ERROR: extension "nope" not installed`},
 		{`{"schema_name":"x","object_name":"y","object_type":"function"}`, `ERROR: unsupported object_type "function" (valid: table, view, sequence, extension)`},

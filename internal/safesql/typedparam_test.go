@@ -117,7 +117,7 @@ func TestRewriteTypedParamsKeepsSafety(t *testing.T) {
 		{"denied function in a cast argument", "SELECT 1 WHERE interval $1 > (SELECT pg_read_file('x'))::interval", "pg_read_file"},
 		{"denied function after the type", "SELECT interval $1 day, pg_terminate_backend(1)", "pg_terminate_backend"},
 		{"second statement", "SELECT interval $1; DROP TABLE events", "only one statement"},
-		{"write statement", "DELETE FROM events WHERE created_at < now() - interval $1", "DeleteStmt"},
+		{"write statement", "DELETE FROM events WHERE created_at < now() - interval $1", "DELETE statements"},
 		{"select into", "SELECT interval $1 INTO t", "INTO"},
 		{"function hidden in a string stays a string", "SELECT interval $1, 'pg_read_file(date $1)'", ""},
 	}

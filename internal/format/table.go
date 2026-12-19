@@ -29,7 +29,13 @@ type Table struct {
 	// ByteLimit is the limit a truncation footer names, when the maxBytes given to Render is only the share of
 	// it left to this table by the others of the same result. 0 names maxBytes.
 	ByteLimit int
+	// Refine is the footer line that follows a truncation, for a tool whose caller writes no SQL; "" advises
+	// refining the query.
+	Refine string
 }
+
+// refineSQL is the footer line that follows a truncation by default.
+const refineSQL = "-- Refine with WHERE, LIMIT or an aggregate to see the rest."
 
 // csvField quotes s when it contains a comma or a quote, starts or ends with a space, is empty, or is exactly \N.
 func csvField(s string) string {
@@ -92,7 +98,7 @@ func (t Table) cap(j, maxCell int) int {
 }
 
 // footer builds the footer lines. trunc is "" when the result is complete.
-func footer(rows int, trunc string, shortened int, hit []string, cellLimit int, d time.Duration) string {
+func footer(rows int, trunc string, shortened int, hit []string, cellLimit int, d time.Duration, refine string) string {
 	parts := []string{plural(rows, "row")}
 	if trunc != "" {
 		parts = append(parts, trunc)
@@ -111,7 +117,7 @@ func footer(rows int, trunc string, shortened int, hit []string, cellLimit int, 
 		s += fmt.Sprintf("-- %s shortened (%s); pass max_cell (up to %d) to read more\n", plural(shortened, "cell"), strings.Join(names, ", "), cellLimit)
 	}
 	if trunc != "" {
-		s += "-- Refine with WHERE, LIMIT or an aggregate to see the rest.\n"
+		s += refine + "\n"
 	}
 	return s
 }
@@ -147,14 +153,18 @@ func Render(t Table, maxBytes, maxCell int, d time.Duration) (string, error) {
 	byBytes := fmt.Sprintf("truncated (%d-byte limit)", named)
 	moreThan := fmt.Sprintf("truncated (more than %d)", limit)
 
+	refine := t.Refine
+	if refine == "" {
+		refine = refineSQL
+	}
 	// The header must leave room for the longest footer it can need: an empty result, or none of the rows fitting.
 	cellLimit := t.CellLimit
 	if maxCell >= cellLimit {
 		cellLimit = 0
 	}
-	needed := footer(0, "", 0, nil, 0, d)
+	needed := footer(0, "", 0, nil, 0, d, refine)
 	if len(rows) > 0 || more {
-		needed = footer(0, byBytes, 0, nil, 0, d)
+		needed = footer(0, byBytes, 0, nil, 0, d, refine)
 	}
 	if len(prefix)+len(header)+len(needed) > maxBytes {
 		return "", fmt.Errorf("result header alone exceeds --max-bytes (%d bytes); select fewer columns", len(prefix)+len(header))
@@ -193,11 +203,11 @@ func Render(t Table, maxBytes, maxCell int, d time.Duration) (string, error) {
 		var f string
 		switch {
 		case !last:
-			f = footer(i+1, byBytes, shortened+cellsShortened, rowHit, cellLimit, d)
+			f = footer(i+1, byBytes, shortened+cellsShortened, rowHit, cellLimit, d, refine)
 		case more:
-			f = footer(i+1, moreThan, shortened+cellsShortened, rowHit, cellLimit, d)
+			f = footer(i+1, moreThan, shortened+cellsShortened, rowHit, cellLimit, d, refine)
 		default:
-			f = footer(i+1, "", shortened+cellsShortened, rowHit, cellLimit, d)
+			f = footer(i+1, "", shortened+cellsShortened, rowHit, cellLimit, d, refine)
 		}
 		if b.Len()+line.Len()+len(f) > maxBytes {
 			break
@@ -210,11 +220,11 @@ func Render(t Table, maxBytes, maxCell int, d time.Duration) (string, error) {
 
 	switch {
 	case written < len(rows):
-		b.WriteString(footer(written, byBytes, shortened, hit, cellLimit, d))
+		b.WriteString(footer(written, byBytes, shortened, hit, cellLimit, d, refine))
 	case more:
-		b.WriteString(footer(written, moreThan, shortened, hit, cellLimit, d))
+		b.WriteString(footer(written, moreThan, shortened, hit, cellLimit, d, refine))
 	default:
-		b.WriteString(footer(written, "", shortened, hit, cellLimit, d))
+		b.WriteString(footer(written, "", shortened, hit, cellLimit, d, refine))
 	}
 	return b.String(), nil
 }

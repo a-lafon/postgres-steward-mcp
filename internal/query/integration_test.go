@@ -108,7 +108,7 @@ func TestRestrictedExecution(t *testing.T) {
 
 	t.Run("write refused", func(t *testing.T) {
 		text, isErr := c.exec(t, "DELETE FROM exec.canary")
-		want := "ERROR: restricted mode: DeleteStmt statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW); start the server with --access-mode=unrestricted to run it"
+		want := "ERROR: restricted mode: DELETE statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW); start the server with --access-mode=unrestricted to run it"
 		if !isErr || text != want {
 			t.Errorf("got %v %q", isErr, text)
 		}

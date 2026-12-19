@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode"
 )
 
 // Kind is the class of an accepted statement.
@@ -154,7 +155,7 @@ func Check(sql string, p *Policy) (Statement, error) {
 	case "VariableShowStmt":
 		st.Kind = Show
 	default:
-		return Statement{}, fmt.Errorf(errNotAllowed, name)
+		return Statement{}, fmt.Errorf(errNotAllowed, statementWords(name))
 	}
 	seen := map[string]bool{}
 	calls := funcCalls(stmts[0])
@@ -210,6 +211,33 @@ func Classify(sql string) (count int, kind Kind, err error) {
 		return 1, Show, nil
 	}
 	return 1, Other, nil
+}
+
+// statementSQL spells the statement nodes whose name, cut into words, does not read as the SQL that produces them.
+var statementSQL = map[string]string{
+	"CreateStmt": "CREATE TABLE", "IndexStmt": "CREATE INDEX", "ViewStmt": "CREATE VIEW", "RuleStmt": "CREATE RULE",
+	"CreateSeqStmt": "CREATE SEQUENCE", "AlterSeqStmt": "ALTER SEQUENCE", "CreateTrigStmt": "CREATE TRIGGER",
+	"CreatedbStmt": "CREATE DATABASE", "DropdbStmt": "DROP DATABASE", "CreatePLangStmt": "CREATE LANGUAGE",
+	"DefineStmt": "CREATE AGGREGATE, OPERATOR or TYPE", "RefreshMatViewStmt": "REFRESH MATERIALIZED VIEW",
+	"RenameStmt": "ALTER … RENAME", "VariableSetStmt": "SET or RESET", "TransactionStmt": "transaction control",
+	"CheckPointStmt": "CHECKPOINT", "ClosePortalStmt": "CLOSE", "GrantStmt": "GRANT or REVOKE",
+	"GrantRoleStmt": "GRANT or REVOKE", "VacuumStmt": "VACUUM or ANALYZE",
+}
+
+// statementWords names a refused statement node in SQL words, since the node name is not what the user wrote:
+// DeleteStmt reads DELETE, AlterTableStmt ALTER TABLE.
+func statementWords(name string) string {
+	if s, ok := statementSQL[name]; ok {
+		return s
+	}
+	var b strings.Builder
+	for i, r := range strings.TrimSuffix(name, "Stmt") {
+		if i > 0 && unicode.IsUpper(r) {
+			b.WriteByte(' ')
+		}
+		b.WriteRune(unicode.ToUpper(r))
+	}
+	return b.String()
 }
 
 // parseStatements parses sql and returns the raw statements.
