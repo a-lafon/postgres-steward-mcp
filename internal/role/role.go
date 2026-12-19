@@ -4,6 +4,7 @@ package role
 
 import (
 	"bufio"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -51,8 +52,23 @@ func ValidName(name string) bool { return validName.MatchString(name) }
 
 // validVerifier is a SCRAM-SHA-256 verifier as PostgreSQL stores it, keys of 32 bytes. The lines of --from come from
 // other people and end inside a literal of a script a superuser runs: this pattern lets through no quote, backslash,
-// "$$" or space.
-var validVerifier = regexp.MustCompile(`^SCRAM-SHA-256\$[1-9][0-9]{0,9}:[A-Za-z0-9+/]+={0,2}\$[A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$`)
+// "$$" or space. At most 7 digits of iterations: PostgreSQL runs them all at CREATE ROLE, about 7 s for 9999999.
+var validVerifier = regexp.MustCompile(`^SCRAM-SHA-256\$[1-9][0-9]{0,6}:([A-Za-z0-9+/]+={0,2})\$([A-Za-z0-9+/]{43}=):([A-Za-z0-9+/]{43}=)$`)
+
+// isVerifier reports whether v is a verifier that PostgreSQL stores as it is. One that PostgreSQL cannot parse, a salt
+// that is not base64 for instance, is taken for a plain password and hashed: the text sent would then open the role.
+func isVerifier(v string) bool {
+	m := validVerifier.FindStringSubmatch(v)
+	if m == nil {
+		return false
+	}
+	for _, part := range m[1:] {
+		if _, err := base64.StdEncoding.Strict().DecodeString(part); err != nil {
+			return false
+		}
+	}
+	return true
+}
 
 // table is a schema-qualified table name, as the catalog writes it.
 type table struct{ schema, name string }
@@ -167,7 +183,7 @@ func readVerifiers(r io.Reader) ([]string, map[string]string, error) {
 		case !validName.MatchString(f[0]):
 			return nil, nil, fmt.Errorf("line %d: %q: use lower-case letters, digits and _, starting with a letter or _", n, f[0])
 		// Never quote the value: a password pasted by mistake would end in the terminal.
-		case !validVerifier.MatchString(f[1]):
+		case !isVerifier(f[1]):
 			return nil, nil, fmt.Errorf("line %d: not a SCRAM-SHA-256 verifier: SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>", n)
 		case verifiers[f[0]] != "":
 			return nil, nil, fmt.Errorf("line %d: %q is given twice", n, f[0])
@@ -236,7 +252,7 @@ func script(o options) string {
 		notice, password := "", ""
 		if v := o.verifiers[n]; v != "" {
 			// v matches validVerifier: it holds no quote and no "$$", and ends neither the literal nor the DO body.
-			notice = fmt.Sprintf(". Its password was not changed: to set the one sent, run ALTER ROLE %s PASSWORD ''%s''", n, v)
+			notice = ". Its password was not changed"
 			password = fmt.Sprintf(" PASSWORD '%s'", v)
 		}
 		w("DO $$ BEGIN")

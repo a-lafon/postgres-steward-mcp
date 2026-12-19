@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -828,6 +829,25 @@ func TestRequestPasswordReusesThePgpassEntry(t *testing.T) {
 	for _, uri := range []string{"postgres://alice@db.example.com:5433/app", "postgres://alice@other.example.com:5432/app"} {
 		if got, err := s.requestPassword(uri); err != nil || len(got) != 26 {
 			t.Errorf("%s: %q, %v; want a new password", uri, got, err)
+		}
+	}
+}
+
+// Without a database in the URI, PostgreSQL connects to the one named after the role: the command for the DBA names it.
+func TestPrintRequestDatabase(t *testing.T) {
+	t.Setenv("PGDATABASE", "")
+	for raw, want := range map[string]string{
+		"postgres://alice@db.example.com:5432/app": " -d app\n",
+		"postgres://alice@db.example.com:5432":     " -d alice\n",
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		(&session{out: &out}).printRequest(u, "verifier")
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("%s: output lacks %q:\n%s", raw, want, out.String())
 		}
 	}
 }
