@@ -91,7 +91,8 @@ func (r *Registry) DB() *db.DB { return r.d }
 func (r *Registry) Config() *config.Config { return r.cfg }
 
 // Policy returns the function policy of --allow-function and --deny-function, built at the first call, which also
-// logs its warnings in restricted mode and starts the parser: a registry without a tool that reads SQL does neither.
+// logs its warnings in restricted mode and starts the parser. query, explain and indexadv ask
+// for it when they register, whether or not --tools keeps their tools.
 func (r *Registry) Policy() *safesql.Policy {
 	r.policyOnce.Do(func() {
 		p, err := safesql.NewPolicy(r.cfg.AllowFunctions, r.cfg.DenyFunctions)

@@ -157,8 +157,7 @@ func TestFromVerifiers(t *testing.T) {
 		"-- The PASSWORD of each role is a SCRAM-SHA-256 verifier that the person sent, stored as it is: the\n-- password itself never left their machine.\n",
 		"\n  CREATE ROLE alice LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS\n    CONNECTION LIMIT 5 PASSWORD '" + verifier + "';\n",
 		"\n  CREATE ROLE bob LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS\n    CONNECTION LIMIT 5 PASSWORD '" + other + "';\n",
-		"    RAISE NOTICE 'role alice already exists: its attributes and settings are left untouched and it keeps the rights it has; only the grants of this script are applied. " +
-			"Its password was not changed: to set the one sent, run ALTER ROLE alice PASSWORD ''" + verifier + "''';\n",
+		"    RAISE NOTICE 'role alice already exists: its attributes and settings are left untouched and it keeps the rights it has; only the grants of this script are applied. Its password was not changed';\n",
 		"GRANT SELECT ON TABLE \"app\".\"orders\" TO alice, bob;\n",
 	} {
 		if !strings.Contains(out, want) {
@@ -213,7 +212,11 @@ func TestFromRefuses(t *testing.T) {
 		body + tail + "$$;DROP/**/TABLE/**/x;DO$$",
 		strings.Replace(verifier, "4096", "$$", 1),
 		strings.Replace(verifier, "4096", "0", 1),
-		strings.Replace(verifier, "4096", "99999999999", 1),
+		strings.Replace(verifier, "4096", "10000000", 1),                 // PostgreSQL runs them all at CREATE ROLE
+		strings.Replace(verifier, "AAECAwQFBgcICQoLDA0ODw==", "A", 1),    // not base64: PostgreSQL would hash the text as a password
+		strings.Replace(verifier, "AAECAwQFBgcICQoLDA0ODw==", "abc", 1),  // padding missing
+		strings.Replace(verifier, "AAECAwQFBgcICQoLDA0ODw==", "AB==", 1), // bits left over
+		strings.Replace(verifier, "Lzp8=:", "Lzp9=:", 1),                 // the same in StoredKey
 		strings.Replace(verifier, "SCRAM-SHA-256", "md5", 1),
 		strings.Replace(verifier, "SCRAM-SHA-256", "scram-sha-256", 1),
 		strings.Replace(verifier, "AAECAwQFBgcICQoLDA0ODw==", "", 1),

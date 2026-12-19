@@ -483,7 +483,7 @@ postgres-steward-mcp role --from - | psql -v ON_ERROR_STOP=1 -d app          # p
 postgres-steward-mcp role --from requests.txt | psql -v ON_ERROR_STOP=1 -d app
 ```
 
-A verifier is what PostgreSQL stores for a password, `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`, computed on the person's machine: the password itself never leaves it. A role that does not exist is created with the verifier as its password, stored as it is. A role that exists keeps its password, so that a line cannot take over a role such as the application's: the `NOTICE` gives the `ALTER ROLE <role> PASSWORD '<verifier>'` to run to change it on purpose. A line that is not a lower-case name and a well-formed verifier refuses the whole input, with its line number, and no script is printed.
+A verifier is what PostgreSQL stores for a password, `SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>`, computed on the person's machine: the password itself never leaves it. A role that does not exist is created with the verifier as its password, stored as it is. A role that exists keeps its password, so that a line cannot take over a role such as the application's: the `NOTICE` says so. To change it on purpose, run `ALTER ROLE <role> PASSWORD '<verifier>'` yourself. A line that is not a lower-case name and a well-formed verifier (base64 salt and keys, at most 9999999 iterations) refuses the whole input, with its line number, and no script is printed.
 
 | Level | What the role reads | What the tools keep |
 |---|---|---|

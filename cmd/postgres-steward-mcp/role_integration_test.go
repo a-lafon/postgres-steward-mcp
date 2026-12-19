@@ -507,7 +507,7 @@ func login(t *testing.T, db, role, password string) error {
 }
 
 // The lines that people send: a role that does not exist is created with the verifier as its password, and the
-// password then logs in. A role that exists keeps its password, and the NOTICE gives the statement to change it.
+// password then logs in. A role that exists keeps its password, and the NOTICE says so without repeating the verifier sent for it.
 func TestRoleFromVerifiers(t *testing.T) {
 	db := rerunDB(t, "role_from_new", "role_from_old")
 	adminExec(t, testpg.Admin(t), "CREATE ROLE role_from_old LOGIN PASSWORD 'old password'")
@@ -515,8 +515,8 @@ func TestRoleFromVerifiers(t *testing.T) {
 	got := runRoleInput(t, db, "role_from_new "+newV+"\nrole_from_old\t"+oldV+"\r\n", "--from", "-", "--table", "app.orders")
 
 	want := "NOTICE: role role_from_old already exists: its attributes and settings are left untouched and it keeps the rights it has; " +
-		"only the grants of this script are applied. Its password was not changed: to set the one sent, run ALTER ROLE role_from_old PASSWORD '" + oldV + "'"
-	if strings.Count(got, "already exists") != 1 || !strings.Contains(got, want) {
+		"only the grants of this script are applied. Its password was not changed"
+	if strings.Count(got, "already exists") != 1 || !strings.Contains(got, want) || strings.Contains(got, oldV) {
 		t.Errorf("notices %q, want %q", got, want)
 	}
 	if s := roleState(t, db, "role_from_new")["role_from_new"]; s != created+" orders=t" {

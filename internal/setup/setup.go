@@ -5,6 +5,7 @@ package setup
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -368,7 +369,8 @@ func (s *session) printRequest(u *url.URL, verifier string) {
 	s.say("", "Send this line to the DBA, by any channel; the password stays on this machine:")
 	s.say("", "%s %s", u.User.Username(), verifier)
 	key, _ := pgpassKey(withPassword(u, "")) // parsed without error before
-	s.say("", "The DBA pastes it into: postgres-steward-mcp role --from - | psql -v ON_ERROR_STOP=1 -d %s", key[2])
+	// Without a database in the URI, PostgreSQL connects to the one named after the role.
+	s.say("", "The DBA pastes it into: postgres-steward-mcp role --from - | psql -v ON_ERROR_STOP=1 -d %s", cmp.Or(key[2], u.User.Username()))
 	s.say("!", "Role %s cannot connect yet: the tools answer with a connection error until the DBA has run it; nothing more is to be done on this machine", u.User.Username())
 }
 
