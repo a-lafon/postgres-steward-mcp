@@ -3,10 +3,12 @@
 package role
 
 import (
+	"bufio"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -27,8 +29,13 @@ so a table can be opened later to an existing role.
 Without --table the role is an observer: it reads no table. It keeps the schema, locks,
 slow queries, health and migration review, and loses plans and index advice.
 
+With --from, each line names a role and gives its password as a SCRAM-SHA-256 verifier, which
+the person computed on their machine: "<role name> SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>".
+A role that does not exist is created with it; the password of a role that exists is not changed.
+
 Flags:
   --name    name of the role (default steward_observer); repeatable, one script for every name
+  --from    file of lines "<role name> <verifier>", one per person, or - for standard input; replaces --name
   --table   schema.table to open with SELECT on the whole table; repeatable
   -h, --help  print this help and exit
 `
@@ -38,17 +45,23 @@ const defaultName = "steward_observer"
 // validName keeps the role name a plain identifier: it is written unquoted in the script and inside its DO blocks.
 var validName = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,62}$`)
 
+// validVerifier is a SCRAM-SHA-256 verifier as PostgreSQL stores it, keys of 32 bytes. The lines of --from come from
+// other people and end inside a literal of a script a superuser runs: this pattern lets through no quote, backslash,
+// "$$" or space.
+var validVerifier = regexp.MustCompile(`^SCRAM-SHA-256\$[1-9][0-9]{0,9}:[A-Za-z0-9+/]+={0,2}\$[A-Za-z0-9+/]{43}=:[A-Za-z0-9+/]{43}=$`)
+
 // table is a schema-qualified table name, as the catalog writes it.
 type table struct{ schema, name string }
 
 type options struct {
-	names  []string
-	tables []table
+	names     []string
+	verifiers map[string]string // by role name, from --from
+	tables    []table
 }
 
-// Run runs the role subcommand with args (after "role") and returns the exit code.
-func Run(args []string, stdout, stderr io.Writer) int {
-	o, err := parseArgs(args)
+// Run runs the role subcommand with args (after "role") and returns the exit code. stdin is read by --from -.
+func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	o, err := parseArgs(args, stdin)
 	if errors.Is(err, flag.ErrHelp) {
 		_, _ = fmt.Fprint(stdout, Usage)
 		return 0
@@ -78,19 +91,46 @@ func (l *tableList) Set(s string) error {
 	return nil
 }
 
-func parseArgs(args []string) (options, error) {
+func parseArgs(args []string, stdin io.Reader) (options, error) {
 	var o options
 	fs := flag.NewFlagSet("role", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	var names nameList
 	var tables tableList
+	var from string
 	fs.Var(&names, "name", "")
+	fs.StringVar(&from, "from", "", "")
 	fs.Var(&tables, "table", "")
 	if err := fs.Parse(args); err != nil {
 		return o, err
 	}
 	if fs.NArg() > 0 {
 		return o, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	for _, t := range tables {
+		if !slices.Contains(o.tables, t) {
+			o.tables = append(o.tables, t)
+		}
+	}
+	if from != "" {
+		if len(names) > 0 {
+			return o, errors.New("--from names the roles: drop --name")
+		}
+		r := stdin
+		if from != "-" {
+			f, err := os.Open(from) // #nosec G304 -- the file the user names
+			if err != nil {
+				return o, fmt.Errorf("--from: %w", err)
+			}
+			defer func() { _ = f.Close() }()
+			r = f
+		}
+		var err error
+		o.names, o.verifiers, err = readVerifiers(r)
+		if err != nil {
+			return o, fmt.Errorf("--from: %w", err)
+		}
+		return o, nil
 	}
 	if len(names) == 0 {
 		names = nameList{defaultName}
@@ -104,12 +144,40 @@ func parseArgs(args []string) (options, error) {
 		}
 		o.names = append(o.names, n)
 	}
-	for _, t := range tables {
-		if !slices.Contains(o.tables, t) {
-			o.tables = append(o.tables, t)
-		}
-	}
 	return o, nil
+}
+
+// readVerifiers reads the lines "<role name> <verifier>" of r, and refuses the whole input at the first line that
+// is anything else. Blank lines are skipped.
+func readVerifiers(r io.Reader) ([]string, map[string]string, error) {
+	var names []string
+	verifiers := map[string]string{}
+	sc := bufio.NewScanner(r)
+	for n := 1; sc.Scan(); n++ {
+		f := strings.FieldsFunc(strings.TrimSuffix(sc.Text(), "\r"), func(c rune) bool { return c == ' ' || c == '\t' })
+		switch {
+		case len(f) == 0:
+			continue
+		case len(f) != 2:
+			return nil, nil, fmt.Errorf("line %d: want <role name> <verifier>, separated by a space", n)
+		case !validName.MatchString(f[0]):
+			return nil, nil, fmt.Errorf("line %d: %q: use lower-case letters, digits and _, starting with a letter or _", n, f[0])
+		// Never quote the value: a password pasted by mistake would end in the terminal.
+		case !validVerifier.MatchString(f[1]):
+			return nil, nil, fmt.Errorf("line %d: not a SCRAM-SHA-256 verifier: SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>", n)
+		case verifiers[f[0]] != "":
+			return nil, nil, fmt.Errorf("line %d: %q is given twice", n, f[0])
+		}
+		names = append(names, f[0])
+		verifiers[f[0]] = f[1]
+	}
+	if err := sc.Err(); err != nil {
+		return nil, nil, err
+	}
+	if len(names) == 0 {
+		return nil, nil, errors.New("no line names a role")
+	}
+	return names, verifiers, nil
 }
 
 // script returns the SQL that creates the roles described by o, or applies the grants to those that exist.
@@ -137,11 +205,16 @@ func script(o options) string {
 	w("")
 	w("BEGIN;")
 	w("")
-	var pw []string
-	for _, n := range o.names {
-		pw = append(pw, "\\password "+n)
+	if o.verifiers != nil {
+		w("-- The PASSWORD of each role is a SCRAM-SHA-256 verifier that the person sent, stored as it is: the")
+		w("-- password itself never left their machine.")
+	} else {
+		var pw []string
+		for _, n := range o.names {
+			pw = append(pw, "\\password "+n)
+		}
+		w("-- No password here: set it afterwards with %s in psql, which keeps it out of the logs.", strings.Join(pw, ", "))
 	}
-	w("-- No password here: set it afterwards with %s in psql, which keeps it out of the logs.", strings.Join(pw, ", "))
 	w("-- The server holds up to %d connections: CONNECTION LIMIT is %d times the number of server", db.MaxConns, db.MaxConns)
 	w("-- instances that share this role. Change %d below if several instances use it.", db.MaxConns)
 	w("--")
@@ -156,13 +229,19 @@ func script(o options) string {
 	w("-- A role that already exists is left as it is: its attributes, password and settings are not changed,")
 	w("-- and it keeps every right it already has. It only receives the grants that follow.")
 	for _, n := range o.names {
+		notice, password := "", ""
+		if v := o.verifiers[n]; v != "" {
+			// v matches validVerifier: it holds no quote and no "$$", and ends neither the literal nor the DO body.
+			notice = fmt.Sprintf(". Its password was not changed: to set the one sent, run ALTER ROLE %s PASSWORD ''%s''", n, v)
+			password = fmt.Sprintf(" PASSWORD '%s'", v)
+		}
 		w("DO $$ BEGIN")
 		w("  IF EXISTS (SELECT FROM pg_roles WHERE rolname = '%s') THEN", n)
-		w("    RAISE NOTICE 'role %s already exists: its attributes and settings are left untouched and it keeps the rights it has; only the grants of this script are applied';", n)
+		w("    RAISE NOTICE 'role %s already exists: its attributes and settings are left untouched and it keeps the rights it has; only the grants of this script are applied%s';", n, notice)
 		w("    RETURN;")
 		w("  END IF;")
 		w("  CREATE ROLE %s LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS", n)
-		w("    CONNECTION LIMIT %d;", db.MaxConns)
+		w("    CONNECTION LIMIT %d%s;", db.MaxConns, password)
 		w("  ALTER ROLE %s SET default_transaction_read_only = on;", n)
 		w("  ALTER ROLE %s SET statement_timeout = '30s';", n)
 		w("  BEGIN")

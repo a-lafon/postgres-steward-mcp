@@ -4,6 +4,11 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
 	"net/url"
 	"os/exec"
 	"strings"
@@ -350,7 +355,15 @@ func TestRoleWithoutAdminOfReadAllStats(t *testing.T) {
 // notices and warnings it raised.
 func runRole(t *testing.T, db string, args ...string) string {
 	t.Helper()
-	out, err := exec.Command(binary, append([]string{"role"}, args...)...).Output()
+	return runRoleInput(t, db, "", args...)
+}
+
+// runRoleInput is runRole with stdin as the standard input of the role subcommand.
+func runRoleInput(t *testing.T, db, stdin string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(binary, append([]string{"role"}, args...)...)
+	cmd.Stdin = strings.NewReader(stdin)
+	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("role %v: %v", args, err)
 	}
@@ -459,5 +472,64 @@ func TestRoleBatchWithAnExistingRole(t *testing.T) {
 		if state[n] != want+" orders=f" {
 			t.Errorf("%s: %s, want %s orders=f", n, state[n], want)
 		}
+	}
+}
+
+// scramVerifier computes the SCRAM-SHA-256 verifier of password, as RFC 7677 and PostgreSQL define it, with a fixed
+// salt: the test needs a valid verifier, not a secret one.
+func scramVerifier(t *testing.T, password string) string {
+	t.Helper()
+	salt := []byte("0123456789abcdef")
+	salted, err := pbkdf2.Key(sha256.New, password, salt, 4096, sha256.Size)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := func(msg string) []byte { m := hmac.New(sha256.New, salted); m.Write([]byte(msg)); return m.Sum(nil) }
+	stored := sha256.Sum256(mac("Client Key"))
+	b64 := base64.StdEncoding.EncodeToString
+	return "SCRAM-SHA-256$4096:" + b64(salt) + "$" + b64(stored[:]) + ":" + b64(mac("Server Key"))
+}
+
+// login connects to db as role with password and returns the error.
+func login(t *testing.T, db, role, password string) error {
+	t.Helper()
+	u, err := url.Parse(testpg.DSN(testpg.RO(t), db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.User = url.UserPassword(role, password)
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, u.String())
+	if err == nil {
+		_ = c.Close(ctx)
+	}
+	return err
+}
+
+// The lines that people send: a role that does not exist is created with the verifier as its password, and the
+// password then logs in. A role that exists keeps its password, and the NOTICE gives the statement to change it.
+func TestRoleFromVerifiers(t *testing.T) {
+	db := rerunDB(t, "role_from_new", "role_from_old")
+	adminExec(t, testpg.Admin(t), "CREATE ROLE role_from_old LOGIN PASSWORD 'old password'")
+	newV, oldV := scramVerifier(t, "new one"), scramVerifier(t, "taken over")
+	got := runRoleInput(t, db, "role_from_new "+newV+"\nrole_from_old\t"+oldV+"\r\n", "--from", "-", "--table", "app.orders")
+
+	want := "NOTICE: role role_from_old already exists: its attributes and settings are left untouched and it keeps the rights it has; " +
+		"only the grants of this script are applied. Its password was not changed: to set the one sent, run ALTER ROLE role_from_old PASSWORD '" + oldV + "'"
+	if strings.Count(got, "already exists") != 1 || !strings.Contains(got, want) {
+		t.Errorf("notices %q, want %q", got, want)
+	}
+	if s := roleState(t, db, "role_from_new")["role_from_new"]; s != created+" orders=t" {
+		t.Errorf("role_from_new: %s", s)
+	}
+	if err := login(t, db, "role_from_new", "new one"); err != nil {
+		t.Errorf("login with the password of the verifier: %v", err)
+	}
+	if err := login(t, db, "role_from_old", "old password"); err != nil {
+		t.Errorf("existing role, its own password: %v", err)
+	}
+	var pgErr *pgconn.PgError
+	if err := login(t, db, "role_from_old", "taken over"); !errors.As(err, &pgErr) || pgErr.Code != "28P01" {
+		t.Errorf("existing role, the password of the line: %v, want SQLSTATE 28P01", err)
 	}
 }

@@ -2,13 +2,14 @@ package role
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
 )
 
 func run(args ...string) (int, string, string) {
 	var out, errOut bytes.Buffer
-	code := Run(args, &out, &errOut)
+	code := Run(args, strings.NewReader(""), &out, &errOut)
 	return code, out.String(), errOut.String()
 }
 
@@ -133,5 +134,112 @@ func TestArgs(t *testing.T) {
 	code, out, _ := run("--help")
 	if code != 0 || out != Usage {
 		t.Errorf("--help: code %d, stdout %q", code, out)
+	}
+}
+
+// Computed by scramVerifier of internal/setup for the password ABCDEFGHIJKLMNOPQRSTUVWXYZ and the salt 0..15.
+const verifier = "SCRAM-SHA-256$4096:AAECAwQFBgcICQoLDA0ODw==$ivsv+koYh1WYIf3LUN76OJYYrVY3868qvAAiN2KLzp8=:Qd2tMtA2ukDydPiL5Tn0IRqjrQvsMcPCBYemI00P8JY="
+
+func runFrom(input string, args ...string) (int, string, string) {
+	var out, errOut bytes.Buffer
+	code := Run(append([]string{"--from", "-"}, args...), strings.NewReader(input), &out, &errOut)
+	return code, out.String(), errOut.String()
+}
+
+func TestFromVerifiers(t *testing.T) {
+	other := strings.Replace(verifier, "AAECAwQFBgcICQoLDA0ODw==", "c2FsdA==", 1)
+	code, out, errOut := runFrom("\n  alice "+verifier+"  \r\n\n\tbob\t\t"+other+"\r\n   \n", "--table", "app.orders")
+	if code != 0 || errOut != "" {
+		t.Fatalf("code %d, stderr %q", code, errOut)
+	}
+	for _, want := range []string{
+		"-- Roles alice, bob of postgres-steward-mcp, observer with 1 table(s) opened.\n",
+		"-- The PASSWORD of each role is a SCRAM-SHA-256 verifier that the person sent, stored as it is: the\n-- password itself never left their machine.\n",
+		"\n  CREATE ROLE alice LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS\n    CONNECTION LIMIT 5 PASSWORD '" + verifier + "';\n",
+		"\n  CREATE ROLE bob LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS\n    CONNECTION LIMIT 5 PASSWORD '" + other + "';\n",
+		"    RAISE NOTICE 'role alice already exists: its attributes and settings are left untouched and it keeps the rights it has; only the grants of this script are applied. " +
+			"Its password was not changed: to set the one sent, run ALTER ROLE alice PASSWORD ''" + verifier + "''';\n",
+		"GRANT SELECT ON TABLE \"app\".\"orders\" TO alice, bob;\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("script lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "\\password") {
+		t.Errorf("script asks for \\password:\n%s", out)
+	}
+}
+
+// A file works like standard input, and the --from file is read once the flags are all parsed.
+func TestFromFile(t *testing.T) {
+	path := t.TempDir() + "/lines"
+	if err := os.WriteFile(path, []byte("alice "+verifier+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errOut := run("--from", path)
+	if code != 0 || errOut != "" || !strings.Contains(out, "CREATE ROLE alice LOGIN") {
+		t.Errorf("code %d, stderr %q, stdout %q", code, errOut, out)
+	}
+	code, out, errOut = run("--from", path+".missing")
+	if code != 2 || out != "" || !strings.HasPrefix(errOut, "error: --from: open "+path+".missing: ") {
+		t.Errorf("missing file: code %d, stdout %q, stderr %q", code, out, errOut)
+	}
+}
+
+// The lines come from other people and end in a script that a superuser runs: any line that is not a plain name and
+// a well-formed verifier refuses the whole input, and nothing of it reaches the output.
+func TestFromRefuses(t *testing.T) {
+	const good = "alice " + verifier + "\n"
+	tail := verifier[len(verifier)-1:]
+	body := verifier[:len(verifier)-1]
+	tests := []struct{ input, want string }{
+		{good + "bob\n", "line 2: want <role name> <verifier>, separated by a space"},
+		{good + "bob " + verifier + " extra\n", "line 2: want <role name> <verifier>, separated by a space"},
+		{"alice " + verifier + "'; DROP ROLE postgres; --", "line 1: want <role name> <verifier>, separated by a space"},
+		{"Alice " + verifier, `line 1: "Alice": use lower-case letters, digits and _, starting with a letter or _`},
+		{"al'ice " + verifier, `line 1: "al'ice": use lower-case letters, digits and _, starting with a letter or _`},
+		{"alice;drop " + verifier, `line 1: "alice;drop": use lower-case letters, digits and _, starting with a letter or _`},
+		{good + "alice " + verifier, `line 2: "alice" is given twice`},
+		{"\n\n \r\n", "no line names a role"},
+		{"", "no line names a role"},
+	}
+	notVerifier := "line 1: not a SCRAM-SHA-256 verifier: SCRAM-SHA-256$<iterations>:<salt>$<StoredKey>:<ServerKey>"
+	for _, v := range []string{
+		"hunter2",                              // a password pasted by mistake: never echoed
+		body + "'",                             // ends the literal
+		body + "';DROP/**/ROLE/**/postgres;--", // and runs SQL
+		body + "\\",                            // escapes
+		body + "$$",                            // ends the DO body
+		body + tail + "$$;DROP/**/TABLE/**/x;DO$$",
+		strings.Replace(verifier, "4096", "$$", 1),
+		strings.Replace(verifier, "4096", "0", 1),
+		strings.Replace(verifier, "4096", "99999999999", 1),
+		strings.Replace(verifier, "SCRAM-SHA-256", "md5", 1),
+		strings.Replace(verifier, "SCRAM-SHA-256", "scram-sha-256", 1),
+		strings.Replace(verifier, "AAECAwQFBgcICQoLDA0ODw==", "", 1),
+		strings.Replace(verifier, "AAECAwQFBgcICQoLDA0ODw==", "AAEC-_QFBgcICQoLDA0ODw==", 1), // URL-safe base64
+		strings.Replace(verifier, "ivsv+", "ivsv", 1),                                        // StoredKey not 32 bytes
+		verifier[:len(verifier)-2] + "\u00a0=",                                               // a non-ASCII space
+		verifier + "x",
+		"x" + verifier,
+	} {
+		tests = append(tests, struct{ input, want string }{"alice " + v + "\n", notVerifier})
+	}
+	for _, tt := range tests {
+		code, out, errOut := runFrom(tt.input)
+		if want := "error: --from: " + tt.want + "\n"; code != 2 || out != "" || errOut != want {
+			t.Errorf("%q: code %d, stdout %q, stderr %q, want %q", tt.input, code, out, errOut, want)
+		}
+	}
+	// A line break inside the verifier makes two lines; the first is refused, the second never read.
+	if code, out, _ := runFrom("alice " + body + "\n" + tail + "'; DROP ROLE postgres; --\n"); code != 2 || out != "" {
+		t.Errorf("verifier cut by a line break: code %d, stdout %q", code, out)
+	}
+}
+
+func TestFromArgs(t *testing.T) {
+	code, out, errOut := runFrom("alice "+verifier, "--name", "bob")
+	if code != 2 || out != "" || errOut != "error: --from names the roles: drop --name\n" {
+		t.Errorf("--from with --name: code %d, stdout %q, stderr %q", code, out, errOut)
 	}
 }
