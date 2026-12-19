@@ -212,6 +212,43 @@ func TestSkippedQueries(t *testing.T) {
 	}
 }
 
+// A query on a schema the role has no USAGE on is skipped with the error PostgreSQL gives that role; the
+// others are still analyzed.
+func TestClosedSchemaSkipped(t *testing.T) {
+	text := queryTool(t, eventsQuery, "SELECT * FROM no_usage.hidden WHERE id = 1")
+	want := "Skipped: Q2 (permission denied for schema no_usage)"
+	if !strings.Contains(text, want) || !strings.Contains(text, eventsIndex) {
+		t.Errorf("missing %q or %q in:\n%s", want, eventsIndex, text)
+	}
+}
+
+// The same holds for a call to a function of a closed schema.
+func TestClosedSchemaFunctionSkipped(t *testing.T) {
+	// One row: ANALYZE of an empty table is only known through last_analyze, reported late on PostgreSQL 14.
+	name := tempDB(t, true, "CREATE TABLE t (id int, k int)", "INSERT INTO t VALUES (1, 1)", "ANALYZE t",
+		"CREATE SCHEMA closed", "CREATE FUNCTION closed.f(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT $1'")
+	text, isErr := call(t, testpg.DSN(testpg.RO(t), name), "analyze_query_indexes", map[string]any{"queries": []string{
+		"SELECT * FROM t WHERE k = 1", "SELECT closed.f(id) FROM t WHERE k = 1"}})
+	if isErr || !strings.Contains(text, "(1 query, ") || !strings.HasSuffix(text, "\nSkipped: Q2 (permission denied for schema closed)\n") {
+		t.Errorf("got %v:\n%s", isErr, text)
+	}
+}
+
+func TestWorkloadClosedSchemaSkipped(t *testing.T) {
+	lowerThresholds(t)
+	resetStatements(t)
+	repeat(t, testpg.Admin(t), 60, "SELECT * FROM no_usage.hidden WHERE id = 1")
+	repeat(t, testpg.RO(t), 60, eventsQuery)
+	text, isErr := call(t, testpg.RO(t), "analyze_workload_indexes", map[string]any{})
+	if isErr {
+		t.Fatal(text)
+	}
+	want := regexp.MustCompile(`(?m)^Skipped: Q\d \(permission denied for schema no_usage\)$`)
+	if !want.MatchString(text) || !strings.Contains(text, eventsIndex) {
+		t.Errorf("missing %q or %q in:\n%s", want, eventsIndex, text)
+	}
+}
+
 func TestActivityViewSkipped(t *testing.T) {
 	text := queryTool(t, "SELECT * FROM events e JOIN pg_stat_activity a ON a.pid = e.id WHERE e.account_id = 1")
 	want := "Skipped: Q1 (restricted mode: pg_stat_activity is not allowed, since query texts carry the values of other sessions; analyze_locks shows the lock waits"
