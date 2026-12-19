@@ -12,8 +12,6 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
-	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
 
@@ -74,21 +72,10 @@ type workloadArgs struct {
 	Method         *string `json:"method"`
 }
 
-// Register adds analyze_query_indexes and analyze_workload_indexes to r. It panics when --allow-function or
-// --deny-function holds an invalid pattern.
+// Register adds analyze_query_indexes and analyze_workload_indexes to r.
 func Register(r *server.Registry) {
 	cfg := r.Config()
-	policy, err := safesql.NewPolicy(cfg.AllowFunctions, cfg.DenyFunctions)
-	if err != nil {
-		panic(fmt.Sprintf("indexadv: %v", err))
-	}
-	if cfg.AccessMode == config.Restricted {
-		for _, w := range policy.Warnings() {
-			r.Warn(w)
-		}
-	}
-	safesql.Warm()
-	a := &advisor{cfg: cfg, policy: policy, db: r.DB()}
+	a := &advisor{cfg: cfg, policy: r.Policy(), db: r.DB()}
 	r.Add(server.Tool{
 		Group: "index",
 		Title: "Index advice for queries",

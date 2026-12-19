@@ -254,6 +254,23 @@ func TestWarnOnce(t *testing.T) {
 	}
 }
 
+// Three tools ask for the policy: it is built once, and its warnings are logged once, in restricted mode only.
+func TestPolicyBuiltOnce(t *testing.T) {
+	const warning = "--allow-function=pg_terminate_backend re-enables functions denied by default\n"
+	logs := captureLog(t)
+	r := newRegistry(t, "--allow-function=pg_terminate_backend")
+	if p := r.Policy(); p == nil || p != r.Policy() {
+		t.Fatal("Policy returned two policies")
+	}
+	if got := strings.Count(logs(), warning); got != 1 {
+		t.Errorf("warning logged %d times, want 1; log = %q", got, logs())
+	}
+	newRegistry(t, "--access-mode=unrestricted", "--allow-function=pg_terminate_backend").Policy()
+	if got := strings.Count(logs(), warning); got != 1 {
+		t.Errorf("unrestricted mode logged the warning; log = %q", logs())
+	}
+}
+
 func TestAddPanics(t *testing.T) {
 	ok := func(context.Context, json.RawMessage) (string, error) { return "", nil }
 	withSchema := func(name, schema string) Tool {

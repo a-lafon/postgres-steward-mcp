@@ -20,6 +20,7 @@ import (
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/format"
+	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
 )
 
 // logWriter receives the log lines of this package; tests replace it.
@@ -54,6 +55,9 @@ type Registry struct {
 	mu     sync.Mutex
 	names  map[string]bool
 	warned map[string]bool
+
+	policyOnce sync.Once
+	policy     *safesql.Policy
 }
 
 // New builds the MCP server (name, version, instructions) and an empty registry.
@@ -85,6 +89,26 @@ func (r *Registry) DB() *db.DB { return r.d }
 
 // Config returns the process configuration.
 func (r *Registry) Config() *config.Config { return r.cfg }
+
+// Policy returns the function policy of --allow-function and --deny-function, built at the first call, which also
+// logs its warnings in restricted mode and starts the parser: a registry without a tool that reads SQL does neither.
+func (r *Registry) Policy() *safesql.Policy {
+	r.policyOnce.Do(func() {
+		p, err := safesql.NewPolicy(r.cfg.AllowFunctions, r.cfg.DenyFunctions)
+		if err != nil {
+			// config.Parse validates the patterns, so this is a programming error.
+			panic(fmt.Sprintf("server: build function policy: %v", err))
+		}
+		if r.cfg.AccessMode == config.Restricted {
+			for _, w := range p.Warnings() {
+				r.Warn(w)
+			}
+		}
+		safesql.Warm()
+		r.policy = p
+	})
+	return r.policy
+}
 
 // Warn writes line to stderr, once per distinct text for the process lifetime.
 func (r *Registry) Warn(line string) {
