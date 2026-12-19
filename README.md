@@ -220,7 +220,7 @@ The person's connection then works. Until then, a tool answers with the connecti
 
 **For a team**, it is the same, once per person: each one runs `setup --request` and sends their line, and the DBA pastes them all at once, or keeps them in a file and runs `role --from requests.txt`. Nobody sets or sends a password. `--table` opens its tables to every role of the input; to manage them in one place, grant them to a group ([Who did what](#who-did-what)).
 
-The shared way still works, without any verifier: one role from `role`, its password set by the DBA with `\password`, and the same URI and password given to everyone. That password travels, and PostgreSQL then sees one role: people are told apart by the application name only, which it does not check.
+The shared way still works: one role from `role`, its password set with `\password`, and the same URI and password given to everyone.
 
 ### Any other client
 
