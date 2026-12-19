@@ -262,8 +262,23 @@ func TestRoleAuditWritePrivileges(t *testing.T) {
 
 	run("GRANT TRUNCATE ON public.c TO audit_wset", "GRANT INSERT ON public.a TO audit_wgroup", "GRANT DELETE ON public.d TO PUBLIC")
 	if got, want := audit(), "role audit_writer: reads 1 of 4 tables and views: public.a\n"+
-		fmt.Sprintf(warning, "4 table(s) or view(s)"+how+"public.a, public.b, public.c, public.d"); got != want {
+		fmt.Sprintf(warning, "3 table(s) or view(s)"+how+"public.a, public.b, public.c")+
+		fmt.Sprintf(warning, "1 table(s) or view(s) through a grant to PUBLIC, which every role holds: public.d"); got != want {
 		t.Errorf("group, SET ROLE and PUBLIC, log:\n%s\nwant:\n%s", got, want)
+	}
+
+	// A table is written only through a role that may use its schema, as pg_cron's job_run_details, whose DELETE
+	// PUBLIC holds, in a schema the role cannot use. audit_wset uses half: through it, PUBLIC's DELETE on half.p
+	// and its own TRUNCATE on half.x write; audit_writer's own DELETE on half.y does not, nor anything in shut.
+	run("CREATE SCHEMA shut", "CREATE TABLE shut.p (id int)", "CREATE TABLE shut.o (id int)",
+		"GRANT DELETE ON shut.p TO PUBLIC", "GRANT DELETE ON shut.o TO audit_writer",
+		"CREATE SCHEMA half", "GRANT USAGE ON SCHEMA half TO audit_wset",
+		"CREATE TABLE half.p (id int)", "CREATE TABLE half.x (id int)", "CREATE TABLE half.y (id int)",
+		"GRANT DELETE ON half.p TO PUBLIC", "GRANT TRUNCATE ON half.x TO audit_wset", "GRANT DELETE ON half.y TO audit_writer")
+	if got, want := audit(), "role audit_writer: reads 1 of 9 tables and views: public.a\n"+
+		fmt.Sprintf(warning, "4 table(s) or view(s)"+how+"half.x, public.a, public.b, public.c")+
+		fmt.Sprintf(warning, "2 table(s) or view(s) through a grant to PUBLIC, which every role holds: half.p, public.d"); got != want {
+		t.Errorf("schema USAGE, log:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -383,6 +398,18 @@ func TestRoleAuditCountsEveryWayToRead(t *testing.T) {
 		"CREATE TABLE public.via_set (v text)",
 		"GRANT SELECT ON public.via_set TO audit_setter_group",
 		"CREATE TABLE public.closed (v text)",
+		// As pg_cron's cron.job: an extension table every role may read, in a schema the role cannot use. It is
+		// left out of the count, and pg_stats shows its values; under row-level security pg_stats hides them.
+		"CREATE SCHEMA cronx",
+		"CREATE TABLE cronx.job (command text)",
+		"CREATE TABLE cronx.run (command text)",
+		"ALTER TABLE cronx.run ENABLE ROW LEVEL SECURITY",
+		"ALTER EXTENSION pg_stat_statements ADD TABLE cronx.job",
+		"ALTER EXTENSION pg_stat_statements ADD TABLE cronx.run",
+		"GRANT SELECT ON cronx.job, cronx.run TO PUBLIC",
+		"INSERT INTO cronx.job SELECT 'VACUUM secret_' || i % 3 FROM generate_series(1, 100) i",
+		"INSERT INTO cronx.run SELECT * FROM cronx.job",
+		"ANALYZE cronx.job, cronx.run",
 	} {
 		if _, err := tdb.Exec(ctx, s); err != nil {
 			t.Fatalf("%s: %v", s, err)
@@ -404,5 +431,90 @@ func TestRoleAuditCountsEveryWayToRead(t *testing.T) {
 	}
 	if want := "role audit_setter: reads 3 of 4 tables and views: hidden.t, public.ext, public.via_set"; acc.String() != want || acc.ReadsAll {
 		t.Errorf("access = %q, reads all = %v; want %q, false", acc.String(), acc.ReadsAll, want)
+	}
+	if want := "WARNING: role audit_setter: pg_stats shows it the column statistics, samples of values included, of 1 extension table(s) that PUBLIC or pg_monitor may read, which the count above and --require-observer leave out: cronx.job"; acc.UncountedWarning() != want {
+		t.Errorf("uncounted = %q, want %q", acc.UncountedWarning(), want)
+	}
+	// What the line says, seen by the role itself.
+	got := scalar[string](t, d, "SELECT coalesce(string_agg(tablename, ', '), '') FROM pg_stats WHERE schemaname = 'cronx' AND most_common_vals::text LIKE '%VACUUM secret_%'")
+	if want := "job"; got != want {
+		t.Errorf("pg_stats of cronx = %q, want %q", got, want)
+	}
+
+	// setup takes its "can only read" from writes: a write that only PUBLIC holds still counts.
+	if _, err := tdb.Exec(ctx, "GRANT DELETE ON public.closed TO PUBLIC"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if _, writes, err := AuditRole(ctx, tx); err != nil || !writes {
+			t.Errorf("AuditRole: writes = %v, err = %v; want true for a DELETE granted to PUBLIC", writes, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// slowProxy forwards TCP connections to target, every one after the first only after delay.
+func slowProxy(t *testing.T, target string, delay time.Duration) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	var n atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(first bool) {
+				defer func() { _ = c.Close() }()
+				if !first {
+					time.Sleep(delay)
+				}
+				up, err := net.Dial("tcp", target)
+				if err != nil {
+					return
+				}
+				defer func() { _ = up.Close() }()
+				go func() { _, _ = io.Copy(up, c) }()
+				_, _ = io.Copy(c, up)
+			}(n.Add(1) == 1)
+		}
+	}()
+	return ln.Addr().String()
+}
+
+// Closing the pool while the audit waits for its connection, as a refusal of --require-observer does, is a
+// shutdown: no "role audit failed" line.
+func TestRoleAuditStoppedByClose(t *testing.T) {
+	u, err := url.Parse(testpg.RO(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The caller holds the first connection, so the audit dials the second one, which waits.
+	u.Host = slowProxy(t, u.Host, 2*time.Second)
+	logs := captureLog(t)
+	d := open(t, u.String())
+	scalar[int](t, d, "SELECT 1")
+	d.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		d.mu.Lock()
+		st := d.audit
+		d.mu.Unlock()
+		if st != auditRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the audit still runs after the pool was closed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if strings.Contains(logs(), "role audit failed") {
+		t.Errorf("log = %q, want no audit failure", logs())
 	}
 }

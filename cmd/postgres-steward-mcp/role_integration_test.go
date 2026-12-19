@@ -150,9 +150,10 @@ func TestRoleOpenTable(t *testing.T) {
 		t.Fatalf("exit code = %d, exited = %v, want 1", code, ok)
 	}
 	want := "error: --require-observer: role role_open: reads 1 of 2 tables and views: app.orders; the observer level reads none (postgres-steward-mcp role --help)\n"
-	// The audit the check's connection starts may log its own line before the process exits.
-	if got := refused.stderr.String(); !strings.Contains(got, want) {
-		t.Errorf("stderr = %q, want it to contain %q", got, want)
+	// The audit the check's connection starts may log its own line before the process exits, but no failure: the
+	// refusal closed its pool.
+	if got := refused.stderr.String(); !strings.Contains(got, want) || strings.Contains(got, "role audit failed") {
+		t.Errorf("stderr = %q, want it to contain %q and no audit failure", got, want)
 	}
 }
 
