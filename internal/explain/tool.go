@@ -78,19 +78,9 @@ type args struct {
 	} `json:"hypothetical_indexes"`
 }
 
-// Register adds explain_query to r. It panics when --allow-function or --deny-function holds an invalid pattern.
+// Register adds explain_query to r.
 func Register(r *server.Registry) {
-	cfg := r.Config()
-	policy, err := safesql.NewPolicy(cfg.AllowFunctions, cfg.DenyFunctions)
-	if err != nil {
-		panic(fmt.Sprintf("explain: %v", err))
-	}
-	if cfg.AccessMode == config.Restricted {
-		for _, w := range policy.Warnings() {
-			r.Warn(w)
-		}
-	}
-	safesql.Warm()
+	cfg, policy := r.Config(), r.Policy()
 	r.Add(server.Tool{
 		Group: "explain",
 		Title: "Explain query",

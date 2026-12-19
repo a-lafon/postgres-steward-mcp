@@ -19,21 +19,9 @@ import (
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
 
-// Register adds execute_sql to r. In restricted mode it also logs the warnings of the function policy.
+// Register adds execute_sql to r.
 func Register(r *server.Registry) {
-	cfg := r.Config()
-	safesql.Warm()
-	policy, err := safesql.NewPolicy(cfg.AllowFunctions, cfg.DenyFunctions)
-	if err != nil {
-		// config.Parse validates the patterns, so this is a programming error.
-		panic(fmt.Sprintf("query: build function policy: %v", err))
-	}
-	if cfg.AccessMode == config.Restricted {
-		for _, w := range policy.Warnings() {
-			r.Warn(w)
-		}
-	}
-	r.Add(executeSQLTool(cfg, r.DB(), policy))
+	r.Add(executeSQLTool(r.Config(), r.DB(), r.Policy()))
 }
 
 func executeSQLTool(cfg *config.Config, run *db.DB, policy *safesql.Policy) server.Tool {
