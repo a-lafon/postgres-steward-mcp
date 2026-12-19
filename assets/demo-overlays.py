@@ -1,33 +1,49 @@
-"""Writes the overlays of the README demo: one caption band per scene, and one highlight frame for scenes 1 to 3.
+"""Writes the overlays of the README demos: the caption bands and the highlight frames of demo.gif and install.gif.
 
-Used by the post-processing described at the top of assets/demo.tape. Needs rsvg-convert.
+Used by the post-processing described at the top of assets/demo.tape and assets/install.tape. Needs rsvg-convert.
 """
 
 import subprocess
 
-W, H, BAND_Y = 1640, 1256, 1186
+W = 1640
 AMBER, CREAM, GREEN = "#e39a2d", "#ece4d4", "#1e3b36"
+DEMO, INSTALL = (1256, 1186), (846, 776)  # height of the published GIF, y of its caption band
+
+
+def amber(text):
+    return f"<tspan fill='{AMBER}'>{text}</tspan>"
+
 
 CAPTIONS = {
-    0: "Claude Code on production, through Postgres Steward and a read-only role.",  # until the first frame appears
-    1: f"billing-api sent email = <tspan fill='{AMBER}'>'mary.smith@example.org'</tspan>. "
-    f"The agent sees email = <tspan fill='{AMBER}'>$1</tspan>.",
-    2: "Ask for the row. PostgreSQL refuses: the role cannot read that table.",
-    3: "Test an index without creating it.",
+    "cap0": (DEMO, "Claude Code on production, through Postgres Steward and a read-only role."),  # until the first frame
+    "cap1": (DEMO, "billing-api sent email = " + amber("'mary.smith@example.org'") + ". The agent sees email = " + amber("$1") + "."),
+    "cap2": (DEMO, "Ask for the row. PostgreSQL refuses: the role cannot read that table."),
+    "cap3": (DEMO, "Test an index without creating it."),
+    "icap1": (INSTALL, "Alice's laptop. She asks for a role: her password is generated into her ~/.pgpass."),
+    "icap2": (INSTALL, f"Alice sends {amber('this one line')} to the DBA: her role name and a verifier, not her password."),
+    "icap3": (INSTALL, f"The DBA's terminal. {amber('The line')} is pasted: it names the role, so role alice is created."),
+    "icap4": (INSTALL, "Alice's laptop, same command: the password is read from ~/.pgpass. Connected, read-only."),
 }
-# x, y, width, height of the frame, measured on the published take.
-FRAMES = {1: (133, 421, 782, 34), 2: (133, 603, 1452, 156), 3: (133, 573, 1027, 34)}
+# x, y, width, height of each frame, measured on the published takes. ibox1 and ibox2 are around the same line, on
+# alice's screen and then on the DBA's.
+FRAMES = {
+    "box1": (DEMO, (133, 421, 782, 34)),
+    "box2": (DEMO, (133, 603, 1452, 156)),
+    "box3": (DEMO, (133, 573, 1027, 34)),
+    "ibox1": (INSTALL, (46, 457, 1548, 66)),
+    "ibox2": (INSTALL, (46, 119, 1548, 66)),
+}
 
-for n in CAPTIONS:
-    svgs = {
-        "cap": f"<rect x='0' y='{BAND_Y}' width='{W}' height='{H - BAND_Y}' fill='{GREEN}'/>"
-        f"<text x='{W // 2}' y='{BAND_Y + 36}' text-anchor='middle' dominant-baseline='middle' "
-        f"font-family='Menlo' font-size='28' fill='{CREAM}' xml:space='preserve'>{CAPTIONS[n]}</text>",
-    }
-    if n in FRAMES:
-        x, y, w, h = FRAMES[n]
-        svgs["box"] = (f"<rect x='{x}' y='{y}' width='{w}' height='{h}' rx='8' fill='{AMBER}' fill-opacity='0.10' "
-                       f"stroke='{AMBER}' stroke-width='3'/>")
-    for kind, body in svgs.items():
-        svg = f"<svg xmlns='http://www.w3.org/2000/svg' width='{W}' height='{H}'>{body}</svg>"
-        subprocess.run(["rsvg-convert", "-o", f"{kind}{n}.png"], input=svg.encode(), check=True)
+
+def write(name, h, body):
+    svg = f"<svg xmlns='http://www.w3.org/2000/svg' width='{W}' height='{h}'>{body}</svg>"
+    subprocess.run(["rsvg-convert", "-o", f"{name}.png"], input=svg.encode(), check=True)
+
+
+for name, ((h, band_y), text) in CAPTIONS.items():
+    write(name, h, f"<rect x='0' y='{band_y}' width='{W}' height='{h - band_y}' fill='{GREEN}'/>"
+          f"<text x='{W // 2}' y='{band_y + 36}' text-anchor='middle' dominant-baseline='middle' "
+          f"font-family='Menlo' font-size='28' fill='{CREAM}' xml:space='preserve'>{text}</text>")
+for name, ((h, _), (x, y, w, fh)) in FRAMES.items():
+    write(name, h, f"<rect x='{x}' y='{y}' width='{w}' height='{fh}' rx='8' fill='{AMBER}' fill-opacity='0.10' "
+          f"stroke='{AMBER}' stroke-width='3'/>")
