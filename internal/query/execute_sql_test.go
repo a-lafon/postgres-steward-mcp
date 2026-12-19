@@ -14,6 +14,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
+	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/format"
 	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
@@ -190,8 +191,9 @@ func TestRestrictedRefusalHint(t *testing.T) {
 func TestTimeoutHint(t *testing.T) {
 	x := &executor{cfg: testConfig(t, "--statement-timeout=5s")}
 	timeout := &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}
-	got := format.Error(x.timeoutHint(fmt.Errorf("run: %w", timeout)), "")
-	for _, want := range []string{"(SQLSTATE 57014)", "HINT: the statement timeout is 5s;", "bound the query", "a retry may succeed"} {
+	// The limit is the one the runner reports, not the flag's.
+	got := format.Error(x.timeoutHint(fmt.Errorf("run: %w", &db.TimeoutError{Limit: "3s", Err: timeout})), "")
+	for _, want := range []string{"(SQLSTATE 57014)", "HINT: the statement timeout is 3s;", "bound the query", "a retry may succeed"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("error = %q, missing %q", got, want)
 		}
@@ -201,11 +203,11 @@ func TestTimeoutHint(t *testing.T) {
 		t.Errorf("error = %q, want no hint", got)
 	}
 	cancel := &pgconn.PgError{Code: "57014", Message: "canceling statement due to user request"}
-	if got := format.Error(x.timeoutHint(cancel), ""); strings.Contains(got, "HINT") {
+	if got := format.Error(x.timeoutHint(&db.TimeoutError{Limit: "3s", Err: cancel}), ""); strings.Contains(got, "HINT") {
 		t.Errorf("error = %q, want no hint on a cancel", got)
 	}
 	sent := &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout", Hint: "from Postgres"}
-	if got := format.Error(x.timeoutHint(sent), ""); !strings.Contains(got, "HINT: from Postgres") || strings.Contains(got, "retry") {
+	if got := format.Error(x.timeoutHint(&db.TimeoutError{Limit: "3s", Err: sent}), ""); !strings.Contains(got, "HINT: from Postgres") || strings.Contains(got, "retry") {
 		t.Errorf("error = %q, want the hint Postgres sent", got)
 	}
 	if timeout.Hint != "" {

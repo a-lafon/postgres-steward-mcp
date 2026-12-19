@@ -28,11 +28,15 @@ const MaxConns = 5
 
 const (
 	// serverName starts the application_name of every session of the server.
-	serverName      = "postgres-steward-mcp"
-	maxConnIdleTime = 5 * time.Minute
-	pingTimeout     = 5 * time.Second
-	connectTimeout  = 10 * time.Second
-	cleanupTimeout  = 5 * time.Second
+	serverName = "postgres-steward-mcp"
+	// An idle connection is closed after maxConnIdleTime, at the next pass of the pool's health check, so up to
+	// maxConnIdleTime + healthCheckPeriod after its last use: short, because the CONNECTION LIMIT of the role counts
+	// the idle connections of every server instance that shares it.
+	maxConnIdleTime   = 30 * time.Second
+	healthCheckPeriod = 10 * time.Second
+	pingTimeout       = 5 * time.Second
+	connectTimeout    = 10 * time.Second
+	cleanupTimeout    = 5 * time.Second
 	// MaxRowBytes caps one message from the server, a result row included. The driver holds a row whole before
 	// any cell is cut, so without it one large value takes up to a gigabyte per connection.
 	MaxRowBytes = 64 << 20
@@ -65,32 +69,42 @@ func ApplicationName(params map[string]string) string {
 }
 
 // settingsSQL returns the statement that sets the session values for the current transaction only, so they hold
-// behind any pooler, for the application name app.
+// behind any pooler, for the application name app, and the search_path of the connection URI when withSearchPath.
 // application_name is set again: behind PgBouncer, the DISCARD ALL of afterRelease resets it to the value the
 // server connection started with, and PgBouncer keeps that value for the client. It is a literal on the first
 // line, not a parameter, so that a server that logs statements shows it on the log line that opens each transaction.
-// $1 is the statement timeout in milliseconds. standard_conforming_strings is forced on because the parser
-// assumes it: off, the server reads \' as an escaped quote and the two disagree on where a string ends.
+// $1 is the statement timeout in milliseconds. Each timeout is the smaller of the server's value and the value the
+// session started with, read from pg_settings.reset_val, in milliseconds for these three: what ALTER ROLE, ALTER
+// DATABASE, ALTER ROLE … IN DATABASE or the server configuration set, which neither set_config nor SET changes. A 0
+// there means no limit, hence the nullif, which least then ignores.
+// standard_conforming_strings is forced on because the parser assumes it: off, the server reads \' as an escaped
+// quote and the two disagree on where a string ends.
 // client_encoding is forced to UTF8 for the same reason: the parser reads UTF-8, and under SJIS, BIG5, GBK or
 // GB18030 the server reads a byte of a UTF-8 character and the \ after it as one character.
-func settingsSQL(app string) string {
-	return `SELECT set_config('application_name', '` + app + `', true),
-  set_config('statement_timeout', $1, true),
-  set_config('lock_timeout', '10s', true),
-  set_config('idle_in_transaction_session_timeout', '60s', true),
+// $2 is the search_path; it is set per transaction, because PgBouncer before 1.21 refuses a search_path in the
+// startup packet.
+func settingsSQL(app string, withSearchPath bool) string {
+	sql := `SELECT set_config('application_name', '` + app + `', true),
+  set_config('statement_timeout', least(nullif(r.st, 0), $1::bigint)::text, true),
+  set_config('lock_timeout', least(nullif(r.lt, 0), 10000)::text, true),
+  set_config('idle_in_transaction_session_timeout', least(nullif(r.it, 0), 60000)::text, true),
   set_config('TimeZone', 'UTC', true),
   set_config('DateStyle', 'ISO, YMD', true),
   set_config('IntervalStyle', 'postgres', true),
   set_config('bytea_output', 'hex', true),
   set_config('standard_conforming_strings', 'on', true),
   set_config('client_encoding', 'UTF8', true)`
-}
-
-// searchPathSQL extends settingsSQL when the connection URI carried a search_path.
-// $2 is that value; it is set per transaction, because PgBouncer before 1.21 refuses
-// a search_path in the startup packet.
-const searchPathSQL = `,
+	if withSearchPath {
+		sql += `,
   set_config('search_path', $2, true)`
+	}
+	// One scan of pg_settings: it builds every setting, so one per timeout cost three times as much.
+	return sql + `
+FROM (SELECT max(reset_val::bigint) FILTER (WHERE name = 'statement_timeout') AS st,
+    max(reset_val::bigint) FILTER (WHERE name = 'lock_timeout') AS lt,
+    max(reset_val::bigint) FILTER (WHERE name = 'idle_in_transaction_session_timeout') AS it
+  FROM pg_settings WHERE name IN ('statement_timeout', 'lock_timeout', 'idle_in_transaction_session_timeout')) AS r`
+}
 
 // logWriter receives the log lines of this package; tests replace it.
 var (
@@ -139,7 +153,7 @@ type DB struct {
 	cfg  *config.Config
 	// searchPath is what the connection URI asked for, empty when it asked for nothing.
 	searchPath string
-	// settings is settingsSQL for the application name of this server.
+	// settings is settingsSQL for the application name of this server and its search_path.
 	settings string
 
 	mu          sync.Mutex
@@ -195,6 +209,7 @@ func poolConfig(cfg *config.Config) (*pgxpool.Config, string, error) {
 	pc.MinConns = 0
 	pc.MinIdleConns = 0
 	pc.MaxConnIdleTime = maxConnIdleTime
+	pc.HealthCheckPeriod = healthCheckPeriod
 	pc.PingTimeout = pingTimeout
 	return pc, searchPath, nil
 }
@@ -206,7 +221,7 @@ func New(cfg *config.Config) (*DB, error) {
 		return nil, err
 	}
 	d := &DB{cfg: cfg, searchPath: searchPath, auditDone: make(chan struct{})}
-	d.settings = settingsSQL(pc.ConnConfig.RuntimeParams["application_name"])
+	d.settings = settingsSQL(pc.ConnConfig.RuntimeParams["application_name"], searchPath != "")
 	pc.AfterRelease = d.afterRelease
 	d.pool, err = pgxpool.NewWithConfig(context.Background(), pc)
 	if err != nil {
@@ -357,7 +372,7 @@ func (d *DB) run(ctx context.Context, readOnly, audit bool, fn func(context.Cont
 		if audit {
 			d.startAudit()
 		}
-		t, err := d.begin(ctx, c, readOnly)
+		t, limit, err := d.begin(ctx, c, readOnly)
 		if err != nil {
 			// A connection pgx has closed under us (backend killed) counts as a connection error too.
 			dead := c.Conn().IsClosed() && ctx.Err() == nil
@@ -367,31 +382,66 @@ func (d *DB) run(ctx context.Context, readOnly, audit bool, fn func(context.Cont
 			}
 			return err
 		}
-		return d.finish(ctx, c, t, readOnly, fn)
+		err = d.finish(ctx, c, t, readOnly, fn)
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.Code == "57014" {
+			return &TimeoutError{Limit: limit, Err: err}
+		}
+		return err
 	}
 }
 
-// begin opens the transaction and applies the session settings; nothing of the caller's function has run yet.
-func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, readOnly bool) (tx, error) {
+// TimeoutError is an error of a runner's statement that PostgreSQL canceled (SQLSTATE 57014), with the
+// statement_timeout that was in force, written as PostgreSQL shows it ("3s", "1500ms"). That value is the smaller of
+// the flag and the role's or the database's, so only the transaction knows it, and an aborted one cannot be asked.
+type TimeoutError struct {
+	Limit string
+	Err   error
+}
+
+// Error returns the message of the underlying error.
+func (e *TimeoutError) Error() string { return e.Err.Error() }
+
+// Unwrap returns the underlying error.
+func (e *TimeoutError) Unwrap() error { return e.Err }
+
+// begin opens the transaction and applies the session settings; nothing of the caller's function has run yet. It
+// returns the statement_timeout in force, which set_config returns.
+func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, readOnly bool) (tx, string, error) {
 	opts := pgx.TxOptions{}
 	if readOnly {
 		opts.AccessMode = pgx.ReadOnly
 	}
 	pt, err := c.BeginTx(ctx, opts)
 	if err != nil {
-		return tx{}, err
+		return tx{}, "", err
 	}
 	t := tx{pt}
 	ms := max(1, int64(math.Ceil(float64(d.cfg.StatementTimeout)/float64(time.Millisecond))))
-	sql, args := d.settings, []any{strconv.FormatInt(ms, 10)}
+	args := []any{strconv.FormatInt(ms, 10)}
 	if d.searchPath != "" {
-		sql, args = sql+searchPathSQL, append(args, d.searchPath)
+		args = append(args, d.searchPath)
 	}
-	if _, err := t.Exec(ctx, sql, args...); err != nil {
+	var limit string
+	rows, err := t.Query(ctx, d.settings, args...)
+	if err == nil {
+		var v []any
+		if rows.Next() {
+			v, err = rows.Values()
+		}
+		rows.Close()
+		if err == nil {
+			err = rows.Err()
+		}
+		if err == nil && len(v) > 1 {
+			limit, _ = v[1].(string) // the column of statement_timeout
+		}
+	}
+	if err != nil {
 		_ = pt.Rollback(context.WithoutCancel(ctx))
-		return tx{}, err
+		return tx{}, "", err
 	}
-	return t, nil
+	return t, limit, nil
 }
 
 func (d *DB) finish(ctx context.Context, c *pgxpool.Conn, t tx, readOnly bool, fn func(context.Context, pgx.Tx) error) (err error) {
