@@ -345,3 +345,119 @@ func TestRoleWithoutAdminOfReadAllStats(t *testing.T) {
 		t.Errorf("version %d: member of pg_read_all_stats = %v, warnings %q", version, member, notices)
 	}
 }
+
+// runRole runs the script of the role subcommand called with args, as postgres on database db, and returns the
+// notices and warnings it raised.
+func runRole(t *testing.T, db string, args ...string) string {
+	t.Helper()
+	out, err := exec.Command(binary, append([]string{"role"}, args...)...).Output()
+	if err != nil {
+		t.Fatalf("role %v: %v", args, err)
+	}
+	cfg, err := pgx.ParseConfig(testpg.DSN(testpg.Admin(t), db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notices []string
+	cfg.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { notices = append(notices, n.Severity+": "+n.Message) }
+	ctx := context.Background()
+	c, err := pgx.ConnectConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close(ctx) }()
+	if _, err := c.Exec(ctx, string(out)); err != nil {
+		t.Fatalf("script %v: %v\nnotices: %q", args, err, notices)
+	}
+	return strings.Join(notices, "\n")
+}
+
+// roleState returns, for each name, its attributes and settings, then the grants of the script that it holds.
+func roleState(t *testing.T, db string, names ...string) map[string]string {
+	t.Helper()
+	ctx := context.Background()
+	c, err := pgx.Connect(ctx, testpg.DSN(testpg.Admin(t), db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = c.Close(ctx) }()
+	got := map[string]string{}
+	for _, n := range names {
+		var s string
+		err := c.QueryRow(ctx, `SELECT format('login=%s limit=%s settings=%s | connect=%s stats=%s seq=%s orders=%s',
+		    r.rolcanlogin, r.rolconnlimit,
+		    (SELECT array_agg(x ORDER BY x) FROM pg_db_role_setting s, unnest(s.setconfig) x WHERE s.setrole = r.oid),
+		    has_database_privilege(r.oid, current_database(), 'CONNECT'), pg_has_role(r.oid, 'pg_read_all_stats', 'MEMBER'),
+		    has_sequence_privilege(r.oid, 'app.orders_id_seq', 'SELECT'),
+		    has_table_privilege(r.oid, 'app.orders', 'SELECT'))
+		  FROM pg_roles r WHERE r.rolname = $1`, n).Scan(&s)
+		if err != nil {
+			t.Fatalf("%s: %v", n, err)
+		}
+		got[n] = s
+	}
+	return got
+}
+
+// rerunDB creates a database with a table app.orders fed by a sequence, and drops names when the test ends.
+func rerunDB(t *testing.T, names ...string) string {
+	t.Helper()
+	t.Cleanup(func() {
+		for _, n := range names {
+			adminExec(t, testpg.Admin(t), "DROP ROLE IF EXISTS "+n)
+		}
+	})
+	db := testpg.TempDB(t)
+	adminExec(t, testpg.DSN(testpg.Admin(t), db),
+		"CREATE SCHEMA app", "CREATE TABLE app.orders (id bigserial PRIMARY KEY, total int)")
+	return db
+}
+
+const (
+	created = "login=t limit=5 settings={default_transaction_read_only=on,log_statement=all,statement_timeout=30s} | connect=t stats=t seq=t"
+	// The pre-existing role of the tests below: other attributes, one setting of its own, no log_statement.
+	preexisting = "login=f limit=2 settings={statement_timeout=7s} | connect=t stats=t seq=t"
+)
+
+// The script runs again on the roles it created, and applies its grants again.
+func TestRoleScriptRunsTwice(t *testing.T) {
+	db := rerunDB(t, "role_twice")
+	if got := runRole(t, db, "--name", "role_twice"); strings.Contains(got, "already exists") {
+		t.Errorf("first run: %q", got)
+	}
+	got := runRole(t, db, "--name", "role_twice")
+	if want := "NOTICE: role role_twice already exists: its attributes and settings are left untouched and it keeps the rights it has; only the grants of this script are applied"; !strings.Contains(got, want) {
+		t.Errorf("second run: notices %q, want %q", got, want)
+	}
+	if s := roleState(t, db, "role_twice")["role_twice"]; s != created+" orders=f" {
+		t.Errorf("role_twice: %s", s)
+	}
+}
+
+// A table is opened later to a role that exists, without touching its attributes or settings.
+func TestRoleOpensATableToAnExistingRole(t *testing.T) {
+	db := rerunDB(t, "role_later")
+	adminExec(t, testpg.Admin(t), "CREATE ROLE role_later NOLOGIN CONNECTION LIMIT 2", "ALTER ROLE role_later SET statement_timeout = '7s'")
+	runRole(t, db, "--name", "role_later", "--table", "app.orders")
+	if s := roleState(t, db, "role_later")["role_later"]; s != preexisting+" orders=t" {
+		t.Errorf("role_later: %s", s)
+	}
+}
+
+// The batch of the roadmap: the name in the middle exists. All three end up with the grants, the two new ones are
+// created, and the existing one keeps its attributes and settings.
+func TestRoleBatchWithAnExistingRole(t *testing.T) {
+	names := []string{"role_b1", "role_b2", "role_b3"}
+	db := rerunDB(t, names...)
+	adminExec(t, testpg.Admin(t), "CREATE ROLE role_b2 NOLOGIN CONNECTION LIMIT 2", "ALTER ROLE role_b2 SET statement_timeout = '7s'")
+	got := runRole(t, db, "--name", "role_b1", "--name", "role_b2", "--name", "role_b3")
+	if strings.Count(got, "already exists") != 1 || !strings.Contains(got, "role role_b2 already exists") {
+		t.Errorf("notices %q", got)
+	}
+	state := roleState(t, db, names...)
+	for n, want := range map[string]string{"role_b1": created, "role_b2": preexisting, "role_b3": created} {
+		if state[n] != want+" orders=f" {
+			t.Errorf("%s: %s, want %s orders=f", n, state[n], want)
+		}
+	}
+}
