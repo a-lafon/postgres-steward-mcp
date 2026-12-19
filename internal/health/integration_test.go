@@ -147,7 +147,6 @@ func TestFixtureWithTraps(t *testing.T) {
 		"index        ! invalid: health.ix_invalid on health.dups",
 		"             ! duplicate: health.ix_dup_a (account_id) covered by health.ix_dup_b (account_id, created_at)",
 		"             ! duplicate on 3 partitions of health.payment_p: <partition>_customer_id_idx (customer_id) covered by idx_fk_<partition>_customer_id (customer_id); e.g. payment_p_2023",
-		"vacuum       ! dead rows: health.bloated 28.6% (40k dead, 100k live), last vacuum never",
 		"sequence     ! seqcol.narrow_id_seq (seqcol.narrow.id, integer): 97.8% used, 47M left",
 		"             ! health.legacy_id_seq (health.legacy.id, integer): 91.0% used, 193M left",
 		"replication  ! inactive slot health_test_slot (physical)",
@@ -161,6 +160,7 @@ func TestFixtureWithTraps(t *testing.T) {
 	for _, re := range []string{
 		`(?m)^             ! rarely used \(<= 50 scans, over up to \d+ days? since \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\): \d+ indexes, [\d.]+ [kMG]B: .*health\.ix_unused [\d.]+ [kM]B 0 scans`,
 		`(?m)^             ! rarely used .*health\.<partition>_customer_id_idx \(3 partitions of health\.payment_p\) [\d.]+ [kM]?B \d+ scans?`,
+		`(?m)^vacuum       ! dead rows: health\.bloated 28\.6% \(40k dead, 100k live\), no vacuum recorded since \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$`,
 		`(?m)^connection   OK \(cluster: \d+ total, \d+ idle in transaction\)$`,
 		`(?m)^buffer       (OK \(cache hit [\d.]+% (tables|indexes).*\)|! .*)$`,
 	} {
@@ -644,5 +644,203 @@ func TestSequenceUnreadableCounted(t *testing.T) {
 	text, _ = callHealth(t, testpg.DSN(testpg.RO(t), name), str("sequence"))
 	if text != "sequence     ! 1 sequence not checked: grant SELECT on the unreadable sequences to pgdba_ro\n" {
 		t.Errorf("unreadable sequence:\n%s", text)
+	}
+}
+
+// A table in a schema the role has no USAGE on still shows in pg_stats when the role may select it, as cron.job does
+// for an observer. Resolving its name needs USAGE, so the bloat estimate must join by oid and name, not by a cast.
+func TestIndexSchemaWithoutUsage(t *testing.T) {
+	setVar(t, &bloatMinBytes, 0)
+	closed := loginRole(t, testpg.RO(t), "health_closed")
+	name := testpg.TempDB(t)
+	a := admin(t, testpg.DSN(testpg.Admin(t), name))
+	exec(t, a, "CREATE SCHEMA closed")
+	exec(t, a, "CREATE TABLE closed.job (id integer)")
+	exec(t, a, "INSERT INTO closed.job SELECT g FROM generate_series(1, 1000) g")
+	exec(t, a, "CREATE INDEX job_id_idx ON closed.job (id)")
+	exec(t, a, "GRANT SELECT ON closed.job TO health_closed")
+	exec(t, a, "CREATE TABLE public.d (a integer, b integer)")
+	exec(t, a, "CREATE INDEX d_a_idx ON public.d (a)")
+	exec(t, a, "CREATE INDEX d_a_b_idx ON public.d (a, b)")
+	exec(t, a, "ANALYZE closed.job, public.d")
+
+	text, isErr := callHealth(t, testpg.DSN(closed, name), str("index"))
+	if isErr || strings.Contains(text, "failed") {
+		t.Errorf("index check failed (error %v):\n%s", isErr, text)
+	}
+	if want := "index        ! duplicate: public.d_a_idx (a) covered by public.d_a_b_idx (a, b)"; !hasLine(text, want) {
+		t.Errorf("missing %q in:\n%s", want, text)
+	}
+}
+
+// A failure of the bloat estimate is reported in the index section, after the other index findings it no longer hides.
+func TestIndexBloatFailureIsolated(t *testing.T) {
+	setVar(t, &indexBloatSQL, "SELECT 'x', 'x', 'x', 0::bigint, 0::bigint FROM pg_catalog.no_such_relation WHERE $1::bigint > 0")
+	text, isErr := callHealth(t, testpg.RO(t), str("index"))
+	if isErr {
+		t.Fatalf("error: %s", text)
+	}
+	for _, line := range []string{
+		"index        ! invalid: health.ix_invalid on health.dups",
+		"             ! duplicate: health.ix_dup_a (account_id) covered by health.ix_dup_b (account_id, created_at)",
+		`             ! bloat check failed: relation "pg_catalog.no_such_relation" does not exist`,
+	} {
+		if !hasLine(text, line) {
+			t.Errorf("missing line %q in:\n%s", line, text)
+		}
+	}
+	if !strings.Contains(text, "! rarely used (") {
+		t.Errorf("rarely used indexes hidden:\n%s", text)
+	}
+}
+
+// n_live_tup restarts from zero with the statistics while pg_class.reltuples keeps the size of the table: after a
+// reset, a few deletes on a large table must not read as most of it.
+func TestDeadRowsAfterStatsReset(t *testing.T) {
+	name := testpg.TempDB(t)
+	dsn := testpg.DSN(testpg.Admin(t), name)
+	// The inserts are sent to the statistics when this session ends, so that they are not counted after the reset.
+	setup := admin(t, dsn)
+	exec(t, setup, "CREATE TABLE public.orders (id integer) WITH (autovacuum_enabled = false)")
+	exec(t, setup, "INSERT INTO public.orders SELECT g FROM generate_series(1, 200000) g")
+	if err := setup.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	a := admin(t, dsn)
+	waitStats(t, a, "200000/0")
+	exec(t, a, "ANALYZE public.orders")
+	exec(t, a, "SELECT pg_stat_reset()")
+	waitStats(t, a, "0/0")
+	exec(t, a, "INSERT INTO public.orders SELECT g FROM generate_series(200001, 220000) g")
+	exec(t, a, "DELETE FROM public.orders WHERE id <= 15000")
+	if err := a.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitStats(t, admin(t, dsn), "5000/15000")
+
+	text, isErr := callHealth(t, testpg.DSN(testpg.RO(t), name), str("vacuum"))
+	if isErr || text != "vacuum       OK\n" {
+		t.Errorf("about 7 %% dead rows reported (error %v):\n%s", isErr, text)
+	}
+}
+
+// waitStats waits until public.orders shows n_live_tup/n_dead_tup as want.
+func waitStats(t *testing.T, c *pgx.Conn, want string) {
+	t.Helper()
+	var got string
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		err := c.QueryRow(context.Background(), "SELECT coalesce(max(n_live_tup || '/' || n_dead_tup), '') FROM pg_stat_user_tables WHERE relname = 'orders'").Scan(&got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got == want {
+			return
+		}
+	}
+	t.Fatalf("statistics of public.orders: %q, want %q", got, want)
+}
+
+// Aurora refuses pg_stat_wal_receiver, which only a replica needs: a primary must report its slots without reading
+// it. Revoking the view in a throwaway database makes that one read fail the same way on the fixture.
+func TestReplicationWithoutWalReceiver(t *testing.T) {
+	name := testpg.TempDB(t)
+	exec(t, admin(t, testpg.DSN(testpg.Admin(t), name)), "REVOKE SELECT ON pg_catalog.pg_stat_wal_receiver FROM PUBLIC")
+	exec(t, admin(t, testpg.Admin(t)), "SELECT pg_create_physical_replication_slot('health_receiver_slot')")
+	t.Cleanup(func() {
+		c, err := pgx.Connect(context.Background(), testpg.Admin(t))
+		if err == nil {
+			_, _ = c.Exec(context.Background(), "SELECT pg_drop_replication_slot('health_receiver_slot')")
+			_ = c.Close(context.Background())
+		}
+	})
+	ro := admin(t, testpg.DSN(testpg.RO(t), name))
+	if _, err := ro.Exec(context.Background(), "SELECT * FROM pg_stat_wal_receiver"); err == nil {
+		t.Fatal("pg_stat_wal_receiver still readable: the test would prove nothing")
+	}
+
+	text, isErr := callHealth(t, testpg.DSN(testpg.RO(t), name), str("replication"))
+	if want := "replication  ! inactive slot health_receiver_slot (physical)"; isErr || !hasLine(text, want) {
+		t.Errorf("missing %q (error %v) in:\n%s", want, isErr, text)
+	}
+}
+
+// On a replica the receiver state is read under its own savepoint. The fixture is a primary, so the check is told it
+// is a replica, and the receiver read raises a real error: 0A000 (as Aurora answers) is a fact, any other an item.
+func TestReplicaReceiverFailureIsolated(t *testing.T) {
+	const replica = "SELECT true, 0::bigint, %d::bigint, 0::float8, %s::text, 'physical'::text, NULL::text"
+	tests := []struct {
+		name, slot, receiver, want string
+	}{
+		{"not implemented", "NULL", "SELECT count(*) > 0 FROM pg_class FOR UPDATE",
+			"replication  OK (replica, lag 0, receiver state not available: FOR UPDATE is not allowed with aggregate functions)\n"},
+		{"other error", "'fake_slot'", "SELECT EXISTS (SELECT FROM pg_catalog.no_such_relation)",
+			"replication  ! inactive slot fake_slot (physical)\n" +
+				"             ! receiver check failed: relation \"pg_catalog.no_such_relation\" does not exist\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			slots := 0
+			if tt.slot != "NULL" {
+				slots = 1
+			}
+			setVar(t, &replicationSQL, fmt.Sprintf(replica, slots, tt.slot))
+			setVar(t, &walReceiverSQL, tt.receiver)
+			text, isErr := callHealth(t, testpg.RO(t), str("replication"))
+			if isErr || text != tt.want {
+				t.Errorf("error %v, got:\n%s\nwant:\n%s", isErr, text, tt.want)
+			}
+		})
+	}
+}
+
+// The live count must follow the deletes when reltuples is stale, and fall back to n_live_tup when the table was
+// never analysed. Each session ends before the next one, so that its counts reach the statistics in order.
+func TestDeadRowsLiveCount(t *testing.T) {
+	const since = `, no vacuum recorded since \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\n$`
+	type session struct {
+		sql   []string
+		stats string // n_live_tup/n_dead_tup once the session's counts are visible
+	}
+	create := session{[]string{
+		"CREATE TABLE public.orders (id integer) WITH (autovacuum_enabled = false)",
+		"INSERT INTO public.orders SELECT g FROM generate_series(1, 100000) g",
+	}, "100000/0"}
+	tests := []struct {
+		name     string
+		sessions []session
+		want     string
+	}{
+		// 22 % dead against the analysed size; greatest(n_live_tup, reltuples) made it 22k / 122k = 18 %.
+		{"stale reltuples after deletes", []session{create,
+			{[]string{"ANALYZE public.orders"}, "100000/0"},
+			{[]string{"DELETE FROM public.orders WHERE id <= 22000"}, "78000/22000"}},
+			`^vacuum       ! dead rows: public\.orders 22\.0% \(22k dead, 78k live\)` + since},
+		{"never analysed", []session{create,
+			{[]string{"DELETE FROM public.orders WHERE id <= 25000"}, "75000/25000"}},
+			`^vacuum       ! dead rows: public\.orders 25\.0% \(25k dead, 75k live\)` + since},
+		{"analysed after the deletes", []session{create,
+			{[]string{"DELETE FROM public.orders WHERE id <= 25000"}, "75000/25000"},
+			{[]string{"ANALYZE public.orders"}, "75000/25000"}},
+			`^vacuum       ! dead rows: public\.orders 25\.0% \(25k dead, 75k live\)` + since},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			name := testpg.TempDB(t)
+			dsn := testpg.DSN(testpg.Admin(t), name)
+			for _, s := range tt.sessions {
+				c := admin(t, dsn)
+				for _, sql := range s.sql {
+					exec(t, c, sql)
+				}
+				if err := c.Close(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				waitStats(t, admin(t, dsn), s.stats)
+			}
+			text, isErr := callHealth(t, testpg.DSN(testpg.RO(t), name), str("vacuum"))
+			if isErr || !regexp.MustCompile(tt.want).MatchString(text) {
+				t.Errorf("error %v, want %s, got:\n%s", isErr, tt.want, text)
+			}
+		})
 	}
 }

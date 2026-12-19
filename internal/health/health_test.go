@@ -80,7 +80,7 @@ func TestRenderTrapReport(t *testing.T) {
 			StatsSince: time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC), StatsDays: 5,
 		}.render(),
 		connectionResult{Total: 7}.render(),
-		vacuumResult{Dead: []deadRowsTable{{"health", "bloated", 40000, 100000, nil}}}.render(),
+		vacuumResult{Dead: []deadRowsTable{{"health", "bloated", 40000, 100000, nil, time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC)}}}.render(),
 		sequenceResult{Readable: 1, Over: []sequenceUse{{Schema: "health", Name: "legacy_id_seq", DataType: "integer",
 			OwnerSchema: "health", OwnerTable: "legacy", OwnerCol: "id", Used: 0.91, Left: 193273528}}}.render(),
 		replicationResult{Slots: 1, Inactive: []inactiveSlot{{"health_test_slot", "physical", ""}}}.render(),
@@ -97,7 +97,7 @@ func TestRenderTrapReport(t *testing.T) {
              ! duplicate: health.ix_dup_a (account_id) covered by health.ix_dup_b (account_id, created_at)
              ! rarely used (<= 50 scans, over up to 5 days since 2026-10-23 08:00 UTC): 2 indexes, 1.5 MB: health.ix_unused 1.2 MB 0 scans, health.ix_dup_b 344 kB 1 scan
 connection   OK (cluster: 7 total, 0 idle in transaction)
-vacuum       ! dead rows: health.bloated 28.6% (40k dead, 100k live), last vacuum never
+vacuum       ! dead rows: health.bloated 28.6% (40k dead, 100k live), no vacuum recorded since 2026-10-23 08:00 UTC
 sequence     ! health.legacy_id_seq (health.legacy.id, integer): 91.0% used, 193M left
 replication  ! inactive slot health_test_slot (physical)
 buffer       OK (cache hit 99.2% tables, 99.8% indexes)
@@ -221,6 +221,9 @@ func TestBufferCases(t *testing.T) {
 			"! table cache hit 33.3% (below 95%): public.events 99% of disk reads, 7.8k seq scans; public.x 29% of disk reads, 2 seq scans"},
 		{"culprits ignored when rate is fine", bufferResult{Tables: fptr(0.96), Culprits: []culprit{{"public.a", 1, 3}}}, "OK (cache hit 96.0% tables)"},
 		{"at threshold", bufferResult{Tables: fptr(0.95), Indexes: fptr(0.95)}, "OK (cache hit 95.0% tables, 95.0% indexes)"},
+		{"rounds to threshold", bufferResult{Tables: fptr(0.9496), Indexes: fptr(0.9496)}, "OK (cache hit 95.0% tables, 95.0% indexes)"},
+		{"rounds below threshold", bufferResult{Tables: fptr(0.9494), Indexes: fptr(0.9494)},
+			"! table cache hit 94.9% (below 95%)\n             ! index cache hit 94.9% (below 95%)"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

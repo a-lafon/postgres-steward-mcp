@@ -142,12 +142,7 @@ func runOne(ctx context.Context, tx pgx.Tx, c check) (result, error) {
 // does not implement (a managed fork such as Aurora answers 0A000 feature_not_supported) is skipped instead:
 // it is no finding of this database, and listing it with the problems makes a false alert.
 func failedSection(name string, err error) section {
-	msg, code := err.Error(), ""
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) {
-		msg, code = pe.Message, pe.Code
-	}
-	msg, _, _ = strings.Cut(msg, "\n")
+	msg, code := errText(err)
 	if code == "0A000" {
 		if msg == "" {
 			msg = code // an empty skip reason would render the section as a healthy one
@@ -155,6 +150,17 @@ func failedSection(name string, err error) section {
 		return section{name: name, skip: msg}
 	}
 	return section{name: name, items: []item{{kind: "check failed", text: "check failed: " + msg}}}
+}
+
+// errText is the first line of err's message, the server's message for a PostgreSQL error, with its SQLSTATE.
+func errText(err error) (msg, code string) {
+	msg = err.Error()
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		msg, code = pe.Message, pe.Code
+	}
+	msg, _, _ = strings.Cut(msg, "\n")
+	return msg, code
 }
 
 type args struct {

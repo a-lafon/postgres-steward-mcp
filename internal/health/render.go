@@ -108,6 +108,10 @@ func (r indexResult) render() section {
 		s.items = append(s.items, item{"bloated", fmt.Sprintf("bloated: %s.%s on %s.%s, ~%s wasted of %s",
 			b.Schema, b.Name, b.Schema, b.Table, format.Size(b.Wasted), format.Size(b.Size))})
 	}
+	if r.BloatErr != nil {
+		msg, _ := errText(r.BloatErr)
+		s.items = append(s.items, item{"check failed", "bloat check failed: " + msg})
+	}
 	if r.Unreadable > 0 {
 		s.items = append(s.items, item{"bloat not estimated", fmt.Sprintf("bloat not estimated for %s of %s or more: statistics not readable by %s (estimating bloat needs SELECT on the indexed columns)",
 			plural(r.Unreadable, "index", "indexes"), format.Size(bloatMinBytes), line(r.Role))})
@@ -162,11 +166,12 @@ func (r vacuumResult) render() section {
 			w.Schema, w.Table, format.Approx(w.Left), format.Approx(xidThreshold))})
 	}
 	for _, d := range r.Dead {
-		last := "never"
+		// A statistics reset clears the vacuum times: without one, only the window can be told, not "never".
+		last := "no vacuum recorded since " + d.Since.UTC().Format("2006-01-02 15:04 UTC")
 		if d.LastVacuum != nil {
-			last = d.LastVacuum.UTC().Format("2006-01-02 15:04 UTC")
+			last = "last vacuum " + d.LastVacuum.UTC().Format("2006-01-02 15:04 UTC")
 		}
-		s.items = append(s.items, item{"dead rows", fmt.Sprintf("dead rows: %s.%s %s (%s dead, %s live), last vacuum %s",
+		s.items = append(s.items, item{"dead rows", fmt.Sprintf("dead rows: %s.%s %s (%s dead, %s live), %s",
 			d.Schema, d.Table, format.Percent(float64(d.Dead)/float64(d.Dead+d.Live)),
 			format.Approx(d.Dead), format.Approx(d.Live), last)})
 	}
@@ -195,17 +200,31 @@ func (r sequenceResult) render() section {
 
 func (r replicationResult) render() section {
 	var s section
+	// As in failedSection: a receiver read the server does not implement (0A000) is a fact, any other failure an item.
+	var receiverMsg, receiverCode string
+	if r.ReceiverErr != nil {
+		receiverMsg, receiverCode = errText(r.ReceiverErr)
+		if receiverMsg == "" {
+			receiverMsg = receiverCode
+		}
+	}
 	if r.Replica {
-		if !r.Streaming {
+		if r.ReceiverErr == nil && !r.Streaming {
 			s.items = append(s.items, item{"replica", "replica is not streaming from its primary"})
 		} else {
-			s.facts = "replica, streaming"
+			s.facts = "replica"
+			if r.ReceiverErr == nil {
+				s.facts += ", streaming"
+			}
 			switch {
 			case r.Lag == nil:
 			case *r.Lag == 0:
 				s.facts += ", lag 0"
 			default:
 				s.facts += ", lag " + format.Duration(time.Duration(*r.Lag*float64(time.Second)))
+			}
+			if receiverCode == "0A000" {
+				s.facts += ", receiver state not available: " + receiverMsg
 			}
 		}
 	} else {
@@ -217,6 +236,9 @@ func (r replicationResult) render() section {
 			text += ", database " + sl.Database
 		}
 		s.items = append(s.items, item{"inactive slot", text})
+	}
+	if r.ReceiverErr != nil && receiverCode != "0A000" {
+		s.items = append(s.items, item{"check failed", "receiver check failed: " + receiverMsg})
 	}
 	return s
 }
@@ -240,10 +262,15 @@ func (r bufferResult) culpritText() string {
 func (r bufferResult) render() section {
 	var s section
 	limit := strconv.FormatFloat(cacheHitThreshold*100, 'f', -1, 64) + "%"
-	if r.Tables != nil && *r.Tables < cacheHitThreshold {
+	// The rate is compared as shown, so that 94.96% reads 95.0% and is not reported below 95%.
+	below := func(rate float64) bool {
+		shown, _ := strconv.ParseFloat(strings.TrimSuffix(format.Percent(rate), "%"), 64)
+		return shown < cacheHitThreshold*100
+	}
+	if r.Tables != nil && below(*r.Tables) {
 		s.items = append(s.items, item{"table cache", fmt.Sprintf("table cache hit %s (below %s)%s", format.Percent(*r.Tables), limit, r.culpritText())})
 	}
-	if r.Indexes != nil && *r.Indexes < cacheHitThreshold {
+	if r.Indexes != nil && below(*r.Indexes) {
 		s.items = append(s.items, item{"index cache", fmt.Sprintf("index cache hit %s (below %s)", format.Percent(*r.Indexes), limit)})
 	}
 	var parts []string
