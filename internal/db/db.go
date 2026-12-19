@@ -369,6 +369,11 @@ func (d *DB) run(ctx context.Context, readOnly, audit bool, fn func(context.Cont
 			}
 			return &ConnectError{Err: err}
 		}
+		// Before the audit: on an older server it fails on every call, with an error nobody can act on.
+		if err := CheckVersion(c.Conn().PgConn().ParameterStatus("server_version")); err != nil {
+			c.Release()
+			return err
+		}
 		if audit {
 			d.startAudit()
 		}

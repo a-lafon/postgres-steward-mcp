@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -112,6 +113,24 @@ FROM (
 // newestTestedMajor is the newest PostgreSQL major of the CI matrix, the newest one whose volatile built-in functions
 // the restricted-mode denylist was checked against (TestCatalogVolatileClassified).
 const newestTestedMajor = 18
+
+// oldestTestedMajor is the oldest PostgreSQL major of the CI matrix. The role audit names pg_read_all_data, which
+// PostgreSQL 13 does not have, and the denylist was never checked against an older catalog.
+const oldestTestedMajor = 14
+
+// CheckVersion returns an error when serverVersion, the server_version a connection reports ("13.14", "9.6.24",
+// "18beta1"), is older than oldestTestedMajor. A value it cannot read refuses nothing.
+func CheckVersion(serverVersion string) error {
+	digits := strings.IndexFunc(serverVersion, func(r rune) bool { return r < '0' || r > '9' })
+	if digits < 0 {
+		digits = len(serverVersion)
+	}
+	if major, err := strconv.Atoi(serverVersion[:digits]); err == nil && major < oldestTestedMajor {
+		number, _, _ := strings.Cut(serverVersion, " ") // without the packager's suffix, "(Debian 13.14-1.pgdg120+1)"
+		return fmt.Errorf("PostgreSQL %d or later is needed: this server is PostgreSQL %s", oldestTestedMajor, number)
+	}
+	return nil
+}
 
 // versionWarning returns the warning for a server newer than newestTestedMajor, or "".
 func versionWarning(versionNum int) string {

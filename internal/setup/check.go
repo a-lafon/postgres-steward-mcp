@@ -65,6 +65,9 @@ func check(ctx context.Context, dsn string) (report, error) {
 		return r, &db.ConnectError{Err: err}
 	}
 	defer func() { _ = conn.Close(context.Background()) }()
+	if err := db.CheckVersion(conn.PgConn().ParameterStatus("server_version")); err != nil {
+		return r, err
+	}
 	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return r, err

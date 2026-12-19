@@ -47,6 +47,8 @@ The integration tests run on every pull request, on PostgreSQL 14 to 18:
 - **143 attack statements**, each refused in restricted mode with no side effect, as a read-only role and as a superuser ([testdata/safesql/attacks.sql](testdata/safesql/attacks.sql));
 - **61 attempts** to bring planted values into a tool result, with the roles that `role` creates: each must end as its case states, the value stopped or appearing ([Production data](#production-data)).
 
+PostgreSQL 14 or later is needed. On an older server, the tools, `setup` and `--require-observer` answer `PostgreSQL 14 or later is needed: this server is PostgreSQL <version>` and run nothing.
+
 ## How it compares with other Postgres MCP servers
 
 Features only, no measurements, read from each project's code or documentation at its latest release on 2026-12-11. "None found" means that a search of the code and the documentation found nothing, not that the feature is proven absent.
