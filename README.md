@@ -19,7 +19,24 @@ What the agent may do is decided in PostgreSQL, not in a prompt. The [`role`](#r
 
 A Model Context Protocol server for one PostgreSQL database, with four optional [agent skills](#skills) that turn its tools into DBA workflows.
 
+[Install](#install) · [Setup](#setup) · [Read-only role](#read-only-role) · [Skills](#skills) · [Tools](#tools) · [Flags](#flags) · [Security model](#security-model) · [How it compares](#how-it-compares-with-other-postgres-mcp-servers)
+
 > On GitHub, this page follows the `main` branch, which can be ahead of the latest release. Each release keeps its own README on its tag: [releases](https://github.com/a-lafon/postgres-steward-mcp/releases).
+
+## How it works
+
+```
+MCP client (Claude Code, Codex…) ──stdio──▶ postgres-steward-mcp ──▶ PostgreSQL
+       on your machine                        on your machine        as the role of the URI
+             │
+             ▼
+      model provider (receives what the tools return)
+```
+
+- **A local process.** Your MCP client starts the server and talks to it over stdio. Nothing is installed on the database host, and nothing listens on the network unless you choose the [HTTP transport](#http-transport).
+- **One database, one role.** One process serves one database, as the role of its URI ([Several databases](#several-databases)). What that role cannot do, the agent cannot do ([Read-only role](#read-only-role)).
+- **Read-only transactions.** In restricted mode, the default, every tool call runs inside a read-only transaction that is rolled back ([Security model](#security-model)).
+- **What a tool returns leaves your machine.** It goes to the client, then to the model provider ([Production data](#production-data)).
 
 ## Four risks, and what holds each
 
@@ -39,58 +56,6 @@ Also:
 - **Bounded, announced results.** Compact CSV with an explicit footer. Every result is capped in rows, bytes and cell length, and every cut is announced.
 - **A restricted mode, on by default.** Each statement is parsed with PostgreSQL's own parser (libpg_query), the functions it names are checked, and it runs inside a read-only transaction; a function reached through a view, an operator or a cast is not checked.
 - **One static Go binary** that starts in milliseconds.
-
-## Tested
-
-The integration tests run on every pull request, on PostgreSQL 14 to 18:
-
-- **143 attack statements**, each refused in restricted mode with no side effect, as a read-only role and as a superuser ([testdata/safesql/attacks.sql](testdata/safesql/attacks.sql));
-- **61 attempts** to bring planted values into a tool result, with the roles that `role` creates: each must end as its case states, the value stopped or appearing ([Production data](#production-data)).
-
-PostgreSQL 14 or later is needed. On an older server, the tools, `setup` and `--require-observer` answer `PostgreSQL 14 or later is needed: this server is PostgreSQL <version>` and run nothing.
-
-## How it compares with other Postgres MCP servers
-
-Features only, no measurements, read from each project's code or documentation at its latest release on 2026-12-11. "None found" means that a search of the code and the documentation found nothing, not that the feature is proven absent.
-
-Postgres Steward is the choice for a team without a DBA that lets an AI agent work on one production PostgreSQL database: the DBA tools (plans, hypothetical indexes, slow queries, locks, health), a role that is granted no write privilege and only the tables you open, and a name on every session.
-
-Choose pgEdge Postgres MCP for user accounts and tokens held by the server over HTTP. Choose DBHub or MCP Toolbox to reach MySQL, SQL Server or other databases from one server. Choose Microsoft postgres-mcp (preview, closed source) if the agent must write or bulk-load CSV files. For single sign-on, data masking or approval of writes, look at an access gateway that sits in front of the database, such as Bytebase, Teleport or hoop.dev: Postgres Steward does none of the three. @modelcontextprotocol/server-postgres is deprecated, and its read-only transaction can be ended by a `COMMIT` in the SQL.
-
-| | Postgres Steward | [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) | [pgEdge Postgres MCP](https://github.com/pgEdge/pgedge-postgres-mcp) | [DBHub](https://github.com/bytebase/dbhub) | [MCP Toolbox](https://github.com/googleapis/mcp-toolbox) (`--prebuilt postgres`) |
-|---|---|---|---|---|---|
-| Version | 1.0.0 | 0.3.0 | 1.2.0 | 2.2.0 | 1.20.0 |
-| Status | maintained | last release 0.3.0, May 2025; commits on `main` in November 2026 | maintained | maintained | maintained |
-| License | MIT | MIT | PostgreSQL | MIT | Apache-2.0 |
-| Databases | PostgreSQL | PostgreSQL | PostgreSQL | PostgreSQL, MySQL, SQL Server, SQLite and others | PostgreSQL, MySQL, Spanner and others |
-| **On production** | | | | | |
-| Read-only by default | yes | no (`--access-mode=restricted`) | yes (`allow_writes: false`) | no (`readonly = true` per tool) | no option, relies on the role |
-| Read-only check | parser (libpg_query), function check, read-only transaction | parser (pglast), function allowlist, read-only transaction | read-only transaction, and a text guard its code calls "not a security boundary" | parser (libpg-query), function deny-list, read-only transaction | none |
-| Script of a least-privilege role | yes, printed by `role`: no write privilege, no table | no, advice in the README | no, a recipe in the documentation that grants `SELECT` on all tables | no, advice in the documentation | none found |
-| Checks what its own role may do | yes, at startup | none found | none found | none found | none found |
-| Result size cap | rows, bytes and cell length, by default | none | 100 rows by default, 1000 at most | optional `max_rows` | none |
-| **Who did what** | | | | | |
-| Tells people apart | a name per person in `application_name`, or one PostgreSQL role per person | no, one shared URI | user accounts and tokens in the server (HTTP), over one shared database connection | no, one shared token (HTTP) | optional SQL comment with a user id the client supplies |
-| Literals erased from the query texts its tools show | yes | none found | no such tool | no such tool | no |
-| **DBA tools** | | | | | |
-| EXPLAIN with hypothetical indexes | yes | yes | none found | no | no |
-| Index recommendations | yes | yes | no | no | no |
-| Top queries (`pg_stat_statements`) | yes | yes | no | no | yes |
-| Lock analysis | yes | no | no | no | yes |
-| Tools by default | 10 | 9 | 7 | 2 | 29 |
-
-## What the model receives
-
-`SELECT * FROM types`:
-
-```
-id,txt,empty,num,arr,iv,ts,bin
-1,hello,"",532.10,"{1,2}",1 day 02:00:00,2026-03-02 10:14:00+00,\xdeadbeef
-2,\N,\N,\N,\N,\N,\N,\N
--- 2 rows, 2 ms
-```
-
-Values keep their PostgreSQL text form, `NULL` (`\N`) stays distinct from an empty string, and the footer says how many rows came back and whether anything was cut. crystaldba/postgres-mcp 0.3.0 returns the same rows as Python `repr`, with no size limit ([MIGRATION.md](MIGRATION.md) has the details).
 
 ## Install
 
@@ -390,6 +355,58 @@ env = { DATABASE_URI = "postgres://steward_observer:secret@localhost:5432/app" }
 Codex stops waiting for a tool after `tool_timeout_sec` (60 s by default). If you raise `--statement-timeout` above that, raise `tool_timeout_sec` in the same entry too.
 
 </details>
+
+## Tested
+
+The integration tests run on every pull request, on PostgreSQL 14 to 18:
+
+- **143 attack statements**, each refused in restricted mode with no side effect, as a read-only role and as a superuser ([testdata/safesql/attacks.sql](testdata/safesql/attacks.sql));
+- **61 attempts** to bring planted values into a tool result, with the roles that `role` creates: each must end as its case states, the value stopped or appearing ([Production data](#production-data)).
+
+PostgreSQL 14 or later is needed. On an older server, the tools, `setup` and `--require-observer` answer `PostgreSQL 14 or later is needed: this server is PostgreSQL <version>` and run nothing.
+
+## How it compares with other Postgres MCP servers
+
+Features only, no measurements, read from each project's code or documentation at its latest release on 2026-12-11. "None found" means that a search of the code and the documentation found nothing, not that the feature is proven absent.
+
+Postgres Steward is the choice for a team without a DBA that lets an AI agent work on one production PostgreSQL database: the DBA tools (plans, hypothetical indexes, slow queries, locks, health), a role that is granted no write privilege and only the tables you open, and a name on every session.
+
+Choose pgEdge Postgres MCP for user accounts and tokens held by the server over HTTP. Choose DBHub or MCP Toolbox to reach MySQL, SQL Server or other databases from one server. Choose Microsoft postgres-mcp (preview, closed source) if the agent must write or bulk-load CSV files. For single sign-on, data masking or approval of writes, look at an access gateway that sits in front of the database, such as Bytebase, Teleport or hoop.dev: Postgres Steward does none of the three. @modelcontextprotocol/server-postgres is deprecated, and its read-only transaction can be ended by a `COMMIT` in the SQL.
+
+| | Postgres Steward | [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) | [pgEdge Postgres MCP](https://github.com/pgEdge/pgedge-postgres-mcp) | [DBHub](https://github.com/bytebase/dbhub) | [MCP Toolbox](https://github.com/googleapis/mcp-toolbox) (`--prebuilt postgres`) |
+|---|---|---|---|---|---|
+| Version | 1.0.0 | 0.3.0 | 1.2.0 | 2.2.0 | 1.20.0 |
+| Status | maintained | last release 0.3.0, May 2025; commits on `main` in November 2026 | maintained | maintained | maintained |
+| License | MIT | MIT | PostgreSQL | MIT | Apache-2.0 |
+| Databases | PostgreSQL | PostgreSQL | PostgreSQL | PostgreSQL, MySQL, SQL Server, SQLite and others | PostgreSQL, MySQL, Spanner and others |
+| **On production** | | | | | |
+| Read-only by default | yes | no (`--access-mode=restricted`) | yes (`allow_writes: false`) | no (`readonly = true` per tool) | no option, relies on the role |
+| Read-only check | parser (libpg_query), function check, read-only transaction | parser (pglast), function allowlist, read-only transaction | read-only transaction, and a text guard its code calls "not a security boundary" | parser (libpg-query), function deny-list, read-only transaction | none |
+| Script of a least-privilege role | yes, printed by `role`: no write privilege, no table | no, advice in the README | no, a recipe in the documentation that grants `SELECT` on all tables | no, advice in the documentation | none found |
+| Checks what its own role may do | yes, at startup | none found | none found | none found | none found |
+| Result size cap | rows, bytes and cell length, by default | none | 100 rows by default, 1000 at most | optional `max_rows` | none |
+| **Who did what** | | | | | |
+| Tells people apart | a name per person in `application_name`, or one PostgreSQL role per person | no, one shared URI | user accounts and tokens in the server (HTTP), over one shared database connection | no, one shared token (HTTP) | optional SQL comment with a user id the client supplies |
+| Literals erased from the query texts its tools show | yes | none found | no such tool | no such tool | no |
+| **DBA tools** | | | | | |
+| EXPLAIN with hypothetical indexes | yes | yes | none found | no | no |
+| Index recommendations | yes | yes | no | no | no |
+| Top queries (`pg_stat_statements`) | yes | yes | no | no | yes |
+| Lock analysis | yes | no | no | no | yes |
+| Tools by default | 10 | 9 | 7 | 2 | 29 |
+
+## What the model receives
+
+`SELECT * FROM types`:
+
+```
+id,txt,empty,num,arr,iv,ts,bin
+1,hello,"",532.10,"{1,2}",1 day 02:00:00,2026-03-02 10:14:00+00,\xdeadbeef
+2,\N,\N,\N,\N,\N,\N,\N
+-- 2 rows, 2 ms
+```
+
+Values keep their PostgreSQL text form, `NULL` (`\N`) stays distinct from an empty string, and the footer says how many rows came back and whether anything was cut. crystaldba/postgres-mcp 0.3.0 returns the same rows as Python `repr`, with no size limit ([MIGRATION.md](MIGRATION.md) has the details).
 
 ## Several databases
 
