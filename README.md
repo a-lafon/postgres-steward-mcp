@@ -190,6 +190,13 @@ Where the password is:
 
 Each person gets a role of their own, and their password never leaves their machine: the DBA receives only its SCRAM-SHA-256 verifier, which PostgreSQL stores as it is and which cannot be used to log in.
 
+<details>
+<summary>Watch the three steps (35 s)</summary>
+
+<p align="center"><img alt="Three steps in one terminal. On her laptop, alice runs npx -y postgres-steward-mcp setup --request with her URI and answers its two questions: her password is generated and stored in her ~/.pgpass, the server is registered in Claude Code and Codex, and setup prints one line to send to the DBA, alice followed by a SCRAM-SHA-256 verifier. In the DBA's terminal, that same line is pasted into postgres-steward-mcp role --from - piped to psql, which answers BEGIN, DO five times and COMMIT. Back on her laptop, alice runs the same command again: the role already works with this password, she is connected, the role can only read and reads 0 of 32 tables and views." src="assets/install.gif" width="860"></p>
+
+</details>
+
 1. The person runs `setup --request` with the URI and the role name they want, then sends the line it prints to the DBA, by any channel. Nothing more is to be done on their machine:
 
    ```
