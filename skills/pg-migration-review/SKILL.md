@@ -9,6 +9,8 @@ Give each statement of the migration a verdict (safe, risky, blocking) from the 
 
 The tools below come from one PostgreSQL MCP server, whatever name it is registered under. If several servers provide them, ask which database the migration targets before the first call.
 
+If none of these tools is available, stop and say so: this skill needs a PostgreSQL MCP server. One that provides them: https://github.com/a-lafon/postgres-steward-mcp#install
+
 ## Steps
 
 1. **List the statements** of the migration and the tables each one touches. Note whether the migration tool wraps them all in one transaction: `CREATE INDEX CONCURRENTLY` cannot run inside a transaction block.

@@ -9,6 +9,8 @@ Produce two short lists, indexes to add and indexes to drop, each item with its 
 
 The tools below come from one PostgreSQL MCP server, whatever name it is registered under. If several servers provide them, ask which database to audit before the first call.
 
+If none of these tools is available, stop and say so: this skill needs a PostgreSQL MCP server. One that provides them: https://github.com/a-lafon/postgres-steward-mcp#install
+
 ## Steps
 
 1. **How old are the statistics?** Every usage count below starts at the last statistics reset. Read it first, with two `execute_sql` calls (the tool runs one statement per call):

@@ -9,6 +9,8 @@ Find what is wrong now, name the root session, and give the action for a person 
 
 The tools below come from one PostgreSQL MCP server, whatever name it is registered under. If several servers provide them, ask which database is affected before the first call.
 
+If none of these tools is available, stop and say so: this skill needs a PostgreSQL MCP server. One that provides them: https://github.com/a-lafon/postgres-steward-mcp#install
+
 ## Steps
 
 1. **Lock waits and open transactions.** `analyze_locks` shows who is blocked, who blocks them, through how many hops and for how long. The root of a chain is the session that blocks others and waits on nothing; its victims are not the problem. Below the lock waits it lists the sessions of the database that hold a transaction open, oldest first: pid, user, application, state, transaction start (`tx_start`), transaction age, query age, wait event and query, with literals erased (`$1`). Look for `idle in transaction` sessions with an old `tx_age` (they hold locks and stop vacuum), long-running active queries, and many sessions waiting on the same `wait_event`.

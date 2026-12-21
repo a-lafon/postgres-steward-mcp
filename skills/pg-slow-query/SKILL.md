@@ -9,6 +9,8 @@ Explain why one query is slow and propose the smallest change that fixes it, pro
 
 The tools below come from one PostgreSQL MCP server, whatever name it is registered under (`execute_sql`, `explain_query`, `get_object_details`, `analyze_query_indexes`, `get_top_queries`). If several servers provide them, ask which database the query runs on before the first call.
 
+If none of these tools is available, stop and say so: this skill needs a PostgreSQL MCP server. One that provides them: https://github.com/a-lafon/postgres-steward-mcp#install
+
 ## Steps
 
 1. **Get the exact query.** If the user gives only a description, find the statement with `get_top_queries` (`sort_by: mean_time`) or ask for it. Keep the `$1` parameters: `explain_query` plans them generically.
