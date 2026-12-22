@@ -84,11 +84,21 @@ func sqlContext(sql string, pos int) string {
 // relation without its schema.
 var deniedRelation = regexp.MustCompile(`^permission denied for (?:table|view|materialized view|foreign table) (.+)$`)
 
-// accessHint returns what to do about a privilege error of role, or "": the GRANT that opens a table it may not
-// read, the role a DBA may not have created yet, or the CONNECTION LIMIT of the role it has reached.
+// deniedSchema matches the message of SQLSTATE 42501 on a schema. PostgreSQL checks USAGE on the schema before SELECT
+// on the table, so the observer gets this one for every table outside public.
+var deniedSchema = regexp.MustCompile(`^permission denied for schema (.+)$`)
+
+// accessHint returns what to do about a privilege error of role, or "": the GRANT that opens a table or a schema it
+// may not read, the role a DBA may not have created yet, or the CONNECTION LIMIT of the role it has reached.
 func accessHint(pe *pgconn.PgError, role string) string {
 	switch {
 	case pe.Code == "42501":
+		if m := deniedSchema.FindStringSubmatch(pe.Message); m != nil {
+			return fmt.Sprintf("role %s may not use schema %s. A DBA can open one of its tables with "+
+				"postgres-steward-mcp role --table %s.<table>, which grants USAGE ON SCHEMA %s and SELECT on that table. "+
+				"The rows of that table will then be sent to the model provider with the tool results.",
+				role, m[1], m[1], pgx.Identifier{m[1]}.Sanitize())
+		}
 		m := deniedRelation.FindStringSubmatch(pe.Message)
 		if m == nil {
 			return ""
