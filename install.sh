@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the postgres-steward-mcp binary from a GitHub release, without Homebrew:
 #
-#   curl -fsSL https://raw.githubusercontent.com/a-lafon/postgres-steward-mcp/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/a-lafon/postgres-steward-mcp/v1.1.0/install.sh | sh
 #
 # It downloads the archive for this OS and architecture, checks it against the
 # release's checksums.txt, and puts postgres-steward-mcp in

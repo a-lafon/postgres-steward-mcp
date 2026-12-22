@@ -87,7 +87,7 @@ brew install a-lafon/tap/postgres-steward-mcp
 With the install script (macOS and Linux, amd64 and arm64): it downloads the release archive, checks it against `checksums.txt` and puts the binary in `~/.local/bin` (`POSTGRES_STEWARD_MCP_INSTALL_DIR` to change it, `POSTGRES_STEWARD_MCP_VERSION=v1.0.0` for a given release, 1.0.0 or later):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/a-lafon/postgres-steward-mcp/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/a-lafon/postgres-steward-mcp/v1.1.0/install.sh | sh
 ```
 
 With Docker (linux/amd64 and linux/arm64, non-root, no shell):
