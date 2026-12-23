@@ -1,7 +1,8 @@
 {
   "name": "postgres-steward-mcp",
   "version": "0.0.0",
-  "description": "PostgreSQL MCP server you can point at production",
+  "mcpName": "io.github.a-lafon/postgres-steward-mcp",
+  "description": "Postgres MCP server you can point at production. PostgreSQL MCP for slow queries, indexes and locks, read-only by default.",
   "keywords": [
     "mcp",
     "mcp-server",

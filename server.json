@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.a-lafon/postgres-steward-mcp",
   "title": "Postgres Steward",
-  "description": "PostgreSQL MCP server you can point at production",
+  "description": "Postgres MCP server you can point at production: slow queries, indexes, locks, read-only by default",
   "repository": {
     "url": "https://github.com/a-lafon/postgres-steward-mcp",
     "source": "github"
@@ -12,6 +12,23 @@
     {
       "registryType": "oci",
       "identifier": "ghcr.io/a-lafon/postgres-steward-mcp:1.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "DATABASE_URI",
+          "description": "PostgreSQL connection URI of the database to serve",
+          "isRequired": true,
+          "format": "string",
+          "isSecret": true
+        }
+      ]
+    },
+    {
+      "registryType": "npm",
+      "identifier": "postgres-steward-mcp",
+      "version": "1.1.0",
       "transport": {
         "type": "stdio"
       },
