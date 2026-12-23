@@ -29,7 +29,7 @@ jobs:
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       # shellcheck comes with the ubuntu runner image.
       - name: shellcheck
-        run: shellcheck install.sh scripts/*.sh
+        run: shellcheck install.sh scripts/*.sh examples/*/*.sh assets/*.sh
       - name: go.mod and go.sum are tidy
         run: |
           go mod tidy
