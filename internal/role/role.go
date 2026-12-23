@@ -246,6 +246,11 @@ func script(o options) string {
 	w("-- log_statement. The log then holds the statements whole, values included. Remove the log_statement")
 	w("-- lines to log nothing more. Run by a role that may not set log_statement, it is skipped with a WARNING.")
 	w("--")
+	w("-- Temporary files: temp_file_limit stops a query whose temporary files, those of a big sort or hash, take")
+	w("-- more than 1 GB of disk. The limit is per process: each session and each parallel worker has its own. A")
+	w("-- session cannot raise it: only a superuser sets temp_file_limit. Change 1GB below, or remove these lines")
+	w("-- to keep the limit of the server. Run by a role that may not set it, it is skipped with a WARNING.")
+	w("--")
 	w("-- A role that already exists is left as it is: its attributes, password and settings are not changed,")
 	w("-- and it keeps every right it already has. It only receives the grants that follow.")
 	for _, n := range o.names {
@@ -268,6 +273,11 @@ func script(o options) string {
 		w("    ALTER ROLE %s SET log_statement = 'all';", n)
 		w("  EXCEPTION WHEN insufficient_privilege THEN")
 		w("    RAISE WARNING 'log_statement not set: %%; the statements of this role will not be logged', SQLERRM;")
+		w("  END;")
+		w("  BEGIN")
+		w("    ALTER ROLE %s SET temp_file_limit = '1GB';", n)
+		w("  EXCEPTION WHEN insufficient_privilege THEN")
+		w("    RAISE WARNING 'temp_file_limit not set: %%; the temporary files of this role keep the limit of the server', SQLERRM;")
 		w("  END;")
 		w("END $$;")
 	}
