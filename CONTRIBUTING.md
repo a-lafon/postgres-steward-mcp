@@ -92,14 +92,14 @@ A release is cut by pushing a tag `v*`. `.github/workflows/release.yml` then run
 1. the tests, then a goreleaser snapshot build with the smoke test of the binary, the image and the npm packages (`scripts/smoke-initialize.sh`). Nothing is published yet;
 2. `scripts/release-preflight.sh`, which fails while one of the six npm packages is missing or the image on GHCR is not public;
 3. `goreleaser release --clean`: the GitHub release, the image on GHCR and the Homebrew cask;
-4. the MCP Registry, which verifies ownership by reading the image on GHCR;
-5. the six npm packages that `scripts/npm-pack.sh` builds from `dist/` (`postgres-steward-mcp` and its five platform packages), through trusted publishing, with no token.
+4. the six npm packages that `scripts/npm-pack.sh` builds from `dist/` (`postgres-steward-mcp` and its five platform packages), through trusted publishing, with no token;
+5. the MCP Registry, which verifies ownership by reading the image on GHCR and `mcpName` in the npm package.
 
 From step 3 on, running the job again does not repair a failure: the GitHub release exists, and the MCP Registry and npm take a version once. A registry step that failed can be run by hand from a checkout of the tag (`mcp-publisher login github`, then `mcp-publisher publish`). Anything else ships as the next patch version.
 
 Before a tag:
 
-- `server.json` carries the version of the tag, in `version` and in the image identifier. The workflow checks it first.
+- `server.json` carries the version of the tag, in `version`, in the image identifier and in the npm package. The workflow checks it first.
 - The install line of README.md and the header of `install.sh` fetch `install.sh` from that tag, not from `main`: what people pipe into a shell is then the script of a release.
 - `goreleaser release --snapshot --clean` passes locally. It publishes nothing.
 - Each of the six npm packages names this repository and `release.yml` as its trusted publisher on npmjs.com, with "npm publish" allowed. npm discards a new trusted publisher that has not published within 2 days, so add one the day of a release.
