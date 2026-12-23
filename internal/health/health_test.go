@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/a-lafon/postgres-steward-mcp/internal/format"
 )
 
 func names(cs []check) string {
@@ -135,6 +137,27 @@ func TestRarelyUsedList(t *testing.T) {
 	got := indexResult{Unused: u, StatsSince: time.Date(2026, 10, 27, 8, 0, 0, 0, time.UTC), StatsDays: 1}.render().items[0].text
 	if !strings.HasPrefix(got, "rarely used (<= 50 scans, over up to 1 day since 2026-10-27 08:00 UTC): 12 indexes, 12 kB: s.i0 1.0 kB 0 scans") || !strings.HasSuffix(got, "s.i9 1.0 kB 0 scans, …") {
 		t.Errorf("got %q", got)
+	}
+}
+
+func TestBloatScope(t *testing.T) {
+	for _, tt := range []struct {
+		large int64
+		want  string
+	}{
+		{0, "index        OK (bloat: no btree index of 100 MB or more to check)\n"},
+		{1, "index        OK (bloat checked on 1 btree index of 100 MB or more, none wastes 100 MB)\n"},
+		{4, "index        OK (bloat checked on 4 btree indexes of 100 MB or more, none wastes 100 MB)\n"},
+	} {
+		s := indexResult{Large: tt.large}.render()
+		s.name = "index"
+		if got := s.text(); got != tt.want {
+			t.Errorf("%d large indexes: got %q, want %q", tt.large, got, tt.want)
+		}
+	}
+	// The report gives the threshold on an OK line only: with another finding, the description is where it is read.
+	if want := "bloated (btree, " + format.Size(bloatMinBytes) + " wasted or more)"; !strings.Contains(toolDescription, want) {
+		t.Errorf("the tool description does not say %q", want)
 	}
 }
 
