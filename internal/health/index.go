@@ -55,8 +55,10 @@ type indexResult struct {
 	StatsSince time.Time     // start of the window Unused[].Scans counts over, zero when Unused is empty
 	StatsDays  int           // whole days from StatsSince to the check, by the database clock, zero when Unused is empty
 
-	// Btree indexes above the bloat threshold whose bloat could not be estimated: a key column whose statistics
-	// the role may not read, or that has none, or an expression in their keys.
+	Large int64 // btree indexes above the bloat threshold, the only ones the bloat check looks at
+
+	// Those of Large whose bloat could not be estimated: a key column whose statistics the role may not read, or that
+	// has none, or an expression in their keys.
 	Unreadable, Unanalysed, Expression int64
 	Role                               string
 
@@ -100,7 +102,7 @@ func checkIndex(ctx context.Context, tx pgx.Tx) (result, error) {
 	return res, nil
 }
 
-// indexBloat fills the bloated indexes of res and the counts of those whose bloat could not be estimated.
+// indexBloat fills the bloated indexes of res, and the counts of those looked at and of those not estimated.
 func indexBloat(ctx context.Context, tx pgx.Tx, res *indexResult) error {
 	rows, err := tx.Query(ctx, indexBloatSQL, bloatMinBytes)
 	if err != nil {
@@ -113,7 +115,7 @@ func indexBloat(ctx context.Context, tx pgx.Tx, res *indexResult) error {
 	if err != nil {
 		return err
 	}
-	return tx.QueryRow(ctx, indexUnestimatedSQL, bloatMinBytes).Scan(&res.Unreadable, &res.Unanalysed, &res.Role, &res.Expression)
+	return tx.QueryRow(ctx, indexUnestimatedSQL, bloatMinBytes).Scan(&res.Large, &res.Unreadable, &res.Unanalysed, &res.Role, &res.Expression)
 }
 
 func listIndexes(ctx context.Context, tx pgx.Tx) ([]indexInfo, error) {

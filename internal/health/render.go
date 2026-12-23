@@ -140,6 +140,13 @@ func (r indexResult) render() section {
 		s.items = append(s.items, item{"rarely used", fmt.Sprintf("rarely used (<= %d scans, over up to %s since %s): %d indexes, %s: %s",
 			unusedMaxScans, days, r.StatsSince.UTC().Format("2006-01-02 15:04 UTC"), len(r.Unused), format.Size(total), strings.Join(list, ", "))})
 	}
+	limit := format.Size(bloatMinBytes)
+	if r.Large == 0 {
+		s.facts = fmt.Sprintf("bloat: no btree index of %s or more to check", limit)
+	} else {
+		// The threshold is also the least waste reported: a large index can be half empty and stay below it.
+		s.facts = fmt.Sprintf("bloat checked on %s of %s or more, none wastes %s", plural(r.Large, "btree index", "btree indexes"), limit, limit)
+	}
 	return s
 }
 
