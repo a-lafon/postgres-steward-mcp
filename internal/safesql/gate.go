@@ -91,18 +91,19 @@ func Gate(ctx context.Context, tx pgx.Tx, refs []FuncRef, executes bool) error {
 	if err := rows.Err(); err != nil {
 		return unclassified(err)
 	}
-	if listed, _ := refused(refs, deny); listed != "" {
-		return fmt.Errorf("restricted mode: function %s is not allowed%s%s", listed, aggregateNote(refs, deny), fieldNote(refs, deny))
+	if listed, first := refused(refs, deny); listed != "" {
+		return &ruleError{"function:" + first,
+			fmt.Sprintf("restricted mode: function %s is not allowed%s%s", listed, aggregateNote(refs, deny), fieldNote(refs, deny))}
 	}
 	if listed, first := refused(refs, definer); listed != "" {
-		return fmt.Errorf("restricted mode: %s is SECURITY DEFINER, so it runs with the rights of its owner, "+
-			"not those of the server's role; pass --allow-function %s to call it anyway%s", listed, first, fieldNote(refs, definer))
+		return &ruleError{"security-definer:" + first,
+			fmt.Sprintf("restricted mode: %s is SECURITY DEFINER, so it runs with the rights of its owner, "+
+				"not those of the server's role; pass --allow-function %s to call it anyway%s", listed, first, fieldNote(refs, definer))}
 	}
 	if listed, first := refused(refs, volatile); listed != "" {
-		return fmt.Errorf(
-			"restricted mode: %s is VOLATILE and was not reviewed, so a read-only transaction cannot undo what it may do; "+
-				"declare it STABLE if it only reads, or pass --allow-function %s%s",
-			listed, first, fieldNote(refs, volatile))
+		return &ruleError{"volatile:" + first,
+			fmt.Sprintf("restricted mode: %s is VOLATILE and was not reviewed, so a read-only transaction cannot undo what it may do; "+
+				"declare it STABLE if it only reads, or pass --allow-function %s%s", listed, first, fieldNote(refs, volatile))}
 	}
 	return nil
 }
