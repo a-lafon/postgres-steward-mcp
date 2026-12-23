@@ -123,7 +123,13 @@ func Error(err error, role string) string {
 	case errors.As(err, &ce):
 		out = "ERROR: " + ce.Error()
 		if errors.As(err, &pe) {
-			if h := accessHint(pe, role); h != "" {
+			h := accessHint(pe, role)
+			// Amazon RDS checks a token through PAM, whose refusal is a 28000, as is a missing line in pg_hba.conf.
+			if ce.PasswordCommand && (pe.Code == "28P01" || pe.Code == "28000" && strings.Contains(pe.Message, "authentication failed")) {
+				h = fmt.Sprintf("the password came from --password-command: check that the command prints a valid one for role %s "+
+					"(on Amazon RDS, a token for this host, port, role and region, and GRANT rds_iam TO %s)", role, pgx.Identifier{role}.Sanitize())
+			}
+			if h != "" {
 				out += "\nHINT: " + h
 			}
 		}

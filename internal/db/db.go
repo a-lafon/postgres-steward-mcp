@@ -119,7 +119,10 @@ func logf(format string, args ...any) {
 }
 
 // ConnectError reports a failure to obtain a connection to the database.
-type ConnectError struct{ Err error }
+type ConnectError struct {
+	Err             error
+	PasswordCommand bool // the password came from --password-command
+}
 
 // Error returns "cannot connect to the database: " followed by the driver message, which holds no password.
 func (e *ConnectError) Error() string { return "cannot connect to the database: " + e.Err.Error() }
@@ -211,6 +214,11 @@ func poolConfig(cfg *config.Config) (*pgxpool.Config, string, error) {
 	pc.MaxConnIdleTime = maxConnIdleTime
 	pc.HealthCheckPeriod = healthCheckPeriod
 	pc.PingTimeout = pingTimeout
+	if cfg.PasswordCommand != "" {
+		if err := usePasswordCommand(pc, cfg.DSN, cfg.PasswordCommand); err != nil {
+			return nil, "", err
+		}
+	}
 	return pc, searchPath, nil
 }
 
@@ -367,7 +375,7 @@ func (d *DB) run(ctx context.Context, readOnly, audit bool, fn func(context.Cont
 			if attempt == 0 && retryable(ctx, err) {
 				continue
 			}
-			return &ConnectError{Err: err}
+			return &ConnectError{Err: err, PasswordCommand: d.cfg.PasswordCommand != ""}
 		}
 		// Before the audit: on an older server it fails on every call, with an error nobody can act on.
 		if err := CheckVersion(c.Conn().PgConn().ParameterStatus("server_version")); err != nil {
