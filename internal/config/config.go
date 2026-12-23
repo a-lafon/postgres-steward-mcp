@@ -54,8 +54,9 @@ type Config struct {
 	MaxCellLimit                  int
 	StatementTimeout              time.Duration
 	AllowFunctions, DenyFunctions []string
-	RequireObserver               bool // refuse to start when the role reads a user table
-	ShowVersion                   bool // --version: Parse returned before any other validation
+	PasswordCommand               string // shell command that prints the password of each new connection, or empty
+	RequireObserver               bool   // refuse to start when the role reads a user table
+	ShowVersion                   bool   // --version: Parse returned before any other validation
 }
 
 // ToolEnabled reports whether the tool group is enabled by --tools.
@@ -124,6 +125,13 @@ func Parse(args []string, env func(string) string) (*Config, error) {
 	fs.Var(timeout, "statement-timeout", "")
 	fs.Var(&allow, "allow-function", "")
 	fs.Var(&deny, "deny-function", "")
+	fs.Func("password-command", "", func(s string) error {
+		if strings.TrimSpace(s) == "" {
+			return errors.New("must not be empty")
+		}
+		c.PasswordCommand = s
+		return nil
+	})
 	fs.BoolVar(&c.RequireObserver, "require-observer", false, "")
 	fs.BoolVar(&c.ShowVersion, "version", false, "")
 

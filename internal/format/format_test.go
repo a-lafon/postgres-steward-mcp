@@ -344,6 +344,20 @@ func TestError(t *testing.T) {
 		if !strings.HasPrefix(got, "ERROR: cannot connect to the database: ") || !strings.HasSuffix(got, want) {
 			t.Errorf("Error() = %q", got)
 		}
+		// A password that --password-command printed does not come from setup.
+		for _, pe := range []*pgconn.PgError{
+			{Code: "28P01", Message: `password authentication failed for user "alice"`},
+			{Code: "28000", Message: `PAM authentication failed for user "alice"`},
+		} {
+			got = Error(&db.ConnectError{Err: pe, PasswordCommand: true}, "alice")
+			if !strings.Contains(got, "\nHINT: the password came from --password-command: ") || strings.Contains(got, "setup") {
+				t.Errorf("Error() = %q", got)
+			}
+		}
+		noEntry := &pgconn.PgError{Code: "28000", Message: `no pg_hba.conf entry for host "10.0.0.1", user "alice"`}
+		if got := Error(&db.ConnectError{Err: noEntry, PasswordCommand: true}, "alice"); strings.Contains(got, "HINT") {
+			t.Errorf("Error() = %q", got)
+		}
 		// Another connection error gets no such hint.
 		ce = &db.ConnectError{Err: &pgconn.PgError{Code: "3D000", Message: `database "x" does not exist`}}
 		if got := Error(ce, "alice"); strings.Contains(got, "HINT") {

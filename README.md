@@ -446,7 +446,7 @@ In Claude Code, permission rules name the server, so the two entries above can b
 
 ## Credentials outside the URI
 
-You do not have to put the password in the URI or in `.mcp.json`. The driver (pgx) reads the standard libpq sources itself; this server adds no option for them.
+You do not have to put the password in the URI or in `.mcp.json`. The driver (pgx) reads the standard libpq sources itself, and `--password-command` gets a temporary password from a command.
 
 <details>
 <summary>pgpass file, <code>PGPASSWORD</code>, service file</summary>
@@ -475,6 +475,42 @@ sslmode=verify-full
 ```
 
 The password never appears in the server's log: the startup line shows `user@host:port/db` only.
+
+</details>
+
+<details>
+<summary>Temporary passwords: Amazon RDS and Aurora (IAM), Cloud SQL, Azure</summary>
+
+An RDS IAM token lasts 15 minutes, and the server reads the sources above once, at startup. `--password-command` takes a shell command that prints the password, and runs it for each new connection:
+
+```json
+{
+  "mcpServers": {
+    "postgres-steward": {
+      "command": "npx",
+      "args": [
+        "-y", "postgres-steward-mcp", "--password-command",
+        "aws rds generate-db-auth-token --hostname db.xxx.eu-west-1.rds.amazonaws.com --port 5432 --username alice --region eu-west-1"
+      ],
+      "env": {
+        "DATABASE_URI": "postgres://alice@db.xxx.eu-west-1.rds.amazonaws.com:5432/app?sslmode=verify-full&sslrootcert=/path/to/global-bundle.pem"
+      }
+    }
+  }
+}
+```
+
+On the database, create the role with [`role`](#read-only-role), then `GRANT rds_iam TO alice;`. The same flag takes the commands of the other clouds:
+
+- Cloud SQL: `gcloud sql generate-login-token`
+- Azure: `az account get-access-token --resource-type oss-rdbms --query accessToken --output tsv`
+
+What to know:
+
+- The server refuses to start when the URI does not require TLS, or when it also holds a password. `sslmode=require` is accepted, but only `verify-full` checks that the token goes to your server.
+- A new connection is opened by the first call and by a call that follows 30 to 40 seconds without one, up to 5 at a time. Each one waits for the command, 30 seconds at most.
+- What the command writes on stderr goes to the log of the server, never to the model. `not found` there means that the client was started without your `PATH`: give the full path of the command.
+- `setup` does not write this flag: add the entry yourself. The Docker image has no shell, so the flag does not work there.
 
 </details>
 
@@ -660,6 +696,7 @@ Flags can come before or after the database URI, as `--name=value` or `--name va
 | `--statement-timeout` | `30s` | Server-side timeout of every statement (a Go duration, above 0); a lower `statement_timeout` of the role or the database wins |
 | `--allow-function` | none | Function name or pattern to allow in restricted mode; repeatable, `schema.name` and `*` wildcards accepted |
 | `--deny-function` | none | Function name or pattern to refuse in restricted mode; repeatable, same syntax |
+| `--password-command` | none | Shell command that prints the password, run for each new connection; the URI must require TLS ([Credentials outside the URI](#credentials-outside-the-uri)) |
 | `--require-observer` | `false` | Connect at startup and refuse to start when the role can read a user table or view ([Read-only role](#read-only-role)) |
 | `--host` | `127.0.0.1` | HTTP transports: address to bind |
 | `--port` | `8000` | HTTP transports: port to listen on |
