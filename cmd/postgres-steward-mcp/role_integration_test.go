@@ -113,12 +113,16 @@ func TestRoleObserver(t *testing.T) {
 	if err := c.QueryRow(ctx, "SELECT current_setting('default_transaction_read_only'), current_setting('statement_timeout')").Scan(&ro, &timeout); err != nil || ro != "on" || timeout != "30s" {
 		t.Errorf("defaults = %q %q, %v", ro, timeout, err)
 	}
-	// Its statements are logged, and unlike the two defaults above a session cannot change that.
-	var logged string
-	if err := c.QueryRow(ctx, "SHOW log_statement").Scan(&logged); err != nil || logged != "all" {
-		t.Errorf("log_statement = %q, %v", logged, err)
+	// Its statements are logged and its temporary files limited, and unlike the two defaults above a session cannot
+	// change that.
+	var logged, temp string
+	if err := c.QueryRow(ctx, "SELECT current_setting('log_statement'), current_setting('temp_file_limit')").Scan(&logged, &temp); err != nil || logged != "all" || temp != "1GB" {
+		t.Errorf("log_statement, temp_file_limit = %q %q, %v", logged, temp, err)
 	}
-	for _, s := range []string{"SET log_statement = 'none'", "SELECT set_config('log_statement', 'none', true)"} {
+	for _, s := range []string{
+		"SET log_statement = 'none'", "SELECT set_config('log_statement', 'none', true)",
+		"SET temp_file_limit = -1", "SELECT set_config('temp_file_limit', '-1', true)",
+	} {
 		if _, err := c.Exec(ctx, s); err == nil || !strings.Contains(err.Error(), "42501") {
 			t.Errorf("%s: err = %v, want SQLSTATE 42501", s, err)
 		}
@@ -126,10 +130,18 @@ func TestRoleObserver(t *testing.T) {
 	if _, err := c.Exec(ctx, "SET default_transaction_read_only = off"); err != nil {
 		t.Fatal(err)
 	}
-	for _, s := range []string{"INSERT INTO app.orders (total) VALUES (1)", "CREATE TABLE app.mine (id int)", "SELECT nextval('app.orders_id_seq')"} {
+	for _, s := range []string{"INSERT INTO app.orders (total) VALUES (1)", "CREATE TABLE app.mine (id int)", "SELECT nextval('app.orders_id_seq')", "ALTER ROLE role_observer SET temp_file_limit = -1"} {
 		if _, err := c.Exec(ctx, s); err == nil || !strings.Contains(err.Error(), "42501") {
 			t.Errorf("%s: err = %v, want SQLSTATE 42501", s, err)
 		}
+	}
+
+	// The limit holds in a tool call. Lowered here, so that the test does not write 1 GB.
+	adminExec(t, testpg.Admin(t), "ALTER ROLE role_observer SET temp_file_limit = '1MB'")
+	p = start(t, dsn)
+	p.initialize()
+	if isErr, text = p.callTool("execute_sql", map[string]any{"sql": "SELECT g FROM generate_series(1, 1000000) AS g ORDER BY g DESC"}); !isErr || !strings.Contains(text, "SQLSTATE 53400") {
+		t.Errorf("sort over temp_file_limit = %v %q", isErr, text)
 	}
 }
 
@@ -279,8 +291,9 @@ func TestRoleWithoutSuperuser(t *testing.T) {
 	}
 
 	got := strings.Join(notices, "\n")
-	// A CREATEROLE administrator may not set log_statement: skipped with a WARNING, like a refused grant.
-	for _, want := range []string{"public.theirs", owner, "log_statement not set", "USAGE on schema ext not granted: permission denied for schema ext"} {
+	// A CREATEROLE administrator may set neither log_statement nor temp_file_limit: each is skipped with a WARNING,
+	// like a refused grant.
+	for _, want := range []string{"public.theirs", owner, "log_statement not set", "temp_file_limit not set", "USAGE on schema ext not granted: permission denied for schema ext"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("no notice names %s: %q", want, notices)
 		}
@@ -427,8 +440,8 @@ func rerunDB(t *testing.T, names ...string) string {
 }
 
 const (
-	created = "login=t limit=5 settings={default_transaction_read_only=on,log_statement=all,statement_timeout=30s} | connect=t stats=t seq=t"
-	// The pre-existing role of the tests below: other attributes, one setting of its own, no log_statement.
+	created = "login=t limit=5 settings={default_transaction_read_only=on,log_statement=all,statement_timeout=30s,temp_file_limit=1GB} | connect=t stats=t seq=t"
+	// The pre-existing role of the tests below: other attributes, one setting of its own, no log_statement and no temp_file_limit.
 	preexisting = "login=f limit=2 settings={statement_timeout=7s} | connect=t stats=t seq=t"
 )
 
