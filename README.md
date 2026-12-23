@@ -38,6 +38,18 @@ MCP client (Claude Code, Codex…) ──stdio──▶ postgres-steward-mcp ─
 - **Read-only transactions.** In restricted mode, the default, every tool call runs inside a read-only transaction that is rolled back ([Security model](#security-model)).
 - **What a tool returns leaves your machine.** It goes to the client, then to the model provider ([Production data](#production-data)).
 
+## Example: a slow "My orders" page
+
+An online shop has 15 million orders, and the page that lists a customer's orders is slow: its query takes 2 seconds. Ask your agent:
+
+> Find the slowest queries and suggest safe index improvements
+
+https://github.com/user-attachments/assets/235672e9-c7ec-4c34-8bc7-69cc0ddf9bcd
+
+The agent finds the missing index and tests it without creating it. A person runs the command, and the same query takes 0.014 seconds. The shop is made up: [run it yourself, with the measurements](examples/slow-queries/README.md).
+
+Claude reports the average of 60 runs (1.1 s); DBeaver shows a single one (1.98 s).
+
 ## Four risks, and what holds each
 
 An AI agent connected to a production database brings four risks. For each, the table says what PostgreSQL holds and what the server holds.
