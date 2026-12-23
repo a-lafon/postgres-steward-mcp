@@ -1,6 +1,7 @@
 package safesql
 
 import (
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -140,7 +141,33 @@ func TestCheck(t *testing.T) {
 			if err.Error() != tt.wantErr {
 				t.Fatalf("error %q, want %q", err, tt.wantErr)
 			}
+			// The call log counts as refused what is a Refusal. A syntax error and an empty query are not.
+			var r Refusal
+			if want := strings.HasPrefix(tt.wantErr, "restricted mode:") && tt.wantErr != errEmpty; errors.As(err, &r) != want {
+				t.Fatalf("%q is a Refusal: %v, want %v", err, !want, want)
+			}
 		})
+	}
+}
+
+func TestRefusalRule(t *testing.T) {
+	p := defaultPolicy(t)
+	for sql, want := range map[string]string{
+		"DROP TABLE t":                         "statement:DROP",
+		"CREATE TABLE t (id int)":              "statement:CREATE TABLE",
+		"EXPLAIN ANALYZE DELETE FROM t":        "statement:EXPLAIN DELETE",
+		"SELECT 1; DROP TABLE t":               "multiple-statements",
+		"SELECT * INTO t2 FROM t":              "select-into",
+		"SELECT * FROM t FOR SHARE":            "row-locking",
+		"WITH d AS (DELETE FROM t) SELECT 1":   "data-modifying-with",
+		"SELECT pg_catalog.pg_read_file('/x')": "function:pg_catalog.pg_read_file",
+		"SELECT query FROM pg_stat_activity":   "activity:pg_stat_activity",
+	} {
+		_, err := Check(sql, p)
+		var r Refusal
+		if !errors.As(err, &r) || r.Rule() != want {
+			t.Errorf("%s: %v, want a refusal by the rule %q", sql, err, want)
+		}
 	}
 }
 

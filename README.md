@@ -584,7 +584,16 @@ LOG:  execute <unnamed>: DECLARE steward_cursor NO SCROLL CURSOR FOR SELECT * FR
 
 The lines of one transaction share a process id (`%p`). The server's own reads of the catalog are logged with the rest.
 
-That log holds the statements whole, values included. It is the log of your database: nothing of it is a tool result, and nothing of it goes to the model provider. For a role created before 1.0, run `ALTER ROLE <role> SET log_statement = 'all'` as a superuser.
+A statement that restricted mode refuses is not in that log, because it never reaches PostgreSQL. The server names the rule on its stderr, without the statement:
+
+```
+call tool=execute_sql ms=0 status=refused rule=statement:DROP
+call tool=execute_sql ms=0 status=refused rule=function:pg_read_file
+```
+
+With `stdio`, that line stays on the person's machine, in the log of their MCP client: it helps to understand what an agent tried, and a DBA does not see it. Over HTTP, it is on the machine that runs the server.
+
+The log of PostgreSQL holds the statements whole, values included. It is the log of your database: nothing of it is a tool result, and nothing of it goes to the model provider. For a role created before 1.0, run `ALTER ROLE <role> SET log_statement = 'all'` as a superuser.
 
 ## Production data
 

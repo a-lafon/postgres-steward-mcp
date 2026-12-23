@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -167,17 +168,34 @@ func (r *Registry) handler(name string, h func(context.Context, json.RawMessage)
 		text, err := h(ctx, req.Params.Arguments)
 		ms := time.Since(start).Milliseconds()
 		if err != nil {
-			line := fmt.Sprintf("call tool=%s ms=%d status=error", name, ms)
-			var pe *pgconn.PgError
-			if errors.As(err, &pe) {
-				line += " sqlstate=" + pe.Code
-			}
-			logLine(line)
+			logLine(fmt.Sprintf("call tool=%s ms=%d status=%s", name, ms, failure(err)))
 			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: format.Error(err, r.role)}}}, nil
 		}
 		logLine(fmt.Sprintf("call tool=%s ms=%d status=ok bytes=%d", name, ms, len(text)))
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil
 	}
+}
+
+// maxRule holds the longest rule and a schema-qualified name, two identifiers of 63 bytes.
+const maxRule = 150
+
+// failure is the status of a failed call in the log: "refused rule=<rule>" when restricted mode refused the
+// statement, "error" otherwise, with the SQLSTATE of a PostgreSQL error.
+func failure(err error) string {
+	var refusal safesql.Refusal
+	if errors.As(err, &refusal) {
+		// The client may have written the end of the rule: quoted, a line break in it cannot forge a log line.
+		rule := format.Shorten(refusal.Rule(), maxRule)
+		if strings.ContainsFunc(rule, func(r rune) bool { return r <= ' ' || r == '"' || r == '=' || r > '~' }) {
+			rule = strconv.Quote(rule)
+		}
+		return "refused rule=" + rule
+	}
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) {
+		return "error sqlstate=" + pe.Code
+	}
+	return "error"
 }
 
 // Decode reads tool arguments into v, refusing unknown fields. Missing or null arguments read as {}.
