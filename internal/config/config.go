@@ -221,7 +221,8 @@ func (c *Config) resolveHTTP(sseHost string, ssePort int, given map[string]bool)
 		return fmt.Errorf("--host %s: binding a non-loopback address requires --allow-remote", c.Host)
 	}
 	for i, h := range c.AllowedHosts {
-		if c.AllowedHosts[i] = strings.TrimSpace(h); c.AllowedHosts[i] == "" {
+		c.AllowedHosts[i] = strings.TrimSpace(h)
+		if c.AllowedHosts[i] == "" {
 			return errors.New("--allowed-hosts: empty entry")
 		}
 	}
@@ -268,7 +269,7 @@ func flagError(err error) error {
 			return errors.New(text.ReplaceAllString(err.Error(), reason))
 		}
 	}
-	return err // flag.ErrHelp
+	return err // flag.ErrHelp, or an error whose text stays: an invalid boolean value, a bad flag syntax
 }
 
 // setter is a flag whose text goes through a function.

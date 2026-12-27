@@ -183,10 +183,12 @@ func TestSingleStatement(t *testing.T) {
 		return nil
 	}))
 	test.Equal(t, testpg.SQLState(d.ReadOnly(context.Background(), stmt("SELECT 1; SELECT 2"))), "42601")
+	test.Equal(t, testpg.SQLState(d.ReadWrite(context.Background(), stmt("SELECT 1; SELECT 2"))), "42601")
 }
 
 // What a call leaves on its connection is gone when the next one gets it, even where hypopg is reachable only through
-// the search_path of the URI. The second time, the release knows of hypopg from Info instead of the catalog.
+// the search_path of the URI. The second time, the release knows of hypopg from Info, although an older answer of the
+// catalog, from before the extension was installed, is stored last.
 func TestNothingLeaksToTheNextCall(t *testing.T) {
 	dsn := testpg.Fresh(t, "CREATE SCHEMA ext", "CREATE EXTENSION hypopg SCHEMA ext", "GRANT USAGE ON SCHEMA ext TO pgdba_ro", "CREATE TABLE t (x int)")
 	d := open(t, noAudit, dsn+"&search_path=ext,public")
@@ -205,6 +207,7 @@ func TestNothingLeaksToTheNextCall(t *testing.T) {
 		_, err := d.Info(context.Background())
 		test.NoErr(t, err)
 		idle(t, d)
+		d.hypopg.set(false)
 	}
 }
 

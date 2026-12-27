@@ -144,7 +144,9 @@ func TestRoleAuditStoppedByClose(t *testing.T) {
 		d.runAudit()
 		close(ended)
 	}()
-	_, err = silent.Accept()
+	c, err := silent.Accept()
+	test.NoErr(t, err)
+	_, err = c.Read(make([]byte, 1)) // from now on the audit waits for an answer
 	test.NoErr(t, err)
 	d.Close()
 	<-ended

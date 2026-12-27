@@ -154,8 +154,8 @@ type DB struct {
 	settingsArgs []any
 
 	info cached[Info]
-	// hypopg says whether it is installed. It is not read from info, which execute_sql never asks for: each release of a
-	// connection would then cost one more round trip.
+	// hypopg says whether it is installed, for the releases that find info stale: execute_sql never reads info, and each
+	// of its calls would then cost one more round trip.
 	hypopg  cached[bool]
 	vectors cached[map[uint32]bool] // the answer of VectorTypes
 
@@ -232,7 +232,13 @@ func (d *DB) Close() { d.pool.Close() }
 func (d *DB) afterRelease(conn *pgx.Conn) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	hypopg, fresh := d.hypopg.get()
+	// info goes first: the answer in hypopg can be older, asked for by a release before the extension was installed and
+	// stored after info was read.
+	info, fresh := d.info.get()
+	_, hypopg := info.Extensions["hypopg"]
+	if !fresh {
+		hypopg, fresh = d.hypopg.get()
+	}
 	if !fresh {
 		// Stale: ask the catalog rather than keep resetting an extension that may be gone, which would fail every
 		// release and have the pool rebuild the connection on each call.
@@ -312,11 +318,9 @@ func Select[T any](ctx context.Context, t pgx.Tx, sql string, args ...any) ([]T,
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[T])
 }
 
-var readOnly = pgx.TxOptions{AccessMode: pgx.ReadOnly}
-
 // ReadOnly runs fn in a READ ONLY transaction that is always rolled back.
 func (d *DB) ReadOnly(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error {
-	return d.run(ctx, readOnly, fn)
+	return d.run(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly}, fn)
 }
 
 // ReadWrite runs fn in a transaction that is committed when fn succeeds and rolled back otherwise.
@@ -350,7 +354,7 @@ func (d *DB) run(ctx context.Context, opts pgx.TxOptions, fn func(context.Contex
 			}
 			return err
 		}
-		err = finish(ctx, c, t, opts != readOnly, fn)
+		err = finish(ctx, c, t, opts.AccessMode != pgx.ReadOnly, fn)
 		if pe, ok := errors.AsType[*pgconn.PgError](err); ok && pe.Code == "57014" {
 			return &TimeoutError{Limit: limit, Err: err}
 		}
@@ -460,7 +464,5 @@ func (d *DB) Info(ctx context.Context) (Info, error) {
 		return Info{}, fmt.Errorf("load server info: %w", err)
 	}
 	d.info.set(info)
-	_, hypopg := info.Extensions["hypopg"]
-	d.hypopg.set(hypopg)
 	return info, nil
 }

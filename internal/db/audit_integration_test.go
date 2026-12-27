@@ -61,7 +61,8 @@ func TestRoleAudit(t *testing.T) {
 		warning = "WARNING: role audit_it: "
 		refused = "; restricted mode refuses writes, but only a role with SELECT only holds for every client\n"
 	)
-	builtin, builtinLog := []string(nil), "role audit_it: reads 0 of 0 tables and views\n"
+	var builtin []string
+	var builtinLog string
 	version := testpg.Get[int](t, a, "SELECT current_setting('server_version_num')::int / 10000")
 	for _, g := range []struct {
 		since      int
@@ -133,7 +134,9 @@ func TestRoleAudit(t *testing.T) {
 			"public.t1, public.t2, public.t3, public.t4, public.t5, …" + refused +
 			"writes true, reads all true"},
 		// On a database that has no table yet, no count shows them.
-		{"built-in roles", "audit_it", builtin, builtinLog + "writes true, reads all true"},
+		{"built-in roles", "audit_it", builtin, "role audit_it: reads 0 of 0 tables and views\n" + builtinLog + "writes true, reads all true"},
+		{"built-in roles and a table", "audit_it", append(builtin, "CREATE TABLE t (id int)"), "role audit_it: reads 1 of 1 tables and views: public.t\n" + builtinLog +
+			warning + "can write to 1 table(s) or view(s), with its own rights or those of a role it is a member of: public.t" + refused + "writes true, reads all true"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			test.Equal(t, audit(t, testpg.As(testpg.Fresh(t, tt.setup...), tt.role)), tt.want)

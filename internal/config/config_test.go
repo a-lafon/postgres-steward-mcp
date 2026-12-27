@@ -36,7 +36,7 @@ func TestParse(t *testing.T) {
 		"--allow-function=pg_*|--allow-function=public.f|--deny-function=x": func(c *Config) {
 			c.AllowFunctions, c.DenyFunctions = []string{"pg_*", "public.f"}, []string{"x"}
 		},
-		"--host=0.0.0.0|--port=0":                                           func(*Config) {}, // stdio ignores them
+		"--host=0.0.0.0|--port=0|--allowed-hosts=a,|--allowed-origins=b":    func(*Config) {}, // stdio ignores them
 		"--transport=streamable-http":                                       func(c *Config) { http(c, "127.0.0.1", 8000) },
 		"--transport=streamable-http|--port=1":                              func(c *Config) { http(c, "127.0.0.1", 1) },
 		"--transport=streamable-http|--sse-port=65535":                      func(c *Config) { http(c, "127.0.0.1", 65535) },
@@ -75,6 +75,7 @@ func TestParseErrors(t *testing.T) {
 		uri + "|postgres://u@h/db2":            `unexpected argument "postgres://u@h/db2"`,
 		uri + "|--tools":                       "--tools: needs a value",
 		"--nope":                               "--nope: unknown flag",
+		"--require-observer=maybe":             `invalid boolean value "maybe" for -require-observer: parse error`,
 		"--deny-function=a.b.c":                `--deny-function: invalid pattern "a.b.c": at most one '.' (schema.name)`,
 		"--allow-function=[":                   `--allow-function: invalid pattern "[": syntax error in pattern`,
 		"--allow-function=a.":                  `--allow-function: invalid pattern "a.": empty name part`,
