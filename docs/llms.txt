@@ -11,6 +11,7 @@ PostgreSQL 14 to 18. Ten tools: list_schemas, list_objects, get_object_details, 
 - [Cursor, VS Code and Claude Desktop](https://a-lafon.github.io/postgres-steward-mcp/cursor/): the JSON entry and where it goes
 - [Find slow PostgreSQL queries with Claude Code](https://a-lafon.github.io/postgres-steward-mcp/find-slow-queries/): step by step, from pg_stat_statements to the index
 - [Is this PostgreSQL migration safe to run in production?](https://a-lafon.github.io/postgres-steward-mcp/postgres-migration-locks/): which ALTER TABLE and CREATE INDEX statements stop reads or writes, measured on PostgreSQL 14 to 19, and the safe way to write each one
+- [PostgreSQL skills for Claude Code, Codex and Cursor](https://a-lafon.github.io/postgres-steward-mcp/postgres-skills/): slow query, index audit, live incident, migration review, with an agent's answer on a blocked database and on an index audit
 - [Is it safe to give Claude Code access to a production database?](https://a-lafon.github.io/postgres-steward-mcp/claude-code-production-database/): five questions, and six steps to take first
 - [A read-only PostgreSQL role for an AI agent](https://a-lafon.github.io/postgres-steward-mcp/read-only-role/): the SQL, and five traps that let a read-only role write
 - [Replace @modelcontextprotocol/server-postgres](https://a-lafon.github.io/postgres-steward-mcp/server-postgres-alternative/): why it is unsafe, and the one-line switch

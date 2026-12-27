@@ -24,7 +24,7 @@ npx -y postgres-steward-mcp setup
 | Is the database healthy? | `analyze_db_health`: indexes, connections, vacuum, sequences, replication, cache |
 | What is in this table? | `get_object_details`, then `execute_sql` |
 
-Four [skills](https://github.com/a-lafon/postgres-steward-mcp#skills) chain these tools in the order a DBA would: one slow query, an index audit, an incident, the review of a migration.
+Four [skills](postgres-skills/) chain these tools in the order a DBA would: one slow query, an index audit, an incident, the review of a migration.
 
 ## Questions
 
@@ -54,6 +54,7 @@ Nothing. It is open source under the MIT license, runs on your machine and needs
 
 - [Find slow PostgreSQL queries with Claude Code](find-slow-queries/), step by step
 - [Is this PostgreSQL migration safe to run in production?](postgres-migration-locks/) What each statement stops, measured on PostgreSQL 14 to 19
+- [PostgreSQL skills for Claude Code, Codex and Cursor](postgres-skills/), with what an agent answers on a blocked database
 - [Is it safe to give Claude Code access to a production database?](claude-code-production-database/)
 - [Switch from the archived @modelcontextprotocol/server-postgres](server-postgres-alternative/), in one line
 - [Postgres MCP servers compared](compare/)
