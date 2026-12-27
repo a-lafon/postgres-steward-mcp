@@ -62,10 +62,10 @@ func TestInvalidArguments(t *testing.T) {
 	}
 }
 
-// Each mode refuses these statements by itself, before any connection. The hint is for what unrestricted mode would run.
+// Each mode refuses these statements by itself, before any connection. The hint is for a valid statement.
 func TestRefusals(t *testing.T) {
 	const (
-		hint     = "; start the server with --access-mode=unrestricted to run it"
+		hint     = "; this server is read-only: ask the user to run it themselves"
 		syntax   = `syntax error: syntax error at or near "SELEC" (position 1)`
 		activity = " is not allowed, since query texts carry the values of other sessions; get_top_queries shows them with literals and comments erased"
 	)

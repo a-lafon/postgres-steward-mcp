@@ -93,7 +93,7 @@ func validate(ctx context.Context, cfg *config.Config, policy *safesql.Policy, d
 	if cfg.AccessMode == config.Restricted {
 		st, err := safesql.Check(in.SQL, policy)
 		if err != nil {
-			return nil, unrestrictedHint(in, err)
+			return nil, askUserHint(in, err)
 		}
 		if st.Kind != safesql.Select {
 			return nil, errors.New("restricted mode: only SELECT, VALUES, TABLE or WITH … SELECT queries can be explained")
@@ -106,10 +106,9 @@ func validate(ctx context.Context, cfg *config.Config, policy *safesql.Policy, d
 	return refs, nil
 }
 
-// unrestrictedHint names the flag when unrestricted mode would have explained the refused statement: EXPLAIN
-// takes it, and a plain EXPLAIN plans it in the read-only transaction. A denied function and a read of other
-// sessions' query texts are the exceptions, as in execute_sql: naming the flag would advise undoing the protection.
-func unrestrictedHint(in args, err error) error {
+// askUserHint sends the agent back to the user when EXPLAIN takes the refused statement. It does not name
+// --access-mode, and a denied function or a read of other sessions' query texts gets no hint, as in execute_sql.
+func askUserHint(in args, err error) error {
 	var denied *safesql.DeniedFuncError
 	var activity *safesql.ActivityError
 	if in.Analyze || errors.As(err, &denied) || errors.As(err, &activity) {
@@ -118,7 +117,7 @@ func unrestrictedHint(in args, err error) error {
 	if _, _, pErr := safesql.Classify("EXPLAIN " + in.SQL); pErr != nil {
 		return err
 	}
-	return fmt.Errorf("%w; start the server with --access-mode=unrestricted to explain it", err)
+	return fmt.Errorf("%w; this server is read-only: ask the user to run the EXPLAIN themselves", err)
 }
 
 func explain(ctx context.Context, cfg *config.Config, policy *safesql.Policy, d *db.DB, in args) (string, error) {
