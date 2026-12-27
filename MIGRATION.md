@@ -2,7 +2,7 @@
 
 From crystaldba/postgres-mcp 0.3.0, read on. From postgres-dba-mcp 0.4.x, which is Postgres Steward under its former name, go to [Coming from postgres-dba-mcp 0.4.x](#coming-from-postgres-dba-mcp-04x).
 
-crystaldba/postgres-mcp's last release, 0.3.0, is from May 2025 and no longer installs from PyPI ([#237](https://github.com/crystaldba/postgres-mcp/issues/237)).
+The tables describe 0.3.0, from May 2025. Version 0.4.0, released on 2026-12-25, keeps the same nine tools and changes some of the points below: it installs from PyPI again ([#237](https://github.com/crystaldba/postgres-mcp/issues/237)), checks the functions called in `FROM`, returns the errors of `execute_sql` with `isError` and adds streamable HTTP. Its [release notes](https://github.com/crystaldba/postgres-mcp/releases/tag/v0.4.0) list the rest.
 
 Postgres Steward keeps the nine tool names and their parameters, so an MCP client configuration usually changes only in its `command`. Everything a user can observe that differs is listed below.
 
