@@ -9,7 +9,7 @@ Claude Code reaches a PostgreSQL database through an MCP server. This page insta
 
 ## Before you start: a role that can only read
 
-Do not give Claude Code the user of your application. Create a role for it, which takes a minute:
+Do not give Claude Code the user of your application: [five questions to settle first](../claude-code-production-database/). Create a role for it, which takes a minute:
 
 ```sh
 # opens one table; repeat --table for more
@@ -65,7 +65,7 @@ For a team, put the server in the `.mcp.json` of the repository. Each person set
 ## What to ask
 
 - "Which queries cost the most on this database?"
-- "Find the slowest queries and suggest safe index improvements"
+- "Find the slowest queries and suggest safe index improvements": [step by step](../find-slow-queries/)
 - "Production is slow right now: who is blocking whom?"
 - "Is this migration safe to run in production?", with the file
 
