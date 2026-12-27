@@ -1,0 +1,22 @@
+# Postgres Steward
+
+> Open-source PostgreSQL MCP server for Claude Code, Codex, Cursor and any MCP client. Read-only by default, for production databases: slow queries, index tests, locks, health. MIT license. Install: `npx -y postgres-steward-mcp setup`. Repository: https://github.com/a-lafon/postgres-steward-mcp
+
+PostgreSQL 14 to 18. Ten tools: list_schemas, list_objects, get_object_details, execute_sql, explain_query, get_top_queries, analyze_db_health, analyze_query_indexes, analyze_workload_indexes, analyze_locks. Restricted mode, the default, accepts one read-only statement per call; the `role` command prints the SQL of a role with no write privilege that reads only the tables you name.
+
+## Guides
+
+- [Connect Claude Code to PostgreSQL, read-only](https://a-lafon.github.io/postgres-steward-mcp/claude-code/): one command, a plugin, or by hand
+- [Connect Codex to PostgreSQL, read-only](https://a-lafon.github.io/postgres-steward-mcp/codex/)
+- [Cursor, VS Code and Claude Desktop](https://a-lafon.github.io/postgres-steward-mcp/cursor/): the JSON entry and where it goes
+- [A read-only PostgreSQL role for an AI agent](https://a-lafon.github.io/postgres-steward-mcp/read-only-role/): the SQL, and five traps that let a read-only role write
+- [Replace @modelcontextprotocol/server-postgres](https://a-lafon.github.io/postgres-steward-mcp/server-postgres-alternative/): why it is unsafe, and the one-line switch
+- [Postgres MCP servers compared](https://a-lafon.github.io/postgres-steward-mcp/compare/)
+- [Vulnerabilities published on Postgres MCP servers](https://a-lafon.github.io/postgres-steward-mcp/vulnerabilities/): each advisory with its fix, and six statements to test a server
+- [MCP server or psql?](https://a-lafon.github.io/postgres-steward-mcp/mcp-or-psql/)
+
+## Reference
+
+- [README](https://raw.githubusercontent.com/a-lafon/postgres-steward-mcp/main/README.md): setup, tools, flags, output format, security model
+- [Threat model](https://raw.githubusercontent.com/a-lafon/postgres-steward-mcp/main/THREAT-MODEL.md): what remains possible when the agent is wrong or manipulated
+- [Migration](https://raw.githubusercontent.com/a-lafon/postgres-steward-mcp/main/MIGRATION.md): from crystaldba/postgres-mcp and postgres-dba-mcp

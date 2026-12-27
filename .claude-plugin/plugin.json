@@ -1,0 +1,43 @@
+{
+  "name": "postgres-steward",
+  "displayName": "Postgres Steward",
+  "version": "1.1.0",
+  "description": "PostgreSQL MCP server you can point at production, with four DBA skills: slow queries, index audit, incidents and migration review. Read-only by default.",
+  "author": {
+    "name": "Arnaud Lafon",
+    "url": "https://github.com/a-lafon"
+  },
+  "homepage": "https://github.com/a-lafon/postgres-steward-mcp#readme",
+  "repository": "https://github.com/a-lafon/postgres-steward-mcp",
+  "license": "MIT",
+  "icon": "./assets/logo/logo-mark-512.png",
+  "keywords": [
+    "postgres",
+    "postgresql",
+    "postgres-mcp",
+    "mcp-server",
+    "database",
+    "dba",
+    "slow-query",
+    "explain",
+    "index-tuning",
+    "locks",
+    "read-only"
+  ],
+  "userConfig": {
+    "database_uri": {
+      "type": "string",
+      "title": "Database URI",
+      "description": "postgres://user:password@host:5432/db, with a role that can only read. `npx -y postgres-steward-mcp role` prints the script of one.",
+      "sensitive": true,
+      "required": true
+    }
+  },
+  "mcpServers": {
+    "postgres-steward": {
+      "command": "npx",
+      "args": ["-y", "postgres-steward-mcp@1.1.0"],
+      "env": { "DATABASE_URI": "${user_config.database_uri}" }
+    }
+  }
+}
