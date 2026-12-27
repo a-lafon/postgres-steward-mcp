@@ -1,6 +1,9 @@
 package safesql
 
-import "sort"
+import (
+	"cmp"
+	"slices"
+)
 
 // Use is how a column is used in a condition clause. A smaller value is a stronger use for an index.
 type Use int
@@ -37,21 +40,15 @@ type ColumnRef struct {
 // The select list and GROUP BY are not collected. A multi-statement text is read as its first statement.
 func Refs(sql string) ([]ColumnRef, error) {
 	c, err := collect(sql)
-	if err != nil {
-		return nil, err
-	}
-	sort.SliceStable(c.refs, func(i, j int) bool { return c.refs[i].Pos < c.refs[j].Pos })
-	return c.refs, nil
+	slices.SortStableFunc(c.refs, func(a, b ColumnRef) int { return cmp.Compare(a.Pos, b.Pos) })
+	return c.refs, err
 }
 
 // Relations returns every relation of the FROM clauses of sql, at any depth, in source order. A CTE
 // reference, a subquery or a function appears as an opaque RelRef (empty Name).
 func Relations(sql string) ([]RelRef, error) {
 	c, err := collect(sql)
-	if err != nil {
-		return nil, err
-	}
-	return c.rels, nil
+	return c.rels, err
 }
 
 // refScope is the FROM list of one SELECT, with the scope that encloses it.
@@ -66,235 +63,154 @@ type refCollector struct {
 	rels []RelRef
 }
 
+// collect walks the first statement of sql. On an error, it has collected nothing.
 func collect(sql string) (*refCollector, error) {
-	tree, err := parse(sql)
-	if err != nil {
-		return nil, err
-	}
+	stmts, err := parseStatements(sql)
 	c := &refCollector{ctes: map[string]bool{}}
-	root, _ := tree.(map[string]any)
-	stmts, _ := root["stmts"].([]any)
-	if len(stmts) == 0 {
-		return c, nil
+	if len(stmts) > 0 {
+		if name, body := statementNode(stmts[0]); name == "SelectStmt" {
+			c.selectStmt(body, nil)
+		}
 	}
-	if name, body := statementNode(stmts[0]); name == "SelectStmt" {
-		c.selectStmt(body, nil)
-	}
-	return c, nil
+	return c, err
 }
 
 // selectStmt collects one SELECT scope. Set operations and CTEs are scopes of their own.
 func (c *refCollector) selectStmt(body map[string]any, parent *refScope) {
-	if with, _ := body["withClause"].(map[string]any); with != nil {
-		ctes, _ := with["ctes"].([]any)
-		for _, n := range ctes {
-			if _, cte := node(n); cte != nil {
-				if name, _ := cte["ctename"].(string); name != "" {
-					c.ctes[name] = true
-				}
-			}
-		}
-		for _, n := range ctes {
-			if _, cte := node(n); cte != nil {
-				if q, b := node(cte["ctequery"]); q == "SelectStmt" {
-					c.selectStmt(b, nil)
-				}
-			}
+	with, _ := body["withClause"].(map[string]any)
+	ctes := list(with["ctes"])
+	for _, n := range ctes {
+		_, cte := node(n)
+		c.ctes[str(cte["ctename"])] = true
+	}
+	for _, n := range ctes {
+		_, cte := node(n)
+		if q, b := node(cte["ctequery"]); q == "SelectStmt" {
+			c.selectStmt(b, nil)
 		}
 	}
-	if op, _ := body["op"].(string); op != "" && op != "SETOP_NONE" {
-		for _, side := range []string{"larg", "rarg"} {
-			if b, _ := body[side].(map[string]any); b != nil {
-				c.selectStmt(b, parent)
-			}
-		}
+	if left, ok := body["larg"].(map[string]any); ok { // a set operation
+		right, _ := body["rarg"].(map[string]any)
+		c.selectStmt(left, parent)
+		c.selectStmt(right, parent)
 		return
 	}
 	sc := &refScope{parent: parent}
 	var quals, subs []any
-	from, _ := body["fromClause"].([]any)
-	for _, f := range from {
+	for _, f := range list(body["fromClause"]) {
 		c.fromItem(f, sc, &quals, &subs)
 	}
-	for _, q := range quals {
-		c.expr(q, UseOther, sc)
+	for _, n := range slices.Concat(quals, subs, []any{body["whereClause"], body["havingClause"]}) {
+		c.expr(n, UseOther, sc)
 	}
-	for _, s := range subs {
-		c.expr(s, UseOther, sc)
+	for _, s := range list(body["sortClause"]) {
+		_, sb := node(s)
+		c.expr(sb["node"], UseSort, sc)
 	}
-	c.expr(body["whereClause"], UseOther, sc)
-	c.expr(body["havingClause"], UseOther, sc)
-	sorts, _ := body["sortClause"].([]any)
-	for _, s := range sorts {
-		if _, sb := node(s); sb != nil {
-			c.expr(sb["node"], UseSort, sc)
-		}
-	}
-	targets, _ := body["targetList"].([]any)
-	for _, t := range targets {
-		c.nested(t, sc)
-	}
+	c.nested(body["targetList"], sc)
 }
 
 // fromItem adds the relations of one FROM item to sc and queues JOIN conditions and subqueries.
 func (c *refCollector) fromItem(n any, sc *refScope, quals, subs *[]any) {
 	name, body := node(n)
+	alias, _ := body["alias"].(map[string]any)
+	rel := RelRef{Alias: str(alias["aliasname"])}
 	switch name {
-	case "RangeVar":
-		rel := RelRef{Schema: str(body["schemaname"]), Name: str(body["relname"])}
-		if a, _ := body["alias"].(map[string]any); a != nil {
-			rel.Alias = str(a["aliasname"])
-		}
-		if rel.Schema == "" && c.ctes[rel.Name] {
-			rel = RelRef{Alias: rel.Alias}
-			if rel.Alias == "" {
-				rel.Alias = str(body["relname"])
-			}
-		}
-		sc.rels = append(sc.rels, rel)
-		c.rels = append(c.rels, rel)
 	case "JoinExpr":
 		c.fromItem(body["larg"], sc, quals, subs)
 		c.fromItem(body["rarg"], sc, quals, subs)
-		if body["quals"] != nil {
-			*quals = append(*quals, body["quals"])
+		*quals = append(*quals, body["quals"])
+		return
+	case "RangeVar":
+		rel.Schema, rel.Name = str(body["schemaname"]), str(body["relname"])
+		if rel.Schema == "" && c.ctes[rel.Name] {
+			rel = RelRef{Alias: cmp.Or(rel.Alias, rel.Name)}
 		}
 	case "RangeSubselect":
-		rel := RelRef{}
-		if a, _ := body["alias"].(map[string]any); a != nil {
-			rel.Alias = str(a["aliasname"])
-		}
-		sc.rels = append(sc.rels, rel)
-		c.rels = append(c.rels, rel)
 		*subs = append(*subs, body["subquery"])
 	default:
-		sc.rels = append(sc.rels, RelRef{})
-		c.rels = append(c.rels, RelRef{})
-		if body != nil {
-			*subs = append(*subs, n) // a function argument may hold a subquery
-		}
+		rel = RelRef{}
+		*subs = append(*subs, n) // a function argument may hold a subquery
 	}
+	sc.rels = append(sc.rels, rel)
+	c.rels = append(c.rels, rel)
 }
 
 // nested walks n only to find the SELECT scopes inside it; its column references are not collected.
 func (c *refCollector) nested(n any, sc *refScope) {
-	walkNodes(n, func(key string, body map[string]any) bool {
-		if key == "SelectStmt" {
+	for _, child := range list(n) {
+		c.nested(child, sc)
+	}
+	m, _ := n.(map[string]any)
+	for name, child := range m {
+		if body, ok := child.(map[string]any); ok && name == "SelectStmt" {
 			c.selectStmt(body, sc)
-			return false
-		}
-		return true
-	})
-}
-
-// walkNodes calls fn for every node wrapper under n, parents first; fn returns false to skip the subtree.
-func walkNodes(n any, fn func(key string, body map[string]any) bool) {
-	switch v := n.(type) {
-	case map[string]any:
-		for k, child := range v {
-			if body, ok := child.(map[string]any); ok && fn(k, body) {
-				walkNodes(body, fn)
-			} else if !ok {
-				walkNodes(child, fn)
-			}
-		}
-	case []any:
-		for _, child := range v {
-			walkNodes(child, fn)
+		} else {
+			c.nested(child, sc)
 		}
 	}
 }
 
-// expr collects the column references of a condition expression. use is the use of a ColumnRef that is
-// the expression itself.
+// expr collects the column references of a condition expression: a node under its name, the body of a node or a list.
+// use is the use of a ColumnRef that is the expression itself.
 func (c *refCollector) expr(n any, use Use, sc *refScope) {
-	name, body := node(n)
-	switch name {
-	case "":
-		return
-	case "ColumnRef":
-		c.emit(body, use, sc)
-	case "A_Expr":
-		u := exprUse(body)
-		for _, side := range []string{"lexpr", "rexpr"} {
-			if k, _ := node(body[side]); k == "ColumnRef" {
-				c.expr(body[side], u, sc)
-			} else {
-				c.expr(body[side], UseOther, sc)
-			}
-		}
-	case "BoolExpr":
-		args, _ := body["args"].([]any)
-		for _, a := range args {
-			c.expr(a, use, sc)
-		}
-	case "NullTest":
-		u := UseOther
-		if str(body["nulltesttype"]) == "IS_NULL" {
-			u = UseEq
-		}
-		c.expr(body["arg"], u, sc)
-	case "SubLink":
-		u := UseOther
-		if str(body["subLinkType"]) == "ANY_SUBLINK" {
-			u = UseEq
-		}
-		c.expr(body["testexpr"], u, sc)
-		c.expr(body["subselect"], UseOther, sc)
-	case "SelectStmt":
-		c.selectStmt(body, sc)
-	default:
-		for _, child := range body {
-			c.exprAny(child, sc)
-		}
+	for _, child := range list(n) {
+		c.expr(child, UseOther, sc)
 	}
-}
-
-// exprAny descends into a field value: a node wrapper, an unwrapped body or a list.
-func (c *refCollector) exprAny(v any, sc *refScope) {
-	switch t := v.(type) {
-	case map[string]any:
-		if len(t) == 1 {
-			c.expr(t, UseOther, sc)
-			return
-		}
-		for _, child := range t {
-			c.exprAny(child, sc)
-		}
-	case []any:
-		for _, child := range t {
-			c.exprAny(child, sc)
+	m, _ := n.(map[string]any)
+	for name, child := range m {
+		body, _ := child.(map[string]any)
+		switch name {
+		case "ColumnRef":
+			c.emit(body, use, sc)
+		case "A_Expr":
+			for _, side := range []any{body["lexpr"], body["rexpr"]} {
+				u := UseOther
+				if k, _ := node(side); k == "ColumnRef" {
+					u = exprUse(body)
+				}
+				c.expr(side, u, sc)
+			}
+		case "BoolExpr":
+			for _, a := range list(body["args"]) {
+				c.expr(a, use, sc)
+			}
+		case "NullTest":
+			u := UseOther
+			if body["nulltesttype"] == "IS_NULL" {
+				u = UseEq
+			}
+			c.expr(body["arg"], u, sc)
+		case "SubLink":
+			u := UseOther
+			if body["subLinkType"] == "ANY_SUBLINK" {
+				u = UseEq
+			}
+			c.expr(body["testexpr"], u, sc)
+			c.expr(body["subselect"], UseOther, sc)
+		case "SelectStmt":
+			c.selectStmt(body, sc)
+		default:
+			c.expr(child, UseOther, sc)
 		}
 	}
 }
 
 // emit records a ColumnRef. A reference qualified with an unknown relation is dropped.
 func (c *refCollector) emit(body map[string]any, use Use, sc *refScope) {
-	var parts []string
-	fields, _ := body["fields"].([]any)
-	for _, f := range fields {
-		k, s := node(f)
-		if k != "String" {
-			return // a star
-		}
-		parts = append(parts, str(s["sval"]))
-	}
-	pos, _ := body["location"].(float64)
-	ref := ColumnRef{Column: parts[len(parts)-1], Use: use, Pos: int(pos)}
-	switch len(parts) {
-	case 1:
-		ref.Rels = append([]RelRef(nil), sc.rels...)
-	case 2, 3:
-		for s := sc; s != nil && ref.Rels == nil; s = s.parent {
-			for _, r := range s.rels {
-				if matches(r, parts[:len(parts)-1]) {
-					ref.Rels = []RelRef{r}
-					break
-				}
-			}
-		}
-	default:
+	parts := names(body["fields"])
+	if len(parts) == 0 || len(parts) > 3 { // a star, or a name that starts with a database
 		return
+	}
+	ref := ColumnRef{Column: parts[len(parts)-1], Use: use, Pos: int(location(body))}
+	qualifier := parts[:len(parts)-1]
+	if len(qualifier) == 0 {
+		ref.Rels = slices.Clone(sc.rels)
+	}
+	for s := sc; s != nil && len(qualifier) > 0 && ref.Rels == nil; s = s.parent {
+		if i := slices.IndexFunc(s.rels, func(r RelRef) bool { return matches(r, qualifier) }); i >= 0 {
+			ref.Rels = []RelRef{s.rels[i]}
+		}
 	}
 	c.refs = append(c.refs, ref)
 }
@@ -313,21 +229,16 @@ func matches(r RelRef, qual []string) bool {
 // exprUse classifies an A_Expr by its kind and operator.
 func exprUse(body map[string]any) Use {
 	op := ""
-	if names, _ := body["name"].([]any); len(names) > 0 {
-		_, s := node(names[len(names)-1])
-		op = str(s["sval"])
+	if parts := names(body["name"]); len(parts) > 0 {
+		op = parts[len(parts)-1]
 	}
-	switch str(body["kind"]) {
-	case "AEXPR_OP", "AEXPR_OP_ANY":
+	switch body["kind"] {
+	case "AEXPR_OP", "AEXPR_OP_ANY", "AEXPR_IN":
 		switch op {
 		case "=":
 			return UseEq
 		case "<", "<=", ">", ">=":
 			return UseRange
-		}
-	case "AEXPR_IN":
-		if op == "=" {
-			return UseEq
 		}
 	case "AEXPR_LIKE", "AEXPR_ILIKE":
 		if op == "~~" || op == "~~*" {
@@ -337,9 +248,4 @@ func exprUse(body map[string]any) Use {
 		return UseRange
 	}
 	return UseOther
-}
-
-func str(v any) string {
-	s, _ := v.(string)
-	return s
 }

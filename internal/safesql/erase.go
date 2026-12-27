@@ -28,8 +28,8 @@ func EraseLiterals(sql string) string {
 	toks, err := scan(sql)
 	cut := false
 	if err != nil {
-		var pe *parseError
-		if !errors.As(err, &pe) || pe.Pos < 1 {
+		pe, ok := errors.AsType[*parseError](err)
+		if !ok || pe.Pos < 1 {
 			return Unreadable
 		}
 		// The position counts characters from 1; keep the bytes before the unreadable token.
