@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"time"
 
@@ -55,7 +56,9 @@ func serve(ctx context.Context, ln net.Listener, cfg *config.Config, reg *server
 		mux.Handle(path, mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{Stateless: true, DisableLocalhostProtection: true}))
 	}
 	g := newGuard(cfg.Host, port, cfg.AllowedHosts, cfg.AllowedOrigins)
-	srv := &http.Server{Handler: g.wrap(mux), ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readTimeout, IdleTimeout: idleTimeout}
+	srv := &http.Server{Handler: g.wrap(mux), ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readTimeout, IdleTimeout: idleTimeout,
+		// The standard logger writes the lines of this server, without a date.
+		ErrorLog: log.New(os.Stderr, "", log.LstdFlags)}
 	if !config.IsLoopback(cfg.Host) {
 		log.Printf("WARNING: HTTP transport bound to %s:%s without authentication; anyone who can reach it can use the database with this role", cfg.Host, port)
 	}

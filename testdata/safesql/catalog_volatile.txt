@@ -1,4 +1,4 @@
-# Volatile functions of pg_catalog (PostgreSQL 14 to 18) reviewed and allowed in restricted mode, one "name reason"
+# Volatile functions of pg_catalog (PostgreSQL 14 to 19) reviewed and allowed in restricted mode, one "name reason"
 # line each. The denied ones are in internal/safesql/denylist.go. TestCatalogVolatileClassified fails on a volatile
 # function that is in neither: classify it after checking what it does inside a READ ONLY transaction.
 
@@ -71,6 +71,7 @@ pg_lock_status reads the lock table
 pg_export_snapshot exports this transaction's snapshot, read-only
 pg_prepared_xact reads prepared transactions
 pg_get_multixact_members reads a multixact
+pg_get_multixact_stats reads multixact counters
 pg_last_committed_xact reads commit timestamps
 pg_xact_commit_timestamp reads commit timestamps
 pg_xact_commit_timestamp_origin reads commit timestamps
@@ -104,6 +105,7 @@ pg_get_backend_memory_contexts reads this session's memory
 pg_get_loaded_modules lists loaded libraries
 pg_get_shmem_allocations reads shared memory
 pg_get_shmem_allocations_numa reads shared memory
+pg_get_dsm_registry_allocations reads shared memory
 pg_get_wait_events lists wait events
 pg_current_logfile name of the current log file, not its content
 pg_hba_file_rules parsed pg_hba.conf, superuser or granted only
@@ -114,6 +116,7 @@ pg_show_all_file_settings parsed configuration files, superuser or granted only
 pg_stat_get_backend_io reads statistics
 pg_stat_get_backend_wal reads statistics
 pg_stat_get_io reads statistics
+pg_stat_get_lock reads statistics
 pg_stat_get_recovery_prefetch reads statistics
 pg_stat_get_xact_blocks_fetched reads statistics
 pg_stat_get_xact_blocks_hit reads statistics
