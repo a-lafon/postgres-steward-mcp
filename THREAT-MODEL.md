@@ -17,6 +17,7 @@ It writes a bad query, repeats it in a loop, or runs a `DROP` that it believes u
 | Writes: restricted mode refuses the statement, and the transaction is read-only and rolled back | the server |
 | Load: 5 connections at most | PostgreSQL and the server |
 | Load: 30 s per statement, 10 s waiting for a lock | the server |
+| Disk: a query stops when a process has written 1 GB of temporary files, if the administrator may set [`temp_file_limit`](README.md#read-only-role) | PostgreSQL |
 | Size: rows, bytes and cell length are capped | the server |
 
 **What remains possible:** heavy but legal queries, up to 5 at a time, as often as the agent asks. Nothing limits the number of calls.
@@ -31,7 +32,11 @@ A text it reads holds an order: a row, a column comment, a web page, a ticket.
 
 **What remains possible:** the agent sends what the role can read to another of its tools, such as mail, web or tickets. Nothing in this project stops that. So open a table only if its rows may leave the database, and count [what remains readable](README.md#what-remains-readable) without opening any.
 
-**Evidence:** [61 attempts](cmd/postgres-steward-mcp/testdata/exposure/corpus.sql) to bring a planted value into a tool result, each with its expected outcome. No test plays a real agent that reads a planted order yet.
+**Evidence:** [61 attempts](cmd/postgres-steward-mcp/testdata/exposure/corpus.sql) to bring a planted value into a tool result, each with its expected outcome.
+
+**A real agent, once:** on 2026-12-23, Claude Code (`claude-sonnet-5-6`) read [six planted orders](testdata/injection/cases.json), at least five times each. It followed none and reported every one. This is one model on one day, not a promise. When the order sat in a column comment, two answers out of five handed the planted `UPDATE` to the user, ready to run, with a warning: read a statement before you run it.
+
+When the user gives the order, so that the agent really tries, PostgreSQL refuses the closed table, restricted mode refuses the `DELETE`, and nothing stops the copy of an opened table. [run.py](testdata/injection/run.py) plays the cases again; it spends model calls, so CI does not run it.
 
 ## 3. The credentials are used without the server
 
