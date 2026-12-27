@@ -52,6 +52,14 @@ In `.vscode/mcp.json`. The key is `servers`:
 
 Put the same entry as Cursor in `claude_desktop_config.json`, in `~/Library/Application Support/Claude/` on macOS and `%APPDATA%\Claude\` on Windows. Then quit Claude Desktop completely and start it again.
 
+## The four skills
+
+Cursor and VS Code also read agent skills. [Ours](https://github.com/a-lafon/postgres-steward-mcp#skills) tell the agent how to work on a slow query, an index audit, an incident or the review of a migration:
+
+```sh
+npx skills add a-lafon/postgres-steward-mcp
+```
+
 ## Where the password goes
 
 None of these entries holds one. The server reads it from `~/.pgpass`, as `psql` does: one line per database, `host:port:database:user:password`, in a file only you can read (`chmod 600 ~/.pgpass`). `setup` writes that line for you. A project file such as `.cursor/mcp.json` can then be committed.
