@@ -3,9 +3,11 @@
 package health
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -39,17 +41,15 @@ const toolDescription = `Analyzes database health. health_type is one check, a c
 - constraint - invalid constraints`
 
 const inputSchema = `{"type":"object","properties":{"health_type":{"type":"string","default":"all",` +
-	`"description":"all, buffer, connection, constraint, index, replication, sequence, vacuum, or several separated by commas."}}}`
+	`"description":"` + validTypes + `, or several separated by commas."}}}`
 
 // readOnlyRunner is the only database capability the checks need: they never write, whatever the access mode.
 type readOnlyRunner interface {
 	ReadOnly(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error
 }
 
-// result is what one check found; render turns it into a report section.
-type result interface {
-	render() section
-}
+// result is what one check found; render writes it into the section of the check.
+type result interface{ render(s *section) }
 
 // check is one health check. The slice order of allChecks is the order of the report.
 type check struct {
@@ -71,21 +71,16 @@ const validTypes = "all, buffer, connection, constraint, index, replication, seq
 
 // parseTypes returns the checks selected by raw, in report order. Any invalid or empty token rejects the whole input.
 func parseTypes(raw string) ([]check, error) {
-	picked := map[string]bool{}
-	for _, tok := range strings.Split(raw, ",") {
-		tok = strings.ToLower(strings.TrimSpace(tok))
-		ok := tok == "all"
-		for _, c := range allChecks {
-			ok = ok || tok == c.name
-		}
-		if !ok {
+	picked := strings.Split(strings.ToLower(raw), ",")
+	for i, name := range picked {
+		picked[i] = strings.TrimSpace(name)
+		if !slices.Contains(strings.Split(validTypes, ", "), picked[i]) {
 			return nil, fmt.Errorf(`invalid health_type "%s": valid values are %s`, raw, validTypes)
 		}
-		picked[tok] = true
 	}
 	var sel []check
 	for _, c := range allChecks {
-		if picked["all"] || picked[c.name] {
+		if slices.Contains(picked, "all") || slices.Contains(picked, c.name) {
 			sel = append(sel, c)
 		}
 	}
@@ -95,20 +90,23 @@ func parseTypes(raw string) ([]check, error) {
 // runChecks runs the checks in one read-only transaction, each under its own savepoint, so that a failing check
 // is reported in its own section and does not hide the others.
 func runChecks(ctx context.Context, run readOnlyRunner, checks []check) ([]section, error) {
-	sections := make([]section, 0, len(checks))
+	var sections []section
 	err := run.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		sections = sections[:0]
 		for _, c := range checks {
-			res, err := runOne(ctx, tx, c)
-			if err != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				sections = append(sections, failedSection(c.name, err))
-				continue
+			s := section{name: c.name}
+			var found result
+			err := savepoint(ctx, tx, func(tx pgx.Tx) (err error) {
+				found, err = c.run(ctx, tx)
+				return err
+			})
+			switch {
+			case err == nil:
+				found.render(&s)
+			case ctx.Err() != nil:
+				return ctx.Err()
+			default:
+				s.fail(err)
 			}
-			s := res.render()
-			s.name = c.name
 			sections = append(sections, s)
 		}
 		return nil
@@ -119,42 +117,35 @@ func runChecks(ctx context.Context, run readOnlyRunner, checks []check) ([]secti
 	return sections, nil
 }
 
-// runOne runs c in a savepoint: released on success, rolled back on failure.
-func runOne(ctx context.Context, tx pgx.Tx, c check) (result, error) {
+// savepoint runs fn in a savepoint: released on success, rolled back on failure.
+func savepoint(ctx context.Context, tx pgx.Tx, fn func(tx pgx.Tx) error) error {
 	sp, err := tx.Begin(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	res, err := c.run(ctx, sp)
-	if err != nil {
+	if err := fn(sp); err != nil {
 		_ = sp.Rollback(context.WithoutCancel(ctx))
-		return nil, err
+		return err
 	}
-	if err := sp.Commit(ctx); err != nil {
-		return nil, err
-	}
-	return res, nil
+	return sp.Commit(ctx)
 }
 
-// failedSection reports err, reduced to its first line, as the only item of the section. A check the server
-// does not implement (a managed fork such as Aurora answers 0A000 feature_not_supported) is skipped instead:
-// it is no finding of this database, and listing it with the problems makes a false alert.
-func failedSection(name string, err error) section {
+// fail reports err, reduced to its first line, as the only problem of the section. A check the server does not
+// implement (a managed fork such as Aurora answers 0A000 feature_not_supported) is skipped instead: it is no finding
+// of this database, and listing it with the problems makes a false alert.
+func (s *section) fail(err error) {
 	msg, code := errText(err)
 	if code == "0A000" {
-		if msg == "" {
-			msg = code // an empty skip reason would render the section as a healthy one
-		}
-		return section{name: name, skip: msg}
+		s.lines = []string{"skipped: " + cmp.Or(msg, code)}
+		return
 	}
-	return section{name: name, items: []item{{kind: "check failed", text: "check failed: " + msg}}}
+	s.add("check failed: %s", msg)
 }
 
 // errText is the first line of err's message, the server's message for a PostgreSQL error, with its SQLSTATE.
 func errText(err error) (msg, code string) {
 	msg = err.Error()
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) {
+	if pe, ok := errors.AsType[*pgconn.PgError](err); ok {
 		msg, code = pe.Message, pe.Code
 	}
 	msg, _, _ = strings.Cut(msg, "\n")
@@ -165,8 +156,9 @@ type args struct {
 	HealthType *string `json:"health_type"`
 }
 
-func tool(maxBytes int, run readOnlyRunner) server.Tool {
-	return server.Tool{
+// Register adds the tool analyze_db_health to r.
+func Register(r *server.Registry) {
+	r.Add(server.Tool{
 		Group:       "health",
 		Name:        "analyze_db_health",
 		Title:       "Database health",
@@ -181,16 +173,11 @@ func tool(maxBytes int, run readOnlyRunner) server.Tool {
 			if err != nil {
 				return "", err
 			}
-			sections, err := runChecks(ctx, run, checks)
+			sections, err := runChecks(ctx, r.DB(), checks)
 			if err != nil {
 				return "", err
 			}
-			return renderReport(sections, maxBytes), nil
+			return renderReport(sections, r.Config().MaxBytes), nil
 		}),
-	}
-}
-
-// Register adds the tool analyze_db_health to r.
-func Register(r *server.Registry) {
-	r.Add(tool(r.Config().MaxBytes, r.DB()))
+	})
 }

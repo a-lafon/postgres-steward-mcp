@@ -4,19 +4,49 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/format"
 )
 
-// cell makes a text cell; an absent value stays NULL.
-func cell(s string) format.Cell { return format.Cell(s) }
+// row is a line of a listing.
+type row interface {
+	// cells returns its texts, the name first and "" for a NULL, and whether the role may read what it names.
+	cells() ([]string, access)
+}
 
-func int64Cell(n *int64) format.Cell {
-	if n == nil {
-		return nil
+func (r schemaRow) cells() ([]string, access) {
+	return []string{r.Name, r.Owner, r.Type, integer(r.Tables)}, r.access
+}
+
+func (r tableRow) cells() ([]string, access) {
+	rows := ""
+	if r.Rows != nil {
+		rows = "~" + format.Approx(*r.Rows)
 	}
-	return cell(strconv.FormatInt(*n, 10))
+	return []string{r.Name, r.Kind, rows, format.Size(r.Size)}, r.access
+}
+
+func (r viewRow) cells() ([]string, access) { return []string{r.Name, r.Kind}, r.access }
+
+func (r sequenceRow) cells() ([]string, access) {
+	used := ""
+	if r.LastValue != nil {
+		used = sequenceUsed(*r.LastValue, r.MinValue, r.MaxValue, r.Increment)
+	}
+	return []string{r.Name, r.DataType, integer(r.LastValue), integer(&r.MaxValue), used}, access{Readable: true}
+}
+
+func (r extensionRow) cells() ([]string, access) {
+	return []string{r.Name, r.Version, r.Schema, yesNo(r.Relocatable)}, access{Readable: true}
+}
+
+func integer(n *int64) string {
+	if n == nil {
+		return ""
+	}
+	return strconv.FormatInt(*n, 10)
 }
 
 func yesNo(b bool) string {
@@ -24,6 +54,28 @@ func yesNo(b bool) string {
 		return "yes"
 	}
 	return "no"
+}
+
+// renderList writes rows as a table. noun names one of them.
+func renderList[T row](rows []T, noun string, columns []string, cfg *config.Config, elapsed time.Duration) (string, error) {
+	t := format.Table{Columns: columns, Limit: cfg.MaxRows}
+	var unreadable []string
+	var role string
+	for i, r := range rows {
+		texts, a := r.cells()
+		if !a.Readable && i < cfg.MaxRows { // the row past the limit is not shown
+			unreadable, role = append(unreadable, texts[0]), a.Role
+		}
+		line := make([]format.Cell, len(texts))
+		for j, s := range texts {
+			if s != "" {
+				line[j] = format.Cell(s)
+			}
+		}
+		t.Rows = append(t.Rows, line)
+	}
+	t.Prefix = unreadableNote(noun, role, unreadable)
+	return format.Render(t, cfg.MaxBytes, cfg.MaxCell, elapsed)
 }
 
 // maxUnreadableNames caps the names listed in the unreadable note.
@@ -34,67 +86,13 @@ func unreadableNote(noun, role string, names []string) string {
 	if len(names) == 0 {
 		return ""
 	}
-	label := noun + "s"
-	if len(names) == 1 {
-		label = noun
-	}
 	// Names belong to other roles: escape them like a column name so none can add a line (a forged footer).
-	shown := names
+	var shown []string
+	for _, n := range names[:min(len(names), maxUnreadableNames)] {
+		shown = append(shown, format.Field(n))
+	}
 	if len(names) > maxUnreadableNames {
-		shown = names[:maxUnreadableNames]
+		shown = append(shown, "…")
 	}
-	list := make([]string, len(shown))
-	for i, n := range shown {
-		list[i] = format.Field(n)
-	}
-	out := strings.Join(list, ", ")
-	if len(names) > maxUnreadableNames {
-		out += ", …"
-	}
-	return fmt.Sprintf("-- %d %s not readable by %s: %s", len(names), label, format.Field(role), out)
-}
-
-func renderObjects(res objectList, cfg *config.Config) (string, error) {
-	t := format.Table{Limit: cfg.MaxRows, More: res.More}
-	var hidden []string
-	var role string
-	switch res.Type {
-	case "table":
-		t.Columns = []string{"name", "kind", "rows", "size"}
-		for _, r := range res.Tables {
-			if !r.Readable {
-				hidden, role = append(hidden, r.Name), r.Role
-			}
-			var rows format.Cell
-			if r.Rows != nil {
-				rows = cell("~" + format.Approx(*r.Rows))
-			}
-			t.Rows = append(t.Rows, []format.Cell{cell(r.Name), cell(r.Kind), rows, cell(format.Size(r.Size))})
-		}
-	case "view":
-		t.Columns = []string{"name", "kind"}
-		for _, r := range res.Views {
-			if !r.Readable {
-				hidden, role = append(hidden, r.Name), r.Role
-			}
-			t.Rows = append(t.Rows, []format.Cell{cell(r.Name), cell(r.Kind)})
-		}
-	case "sequence":
-		t.Columns = []string{"name", "data_type", "last_value", "max_value", "used"}
-		for _, r := range res.Sequences {
-			var used format.Cell
-			if u, ok := sequenceUsed(r.LastValue, r.MinValue, r.MaxValue, r.Increment); ok {
-				used = cell(u)
-			}
-			max := r.MaxValue
-			t.Rows = append(t.Rows, []format.Cell{cell(r.Name), cell(r.DataType), int64Cell(r.LastValue), int64Cell(&max), used})
-		}
-	case "extension":
-		t.Columns = []string{"name", "version", "schema", "relocatable"}
-		for _, r := range res.Extensions {
-			t.Rows = append(t.Rows, []format.Cell{cell(r.Name), cell(r.Version), cell(r.Schema), cell(yesNo(r.Relocatable))})
-		}
-	}
-	t.Prefix = unreadableNote(res.Type, role, hidden)
-	return format.Render(t, cfg.MaxBytes, cfg.MaxCell, res.Elapsed)
+	return fmt.Sprintf("-- %s not readable by %s: %s", format.Count(len(names), noun, noun+"s"), format.Field(role), strings.Join(shown, ", "))
 }
