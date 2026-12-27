@@ -71,7 +71,9 @@ func TestRender(t *testing.T) {
 			"s.i0 2.0 kB 1 scan, s.i1 0 bytes 0 scans, s.i2 0 bytes 0 scans, s.i3 0 bytes 0 scans, s.i4 0 bytes 0 scans, " +
 			"s.i5 0 bytes 0 scans, s.i6 0 bytes 0 scans, s.i7 0 bytes 0 scans, s.i8 0 bytes 0 scans, s.i9 0 bytes 0 scans, …"},
 		{connectionResult{Total: 500, IdleInTx: 100}, "OK (cluster: 500 total, 100 idle in transaction)"},
+		{connectionResult{Total: 501, IdleInTx: 100}, "! 501 connections (threshold 500)"},
 		{connectionResult{Total: 501, IdleInTx: 101}, "! 501 connections (threshold 500)\n! 101 idle in transaction (threshold 100)"},
+		{connectionResult{Total: 500, IdleInTx: 101}, "! 101 idle in transaction (threshold 100)"},
 		{vacuumResult{wraparound, []deadRowsTable{{"s", "t", 1, 3, &since, since}}}, ten + "\n! … and 3 more wraparound\n" +
 			"! dead rows: s.t 25.0% (1 dead, 3 live), last vacuum 2026-10-23 08:00 UTC"},
 		{sequenceResult{Readable: 2}, "OK"},
@@ -85,8 +87,8 @@ func TestRender(t *testing.T) {
 		{bufferResult{Tables: new(0.9)}, "! table cache hit 90.0% (below 95%)"},
 		// The rate is compared as shown, and the share of a table is rounded down.
 		{bufferResult{new(0.9496), new(0.9496), []culprit{{"s.t", 1, 3}}}, "OK (cache hit 95.0% tables, 95.0% indexes)"},
-		{bufferResult{new(0.9494), new(0.9494), []culprit{{"s.t", 0.9957, 7828}, {"s.u", 0.29, 1}}},
-			"! table cache hit 94.9% (below 95%): s.t 99% of disk reads, 7.8k seq scans; s.u 29% of disk reads, 1 seq scan\n! index cache hit 94.9% (below 95%)"},
+		{bufferResult{new(0.9494), new(0.9494), []culprit{{"s.t", 0.9957, 7828}, {"s.u", 0.29, 1}, {"s.v", 0.1, 0}}},
+			"! table cache hit 94.9% (below 95%): s.t 99% of disk reads, 7.8k seq scans; s.u 29% of disk reads, 1 seq scan; s.v 10% of disk reads, 0 seq scans\n! index cache hit 94.9% (below 95%)"},
 	} {
 		test.Equal(t, body(tt.found.render), tt.want)
 	}

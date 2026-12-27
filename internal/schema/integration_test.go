@@ -12,11 +12,12 @@ import (
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
-// shop creates three schemas: "Shop" and other, which pgdba_ro reads, and closed.
+// shop creates four schemas: "Shop", other and void, which pgdba_ro reads, and closed.
 const shop = `
 DROP SCHEMA public;
 CREATE SCHEMA "Shop";
 CREATE SCHEMA other;
+CREATE SCHEMA void;
 CREATE SCHEMA closed AUTHORIZATION pgdba_rw;
 CREATE EXTENSION tablefunc SCHEMA other;
 CREATE TEMP TABLE scratch ();
@@ -70,7 +71,7 @@ CREATE VIEW closed.v AS SELECT 1;
 CREATE TABLE closed."a
 -- 9 rows, 0.0 ms" ();
 CREATE TABLE closed.t1 (); CREATE TABLE closed.t2 (); CREATE TABLE closed.t3 (); CREATE TABLE closed.t4 (); CREATE TABLE closed.t5 ();
-GRANT USAGE ON SCHEMA "Shop", other TO pgdba_ro;
+GRANT USAGE ON SCHEMA "Shop", other, void TO pgdba_ro;
 GRANT SELECT ON ALL TABLES IN SCHEMA "Shop", other TO pgdba_ro;
 GRANT SELECT ON ALL SEQUENCES IN SCHEMA "Shop" TO pgdba_ro;
 
@@ -87,9 +88,10 @@ schema_name,owner,type,tables
 Shop,postgres,user,5
 closed,pgdba_rw,user,6
 other,postgres,user,4
+void,postgres,user,0
 information_schema,postgres,system,\N
 pg_catalog,postgres,system,\N
--- 5 rows, <ms>
+-- 6 rows, <ms>
 `)
 	// The note names no schema that is not in the list.
 	test.Like(t, testmcp.New(t, Register, "--max-rows=1", dsn).OK(t, "list_schemas", nil),
