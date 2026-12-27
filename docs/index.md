@@ -53,6 +53,7 @@ Nothing. It is open source under the MIT license, runs on your machine and needs
 ## Read next
 
 - [Find slow PostgreSQL queries with Claude Code](find-slow-queries/), step by step
+- [Connect Claude Code or Cursor to Supabase, read-only](supabase-read-only/), with a role that reads only the tables you choose
 - [Is this PostgreSQL migration safe to run in production?](postgres-migration-locks/) What each statement stops, measured on PostgreSQL 14 to 19
 - [PostgreSQL skills for Claude Code, Codex and Cursor](postgres-skills/), with what an agent answers on a blocked database
 - [Is it safe to give Claude Code access to a production database?](claude-code-production-database/)
