@@ -32,7 +32,7 @@ Four [skills](https://github.com/a-lafon/postgres-steward-mcp#skills) chain thes
 
 It depends on the PostgreSQL role more than on the MCP server. An agent that has a shell can read the connection URI and run `psql` with it. What the server refuses is then out of the way; what the role may not do still holds.
 
-Postgres Steward works on both. Its `role` command prints the script of a role that has no right to write and reads no table, and you open the tables one by one. The server then takes one read-only statement at a time, in a transaction that is rolled back, with a limit on its duration and on the size of the result. Start with [the read-only role](read-only-role/).
+Postgres Steward works on both. Its `role` command prints the script of a role that has no right to write and reads no table, and you open the tables one by one. The server then takes one read-only statement at a time, in a transaction that is rolled back, with a limit on its duration and on the size of the result. Read [the five questions to settle first](claude-code-production-database/), then create [the read-only role](read-only-role/).
 
 ### Can the agent change or delete data?
 
@@ -52,6 +52,8 @@ Nothing. It is open source under the MIT license, runs on your machine and needs
 
 ## Read next
 
+- [Find slow PostgreSQL queries with Claude Code](find-slow-queries/), step by step
+- [Is it safe to give Claude Code access to a production database?](claude-code-production-database/)
 - [Switch from the archived @modelcontextprotocol/server-postgres](server-postgres-alternative/), in one line
 - [Postgres MCP servers compared](compare/)
 - [The vulnerabilities published on Postgres MCP servers](vulnerabilities/), and six statements to test yours

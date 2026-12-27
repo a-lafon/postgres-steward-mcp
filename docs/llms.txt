@@ -9,6 +9,8 @@ PostgreSQL 14 to 18. Ten tools: list_schemas, list_objects, get_object_details, 
 - [Connect Claude Code to PostgreSQL, read-only](https://a-lafon.github.io/postgres-steward-mcp/claude-code/): one command, a plugin, or by hand
 - [Connect Codex to PostgreSQL, read-only](https://a-lafon.github.io/postgres-steward-mcp/codex/)
 - [Cursor, VS Code and Claude Desktop](https://a-lafon.github.io/postgres-steward-mcp/cursor/): the JSON entry and where it goes
+- [Find slow PostgreSQL queries with Claude Code](https://a-lafon.github.io/postgres-steward-mcp/find-slow-queries/): step by step, from pg_stat_statements to the index
+- [Is it safe to give Claude Code access to a production database?](https://a-lafon.github.io/postgres-steward-mcp/claude-code-production-database/): five questions, and six steps to take first
 - [A read-only PostgreSQL role for an AI agent](https://a-lafon.github.io/postgres-steward-mcp/read-only-role/): the SQL, and five traps that let a read-only role write
 - [Replace @modelcontextprotocol/server-postgres](https://a-lafon.github.io/postgres-steward-mcp/server-postgres-alternative/): why it is unsafe, and the one-line switch
 - [Postgres MCP servers compared](https://a-lafon.github.io/postgres-steward-mcp/compare/)
