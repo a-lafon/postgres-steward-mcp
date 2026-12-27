@@ -23,6 +23,7 @@ func TestParseErrors(t *testing.T) {
 			"DATABASE_URI and the URI argument differ: keep one of them"},
 		{"function pattern", []string{"--deny-function=a.b.c", "postgres://u@h/db"}, nil, `--deny-function: invalid pattern "a.b.c"`},
 		{"bad glob", []string{"--allow-function=[", "postgres://u@h/db"}, nil, `--allow-function: invalid pattern "["`},
+		{"empty password command", []string{"--password-command= ", "postgres://u@h/db"}, nil, "--password-command: must not be empty"},
 		{"empty part", []string{"--allow-function=a.", "postgres://u@h/db"}, nil, `--allow-function: invalid pattern "a."`},
 		{"tools group", []string{"--tools=schema,foo", "postgres://u@h/db"}, nil,
 			`--tools: unknown group "foo" (valid: schema, query, explain, stats, health, index, locks, all)`},

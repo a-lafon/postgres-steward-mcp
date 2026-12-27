@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
@@ -334,6 +335,33 @@ func TestRefusalInCallLog(t *testing.T) {
 	// PostgreSQL refuses this one: it keeps its SQLSTATE.
 	p.callTool("execute_sql", map[string]any{"sql": "SELECT v FROM secdef_it.secret"})
 	if got := p.waitStderr("sqlstate=42501"); !strings.Contains(got, "status=error sqlstate=42501\n") || strings.Contains(got, "secret") {
+		t.Errorf("stderr = %q", got)
+	}
+}
+
+// What the password command writes on stderr can hold a secret: it goes to the log, not to the model.
+func TestPasswordCommandFailure(t *testing.T) {
+	pc, err := pgconn.ParseConfig(testpg.RO(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dsn := fmt.Sprintf("postgres://pgdba_ro@%s:%d/%s", pc.Host, pc.Port, pc.Database)
+	p := start(t, "--password-command", "echo secret-detail >&2; exit 3", dsn+"?sslmode=require")
+	p.initialize()
+	isErr, text := p.callTool("list_schemas", nil)
+	want := "ERROR: cannot connect to the database: the password command failed (exit status 3); what it wrote on stderr is in the log of the server"
+	if !isErr || text != want {
+		t.Errorf("got %v %q, want %q", isErr, text, want)
+	}
+	if got := p.waitStderr("secret-detail"); !strings.Contains(got, "password command: secret-detail\n") {
+		t.Errorf("stderr = %q", got)
+	}
+
+	clear := start(t, "--password-command", "echo x", dsn)
+	if code, ok := clear.wait(2 * time.Second); !ok || code != 2 {
+		t.Errorf("without TLS: exit code = %d, exited = %v, want 2", code, ok)
+	}
+	if got := clear.waitStderr("TLS"); !strings.Contains(got, "error: --password-command: the connection must require TLS") {
 		t.Errorf("stderr = %q", got)
 	}
 }

@@ -12,6 +12,13 @@ services:
       - shared_preload_libraries=pg_stat_statements
       - -c
       - pg_stat_statements.track=all
+      # TLS with the self-signed certificate of the image, for --password-command; sslmode=disable still connects.
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/etc/ssl/certs/ssl-cert-snakeoil.pem
+      - -c
+      - ssl_key_file=/etc/ssl/private/ssl-cert-snakeoil.key
     environment:
       POSTGRES_PASSWORD: pgdba
       POSTGRES_DB: pgdba

@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -830,6 +832,52 @@ func TestConnectionErrors(t *testing.T) {
 			t.Errorf("took %v, want under 12s", el)
 		}
 	})
+}
+
+// An RDS token expires after 15 minutes: each new connection must log in with what the command prints by then.
+func TestPasswordCommandRenewsThePassword(t *testing.T) {
+	ctx := context.Background()
+	a := admin(t)
+	run := func(sql string) {
+		t.Helper()
+		if _, err := a.Exec(ctx, sql); err != nil {
+			t.Fatalf("%s: %v", sql, err)
+		}
+	}
+	run("DROP ROLE IF EXISTS password_command_it")
+	run("CREATE ROLE password_command_it LOGIN PASSWORD 'first'")
+	t.Cleanup(func() { run("DROP ROLE password_command_it") })
+	file := filepath.Join(t.TempDir(), "token")
+	token := func(s string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(s+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token("first")
+	pc, err := pgconn.ParseConfig(testpg.RO(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := open(t, fmt.Sprintf("postgres://password_command_it@%s:%d/%s?sslmode=require", pc.Host, pc.Port, pc.Database), "--password-command", "cat '"+file+"'")
+	if !scalar[bool](t, d, "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()") {
+		t.Error("the password travelled on a connection without TLS")
+	}
+
+	run("ALTER ROLE password_command_it PASSWORD 'second'")
+	token("second")
+	d.pool.Reset() // the open connection keeps working: only a new one reads the command
+	if got := scalar[string](t, d, "SELECT current_user::text"); got != "password_command_it" {
+		t.Errorf("current_user = %q", got)
+	}
+
+	token("first")
+	d.pool.Reset()
+	err = d.ReadOnly(ctx, func(context.Context, pgx.Tx) error { return nil })
+	var ce *ConnectError
+	if !errors.As(err, &ce) || !ce.PasswordCommand || sqlstate(t, err) != "28P01" || strings.Contains(err.Error(), "first") {
+		t.Errorf("expired password: %v", err)
+	}
 }
 
 // DSNWithPassword returns the pgdba_ro DSN of the fixture with another password.
