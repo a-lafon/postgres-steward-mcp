@@ -389,8 +389,8 @@ func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, opts pgx.TxOptions) (tx
 	return tx{pt}, limit, nil
 }
 
-// finish runs fn, ends the transaction and gives the connection back, also when fn panics. It commits only when write is
-// set and fn succeeded.
+// finish runs fn, ends the transaction and gives the connection back, also when fn panics. It commits only when
+// write is set and fn succeeded.
 func finish(ctx context.Context, c *pgxpool.Conn, t tx, write bool, fn func(context.Context, pgx.Tx) error) (err error) {
 	endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()

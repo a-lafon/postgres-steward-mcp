@@ -199,7 +199,7 @@ func Parse(args []string, env func(string) string) (*Config, error) {
 
 var hostName = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$`)
 
-// resolveHTTP applies the aliases, then checks the HTTP fields of c. given has the names of the flags in the command line.
+// resolveHTTP applies the aliases, then checks the HTTP fields of c. given holds the names of the flags in use.
 func (c *Config) resolveHTTP(sseHost string, ssePort int, given map[string]bool) error {
 	if c.Host != "" && sseHost != "" && c.Host != sseHost {
 		return errors.New("--sse-host conflicts with --host")

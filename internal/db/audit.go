@@ -154,8 +154,8 @@ var auditMemberships = map[string]string{
 }
 
 // startAudit launches the role audit after a successful connection, unless it ran already, is running (it calls
-// ReadOnly itself), or the access mode is unrestricted. A failed audit logs its error once, and the next connection runs
-// it again.
+// ReadOnly itself), or the access mode is unrestricted. A failed audit logs its error once, and the next connection
+// runs it again.
 func (d *DB) startAudit() {
 	if d.cfg.AccessMode != config.Unrestricted && d.audited.CompareAndSwap(false, true) {
 		go d.runAudit()
