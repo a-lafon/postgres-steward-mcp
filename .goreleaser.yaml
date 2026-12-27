@@ -88,7 +88,7 @@ homebrew_casks:
       name: homebrew-tap
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     directory: Casks
-    homepage: https://github.com/a-lafon/postgres-steward-mcp
+    homepage: https://a-lafon.github.io/postgres-steward-mcp/
     description: "PostgreSQL MCP server you can point at production"
     binaries: [postgres-steward-mcp]
     hooks:
