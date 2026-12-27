@@ -1,6 +1,9 @@
 package safesql
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // reviewedVolatile lists, per extension, the VOLATILE functions that were run
 // inside a READ ONLY transaction and left nothing behind once it rolled back:
@@ -171,23 +174,9 @@ var reviewedVolatile = map[string][]string{
 	},
 }
 
-// reviewedIndex is reviewedVolatile keyed by function name, built once.
-var reviewedIndex = func() map[string]map[string]bool {
-	out := map[string]map[string]bool{}
-	for extension, names := range reviewedVolatile {
-		for _, n := range names {
-			if out[n] == nil {
-				out[n] = map[string]bool{}
-			}
-			out[n][extension] = true
-		}
-	}
-	return out
-}()
-
 // reviewedSafe reports whether the function of that extension was reviewed and
 // found to leave nothing behind. A function owned by no extension is never
 // reviewed: extension is empty and matches nothing.
 func reviewedSafe(extension, name string) bool {
-	return reviewedIndex[strings.ToLower(name)][strings.ToLower(extension)]
+	return slices.Contains(reviewedVolatile[strings.ToLower(extension)], strings.ToLower(name))
 }

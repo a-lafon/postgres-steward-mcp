@@ -15,26 +15,18 @@ import (
 	pgquery "github.com/wasilibs/go-pgquery"
 )
 
-var (
-	warmOnce  sync.Once
-	warmReady = make(chan struct{})
-)
-
 // Warm starts the parser initialization (the WASM module compilation) in the
 // background and returns at once. It is idempotent and safe for concurrent
 // use; Check and Classify wait for the initialization instead of starting
 // another one.
-func Warm() {
-	warmOnce.Do(func() {
-		go func() {
-			defer close(warmReady)
-			_, _ = pgquery.ParseToJSON("SELECT 1")
-			// Compiling the WASM module peaks at ~250 MB of Go heap that is garbage
-			// afterwards; hand it back to the OS once.
-			debug.FreeOSMemory()
-		}()
-	})
-}
+func Warm() { go warm() }
+
+var warm = sync.OnceFunc(func() {
+	_, _ = pgquery.ParseToJSON("SELECT 1")
+	// Compiling the WASM module peaks at ~250 MB of Go heap that is garbage
+	// afterwards; hand it back to the OS once.
+	debug.FreeOSMemory()
+})
 
 // parseError is a syntax error reported by the parser. Pos is the 1-based
 // character position, or 0 when the parser reports none.
@@ -52,14 +44,13 @@ func (e *parseError) Error() string {
 
 // parse returns the libpg_query tree of sql, decoded as map[string]any and
 // []any. Parser failures come back as *parseError.
-func parse(sql string) (any, error) {
-	Warm()
-	<-warmReady
+func parse(sql string) (map[string]any, error) {
+	warm()
 	raw, err := pgquery.ParseToJSON(sql)
 	if err != nil {
 		return nil, &parseError{Msg: err.Error(), Pos: cursorPos(err)}
 	}
-	var tree any
+	var tree map[string]any
 	if err := json.Unmarshal([]byte(raw), &tree); err != nil {
 		return nil, fmt.Errorf("decode parse tree: %w", err)
 	}
@@ -77,8 +68,7 @@ type scanToken struct {
 // scan runs the lexer of the parser on sql. Strings, quoted identifiers, dollar quotes and comments are single
 // tokens, so no caller has to re-implement the lexical rules. Lexer failures come back as *parseError.
 func scan(sql string) ([]scanToken, error) {
-	Warm()
-	<-warmReady
+	warm()
 	res, err := pgquery.Scan(sql)
 	if err != nil {
 		return nil, &parseError{Msg: err.Error(), Pos: cursorPos(err)}
@@ -94,10 +84,7 @@ func scan(sql string) ([]scanToken, error) {
 // in an internal package of the parser, so reflection is the only way to
 // reach it without importing it.
 func cursorPos(err error) int {
-	v := reflect.ValueOf(err)
-	if v.Kind() == reflect.Pointer && !v.IsNil() {
-		v = v.Elem()
-	}
+	v := reflect.Indirect(reflect.ValueOf(err))
 	if v.Kind() != reflect.Struct {
 		return 0
 	}

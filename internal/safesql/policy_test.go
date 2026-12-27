@@ -1,170 +1,129 @@
 package safesql
 
 import (
+	"maps"
 	"os"
-	"path/filepath"
-	"reflect"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
 func TestPolicy(t *testing.T) {
-	tests := []struct {
-		name        string
-		allow, deny []string
-		sql         string
-		refused     bool
-	}{
-		{"allow lifts built-in", []string{"pg_terminate_backend"}, nil, "SELECT pg_terminate_backend(123)", false},
-		{"deny beats allow", []string{"myapp.*"}, []string{"myapp.purge_cache"}, "SELECT myapp.purge_cache()", true},
-		{"allow covers the rest", []string{"myapp.*"}, []string{"myapp.purge_cache"}, "SELECT myapp.score(1)", false},
-		{"qualified deny is schema-specific", nil, []string{"myapp.purge_cache"}, "SELECT other.purge_cache()", false},
-		{"unqualified call fails closed", nil, []string{"myapp.purge_cache"}, "SELECT purge_cache()", true},
-		{"qualified allow, unqualified call", []string{"pg_catalog.pg_terminate_backend"}, nil, "SELECT pg_terminate_backend(1)", true},
-		{"qualified allow, qualified call", []string{"pg_catalog.pg_terminate_backend"}, nil, "SELECT pg_catalog.pg_terminate_backend(1)", false},
-		{"qualified allow, other schema", []string{"pg_catalog.pg_terminate_backend"}, nil, "SELECT public.pg_terminate_backend(1)", true},
-		{"unqualified deny matches any schema", nil, []string{"purge_*"}, "SELECT myapp.purge_cache()", true},
-		{"deny is case-insensitive", nil, []string{"MyApp.Purge_Cache"}, `SELECT "MYAPP"."PURGE_CACHE"()`, true},
-		{"user deny of an ordinary function", nil, []string{"now"}, "SELECT now()", true},
-		{"wildcard allow", []string{"*"}, nil, "SELECT lo_import('x'), set_config('a', 'b', false)", false},
-		{"schema wildcard", []string{"my*.f"}, nil, "SELECT myapp.f(), lo_get(1)", true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			p, err := NewPolicy(tt.allow, tt.deny)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, err = Check(tt.sql, p)
-			if got := err != nil; got != tt.refused {
-				t.Fatalf("refused = %v (err %v), want %v", got, err, tt.refused)
-			}
-		})
+	for _, tt := range []struct{ allow, deny, accepted, refused string }{
+		{"pg_terminate_backend", "", "pg_terminate_backend(1)", "pg_cancel_backend(1)"},
+		{"", "now", "count(*)", "now()"},
+		{"myapp.*", "myapp.purge_cache", "myapp.score(1)", "myapp.purge_cache()"},
+		// A call without a schema may reach any schema: a pattern that names one denies the call, but never allows it.
+		{"", "myapp.purge_cache", "other.purge_cache()", "purge_cache()"},
+		{"pg_catalog.pg_terminate_backend", "", "pg_catalog.pg_terminate_backend(1)", "pg_terminate_backend(1)"},
+		{"pg_catalog.pg_terminate_backend", "", "now()", "public.pg_terminate_backend(1)"},
+		{"", "purge_*", "score()", "myapp.purge_cache()"},
+		{"", "MyApp.Purge_Cache", "score()", `"MYAPP"."PURGE_CACHE"()`},
+		{"*", "now", "lo_import('x'), set_config('a', 'b', false)", "now()"},
+		{"my*.f my*.lo_get", "", "myapp.f(), myapp.lo_get(1)", "myapp.f(), lo_get(1)"},
+	} {
+		p := policy(t, tt.allow, tt.deny)
+		test.Equal(t, outcome(Check("SELECT "+tt.accepted, p)), "", tt)
+		test.Contains(t, tt.refused+": "+outcome(Check("SELECT "+tt.refused, p)), ": function:")
 	}
 }
 
 func TestNewPolicyErrors(t *testing.T) {
-	tests := []struct {
-		name        string
-		allow, deny []string
-		want        string
-	}{
-		{"bad glob", nil, []string{"[abc"}, `invalid pattern "[abc"`},
-		{"bad glob in allow", []string{"a.[b"}, nil, `invalid pattern "a.[b"`},
-		{"two dots", []string{"a.b.c"}, nil, `invalid pattern "a.b.c"`},
-		{"empty", []string{""}, nil, `invalid pattern ""`},
-		{"empty schema", nil, []string{".f"}, `invalid pattern ".f"`},
-		{"empty name", nil, []string{"s."}, `invalid pattern "s."`},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := NewPolicy(tt.allow, tt.deny)
-			if err == nil || !strings.Contains(err.Error(), tt.want) {
-				t.Fatalf("err = %v, want containing %q", err, tt.want)
-			}
-		})
-	}
-}
-
-func TestBuiltinDenylistPatternsValid(t *testing.T) {
-	if _, err := parsePatterns(builtinDeny); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestBuiltinDenylist(t *testing.T) {
-	// One concrete name per pattern family of the spec.
-	names := []string{
-		"lo_import", "loread", "lowrite", "set_config", "pg_advisory_lock", "pg_try_advisory_xact_lock",
-		"pg_notify", "pg_cancel_backend", "pg_terminate_backend", "pg_read_file", "pg_read_binary_file",
-		"pg_ls_dir", "pg_stat_file", "pg_reload_conf", "pg_rotate_logfile", "pg_switch_wal",
-		"pg_create_restore_point", "pg_backup_start", "pg_start_backup", "pg_stop_backup", "pg_promote",
-		"pg_wal_replay_pause", "pg_log_backend_memory_contexts", "pg_import_system_collations",
-		"pg_create_physical_replication_slot", "pg_drop_replication_slot", "pg_copy_logical_replication_slot",
-		"pg_replication_slot_advance", "pg_logical_slot_peek_changes", "pg_logical_emit_message",
-		"pg_replication_origin_create", "pg_sync_replication_slots", "pg_stat_reset", "pg_stat_reset_shared",
-		"pg_stat_statements_reset", "brin_summarize_new_values", "brin_summarize_range", "brin_desummarize_range",
-		"gin_clean_pending_list", "pg_restore_relation_stats", "pg_restore_attribute_stats", "pg_clear_relation_stats",
-		"pg_clear_attribute_stats", "pg_read_file_old", "pg_rotate_logfile_old", "pg_log_standby_snapshot",
-		"binary_upgrade_set_next_pg_type_oid", "pg_nextoid", "pg_stop_making_pinned_objects", "pg_extension_config_dump",
-		"query_to_xml", "query_to_xml_and_xmlschema", "cursor_to_xml", "ts_stat", "ts_rewrite",
-		"crosstab", "crosstab2", "crosstab_hash", "connectby", "xpath_table",
-		"dblink", "dblink_exec", "pg_file_write", "pg_file_rename", "pg_file_unlink", "pg_file_sync",
-		"pg_logdir_ls", "http", "http_get",
-	}
-	p := defaultPolicy(t)
-	for _, n := range names {
-		for _, qn := range []string{n, "public." + n, "x." + strings.ToUpper(n)} {
-			t.Run(qn, func(t *testing.T) {
-				if _, err := Check("SELECT "+qn+"(1)", p); err == nil {
-					t.Fatal("accepted")
-				}
-			})
-		}
-	}
-}
-
-// loadReviewed reads catalog_volatile.txt: the volatile pg_catalog functions reviewed and allowed, one
-// "name reason" line each. Lines starting with '#' are comments.
-func loadReviewed(t testing.TB) map[string]string {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "safesql", "catalog_volatile.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := map[string]string{}
-	for i, line := range strings.Split(string(b), "\n") {
-		if line = strings.TrimSpace(line); line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		name, reason, _ := strings.Cut(line, " ")
-		if reason = strings.TrimSpace(reason); reason == "" {
-			t.Fatalf("catalog_volatile.txt:%d: %q has no reason", i+1, name)
-		}
-		if _, dup := out[name]; dup {
-			t.Fatalf("catalog_volatile.txt:%d: duplicate %q", i+1, name)
-		}
-		out[name] = reason
-	}
-	return out
-}
-
-func TestReviewedNotDenied(t *testing.T) {
-	p := defaultPolicy(t)
-	for name := range loadReviewed(t) {
-		if p.refuses(call{name: strings.ToLower(name)}) {
-			t.Errorf("%s is reviewed as safe but the built-in denylist refuses it: remove it from catalog_volatile.txt", name)
-		}
+	for want, lists := range map[string][2][]string{
+		`deny-function: invalid pattern "[abc": syntax error in pattern`:         {nil, {"[abc"}},
+		`allow-function: invalid pattern "a.[b": syntax error in pattern`:        {{"a.[b"}, nil},
+		`allow-function: invalid pattern "a.b.c": at most one '.' (schema.name)`: {{"a.b.c"}, nil},
+		`allow-function: invalid pattern "": empty name part`:                    {{""}, nil},
+		`deny-function: invalid pattern ".f": empty name part`:                   {nil, {".f"}},
+		`deny-function: invalid pattern "s.": empty name part`:                   {nil, {"s."}},
+	} {
+		_, err := NewPolicy(lists[0], lists[1])
+		test.Err(t, err, want)
 	}
 }
 
 func TestWarnings(t *testing.T) {
-	const base = "WARNING: restricted mode: --allow-function=%s re-enables functions denied by default"
-	tests := []struct {
-		name  string
-		allow []string
-		want  []string
-	}{
-		{"none", nil, nil},
-		{"unrelated", []string{"myapp.score", "my*", "now"}, nil},
-		{"qualified wildcard re-enables by name", []string{"myapp.*"}, []string{strings.Replace(base, "%s", "myapp.*", 1) + " (callers can then change statement_timeout)"}},
-		{"set_config", []string{"set_config"}, []string{strings.Replace(base, "%s", "set_config", 1) + " (callers can then change statement_timeout)"}},
-		{"exact builtin", []string{"pg_terminate_backend"}, []string{strings.Replace(base, "%s", "pg_terminate_backend", 1)}},
-		{"user pattern wider than builtin", []string{"pg_*"}, []string{strings.Replace(base, "%s", "pg_*", 1)}},
-		{"user pattern narrower than builtin", []string{"lo_get"}, []string{strings.Replace(base, "%s", "lo_get", 1)}},
-		{"qualified overlaps by name", []string{"pg_catalog.pg_notify"}, []string{strings.Replace(base, "%s", "pg_catalog.pg_notify", 1)}},
-		{"star covers set_config", []string{"*"}, []string{strings.Replace(base, "%s", "*", 1) + " (callers can then change statement_timeout)"}},
-		{"one line per pattern", []string{"pg_notify", "now", "dblink_exec"}, []string{strings.Replace(base, "%s", "pg_notify", 1), strings.Replace(base, "%s", "dblink_exec", 1)}},
+	const timeout = " (callers can then change statement_timeout)"
+	warning := func(pattern string) string {
+		return "WARNING: restricted mode: --allow-function=" + pattern + " re-enables functions denied by default"
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			p, err := NewPolicy(tt.allow, nil)
-			if err != nil {
-				t.Fatal(err)
+	for allow, want := range map[string][]string{
+		"": nil, "myapp.score my* now": nil, "pg_terminate_backend": {warning("pg_terminate_backend")}, "pg_*": {warning("pg_*")},
+		"lo_get": {warning("lo_get")}, "pg_catalog.pg_notify": {warning("pg_catalog.pg_notify")}, "myapp.*": {warning("myapp.*") + timeout},
+		"set_config": {warning("set_config") + timeout}, "*": {warning("*") + timeout}, "pg_notify now dblink_exec": {warning("pg_notify"), warning("dblink_exec")},
+	} {
+		test.Equal(t, policy(t, allow, "").Warnings(), want, allow)
+	}
+}
+
+// Each pattern of the denylist, by one name or more.
+func TestBuiltinDenylist(t *testing.T) {
+	p := policy(t, "", "")
+	for _, name := range strings.Fields(`
+		lo_import loread lowrite set_config pg_advisory_lock pg_try_advisory_xact_lock pg_notify pg_cancel_backend pg_terminate_backend pg_read_file
+		pg_read_file_old pg_read_binary_file pg_ls_dir pg_stat_file pg_reload_conf pg_rotate_logfile pg_rotate_logfile_old pg_switch_wal
+		pg_log_standby_snapshot pg_create_restore_point pg_backup_start pg_start_backup pg_stop_backup pg_promote pg_wal_replay_pause
+		pg_log_backend_memory_contexts pg_import_system_collations pg_create_physical_replication_slot pg_drop_replication_slot
+		pg_copy_logical_replication_slot pg_replication_slot_advance pg_logical_slot_peek_changes pg_logical_emit_message
+		pg_replication_origin_create pg_sync_replication_slots binary_upgrade_set_next_pg_type_oid pg_nextoid pg_stop_making_pinned_objects
+		pg_extension_config_dump pg_stat_reset pg_stat_reset_shared pg_stat_statements_reset brin_summarize_new_values brin_summarize_range
+		brin_desummarize_range gin_clean_pending_list pg_restore_relation_stats pg_restore_attribute_stats pg_clear_relation_stats
+		pg_clear_attribute_stats query_to_xml query_to_xml_and_xmlschema cursor_to_xml ts_stat ts_rewrite table_to_xml schema_to_xml_and_xmlschema
+		database_to_xml crosstab crosstab2 crosstab_hash connectby xpath_table dblink dblink_exec pg_file_write pg_file_rename pg_file_unlink
+		pg_file_sync pg_logdir_ls http http_get`) {
+		for _, call := range []string{name, "public." + name, "x." + strings.ToUpper(name)} {
+			test.Equal(t, outcome(Check("SELECT "+call+"(1)", p)), "function:"+strings.ToLower(call))
+		}
+	}
+}
+
+// reviewedBuiltins reads catalog_volatile.txt: the volatile functions of pg_catalog reviewed and allowed, one "name reason"
+// line each.
+func reviewedBuiltins(t testing.TB) map[string]bool {
+	t.Helper()
+	b, err := os.ReadFile("../../testdata/safesql/catalog_volatile.txt")
+	test.NoErr(t, err)
+	names := map[string]bool{}
+	for line := range strings.Lines(string(b)) {
+		f := strings.Fields(line)
+		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
+			continue
+		}
+		if len(f) == 1 || names[f[0]] {
+			t.Errorf("catalog_volatile.txt: %q has no reason, or is there twice", f[0])
+		}
+		names[f[0]] = true
+	}
+	return names
+}
+
+// deniedName reports whether the name rules deny a call of the function name.
+func deniedName(p *Policy, name string) bool {
+	return strings.HasPrefix(outcome(Check(`SELECT "`+name+`"()`, p)), "function:")
+}
+
+// The denylist decides before the reviewed lists: a name in both would read as an allowance it is not.
+func TestReviewedNotDenied(t *testing.T) {
+	p, reviewed := policy(t, "", ""), maps.Clone(reviewedVolatile)
+	reviewed["pg_catalog"] = slices.Collect(maps.Keys(reviewedBuiltins(t)))
+	for owner, names := range reviewed {
+		for _, name := range names {
+			if deniedName(p, name) {
+				t.Errorf("%s.%s is reviewed as safe but the built-in denylist refuses it: remove it from the reviewed ones", owner, name)
 			}
-			if got := p.Warnings(); !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("got %q, want %q", got, tt.want)
-			}
-		})
+		}
+	}
+}
+
+func TestReviewedSafe(t *testing.T) {
+	for function, want := range map[[2]string]bool{
+		{"hypopg", "hypopg_reset"}: true, {"hypopg", "HypoPG_Reset"}: true, {"pgcrypto", "gen_salt"}: true,
+		{"pgcrypto", "gen_random_uuid"}: true, // the built-in one never reaches the gate, but an old pgcrypto that owns the name stays usable
+		{"hypopg", "hypopg_hide_index"}: false, {"orafce", "fopen"}: false, {"pg_background", "pg_background_run"}: false,
+		{"", "hypopg_reset"}: false, {"orafce", "hypopg_reset"}: false, // a function of that name that hypopg does not own
+	} {
+		test.Equal(t, reviewedSafe(function[0], function[1]), want, function)
 	}
 }

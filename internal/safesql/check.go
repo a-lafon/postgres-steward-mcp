@@ -1,10 +1,11 @@
 package safesql
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
-	"unicode"
 )
 
 // Kind is the class of an accepted statement.
@@ -45,12 +46,15 @@ func (s Statement) Executes() bool {
 
 const (
 	errEmpty      = "restricted mode: empty query"
-	errMulti      = "restricted mode: only one statement per call is allowed"
 	errExplain    = "restricted mode: EXPLAIN is only allowed on SELECT, VALUES, TABLE or WITH … SELECT"
-	errInto       = "restricted mode: SELECT … INTO is not allowed"
-	errLocking    = "restricted mode: row locking (FOR UPDATE/SHARE) is not allowed"
-	errDataWith   = "restricted mode: data-modifying WITH (INSERT/UPDATE/DELETE/MERGE) is not allowed"
 	errNotAllowed = "restricted mode: %s statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW)"
+)
+
+var (
+	errMulti    = &ruleError{"multiple-statements", "restricted mode: only one statement per call is allowed"}
+	errInto     = &ruleError{"select-into", "restricted mode: SELECT … INTO is not allowed"}
+	errLocking  = &ruleError{"row-locking", "restricted mode: row locking (FOR UPDATE/SHARE) is not allowed"}
+	errDataWith = &ruleError{"data-modifying-with", "restricted mode: data-modifying WITH (INSERT/UPDATE/DELETE/MERGE) is not allowed"}
 )
 
 // Refusal is an error that refuses a statement in restricted mode. Rule names the rule that did, for the call log:
@@ -116,26 +120,23 @@ var activity = []struct{ pattern, hint string }{
 // activityRef returns the refusal of the first relation under n, or else of the first of calls, that activity
 // names. calls holds the function calls and the names written as fields, which are refused on their name alone.
 func activityRef(n any, calls []call) error {
-	var found *ActivityError
-	try := func(name string) {
-		for _, a := range activity {
-			if found == nil && match(a.pattern, strings.ToLower(name)) {
-				found = &ActivityError{Name: name, Hint: a.hint}
-			}
-		}
-	}
+	var names []string
 	walk(n, func(key string, body map[string]any) {
 		if key == "RangeVar" {
-			try(str(body["relname"]))
+			names = append(names, str(body["relname"]))
 		}
 	})
 	for _, c := range calls {
-		try(c.rawName)
+		names = append(names, c.Name)
 	}
-	if found == nil {
-		return nil
+	for _, name := range names {
+		for _, a := range activity {
+			if match(a.pattern, strings.ToLower(name)) {
+				return &ActivityError{Name: name, Hint: a.hint}
+			}
+		}
 	}
-	return found
+	return nil
 }
 
 // Check accepts sql only when it is exactly one SELECT-like statement (see
@@ -146,93 +147,75 @@ func Check(sql string, p *Policy) (Statement, error) {
 		return Statement{}, errors.New("safesql: nil policy")
 	}
 	stmts, err := parseStatements(sql)
-	if err != nil {
+	switch {
+	case err != nil:
 		return Statement{}, err
-	}
-	switch len(stmts) {
-	case 0:
+	case len(stmts) == 0:
 		return Statement{}, errors.New(errEmpty)
-	case 1:
-	default:
-		return Statement{}, &ruleError{"multiple-statements", errMulti}
+	case len(stmts) > 1:
+		return Statement{}, errMulti
 	}
 	name, body := statementNode(stmts[0])
-	var st Statement
-	switch name {
-	case "SelectStmt":
-		if err := selectRules(body); err != nil {
-			return Statement{}, err
-		}
-		st.Kind = Select
-	case "ExplainStmt":
-		innerName, inner := node(body["query"])
-		if innerName != "SelectStmt" {
-			return Statement{}, &ruleError{"statement:EXPLAIN " + statementWords(innerName), errExplain}
-		}
-		if err := selectRules(inner); err != nil {
-			return Statement{}, err
-		}
-		st = Statement{Kind: Explain, Analyze: explainAnalyze(body)}
-	case "VariableShowStmt":
-		st.Kind = Show
-	default:
+	st := Statement{Kind: kinds[name]}
+	switch st.Kind {
+	case 0:
 		words := statementWords(name)
 		return Statement{}, &ruleError{"statement:" + words, fmt.Sprintf(errNotAllowed, words)}
+	case Explain:
+		if inner, _ := node(body["query"]); inner != "SelectStmt" {
+			return Statement{}, &ruleError{"statement:EXPLAIN " + statementWords(inner), errExplain}
+		}
+		st.Analyze = explainAnalyze(body)
 	}
+	switch into, lock, dml := scanSelect(stmts[0]); {
+	case into:
+		return Statement{}, errInto
+	case lock:
+		return Statement{}, errLocking
+	case dml:
+		return Statement{}, errDataWith
+	}
+	calls := append(funcCalls(stmts[0]), implicitCalls(stmts[0])...)
 	seen := map[string]bool{}
-	calls := funcCalls(stmts[0])
 	for _, c := range calls {
-		switch p.decide(c) {
-		case denied:
-			return Statement{}, &DeniedFuncError{Func: c.full}
-		case undecided:
-			key := c.rawSchema + "." + c.rawName
-			if !seen[key] {
-				seen[key] = true
-				st.Unresolved = append(st.Unresolved, FuncRef{Schema: c.rawSchema, Name: c.rawName, Full: c.full})
-			}
+		v := p.decide(c.FuncRef)
+		key := c.Schema + "." + c.Name
+		if c.Implicit {
+			// A name written as a field calls a function only when there is no field of that name, which the catalog
+			// alone tells: the gate refuses it when it reaches a function these rules or the gate would refuse.
+			c.Denied = v == denied
+			key = "()" + key
+		} else if v == denied {
+			return Statement{}, &DeniedFuncError{Func: c.Full}
 		}
-	}
-	// A name written as a field calls a function only when there is no field of that name, which the catalog
-	// alone tells: the gate refuses it when it reaches a function these rules or the gate would refuse.
-	implicit := implicitCalls(stmts[0])
-	for _, c := range implicit {
-		v := p.decide(c)
-		if key := "()." + c.rawName; v != allowed && !seen[key] {
+		if v != allowed && !seen[key] {
 			seen[key] = true
-			st.Unresolved = append(st.Unresolved, FuncRef{Name: c.rawName, Full: c.full, Implicit: true, Denied: v == denied})
+			st.Unresolved = append(st.Unresolved, c.FuncRef)
 		}
 	}
-	if err := activityRef(stmts[0], append(calls, implicit...)); err != nil {
+	if err := activityRef(stmts[0], calls); err != nil {
 		return Statement{}, err
 	}
 	return st, nil
 }
+
+// kinds gives the Kind of the statement nodes that restricted mode allows.
+var kinds = map[string]Kind{"SelectStmt": Select, "ExplainStmt": Explain, "VariableShowStmt": Show}
 
 // Classify parses sql and reports how many statements it holds and, when
 // there is exactly one, its Kind (zero otherwise). It applies no statement or
 // function rule: it fails only on syntax errors.
 func Classify(sql string) (count int, kind Kind, err error) {
 	stmts, err := parseStatements(sql)
-	if err != nil {
-		return 0, 0, err
+	if err != nil || len(stmts) != 1 {
+		return len(stmts), 0, err
 	}
-	if len(stmts) != 1 {
-		return len(stmts), 0, nil
+	name, _ := statementNode(stmts[0])
+	kind = cmp.Or(kinds[name], Other)
+	if into, _, dml := scanSelect(stmts[0]); kind == Select && (into || dml) {
+		kind = Other
 	}
-	name, body := statementNode(stmts[0])
-	switch name {
-	case "SelectStmt":
-		if f := scanSelect(body); f.into || f.dml {
-			return 1, Other, nil
-		}
-		return 1, Select, nil
-	case "ExplainStmt":
-		return 1, Explain, nil
-	case "VariableShowStmt":
-		return 1, Show, nil
-	}
-	return 1, Other, nil
+	return 1, kind, nil
 }
 
 // statementSQL spells the statement nodes whose name, cut into words, does not read as the SQL that produces them.
@@ -252,25 +235,16 @@ func statementWords(name string) string {
 	if s, ok := statementSQL[name]; ok {
 		return s
 	}
-	var b strings.Builder
-	for i, r := range strings.TrimSuffix(name, "Stmt") {
-		if i > 0 && unicode.IsUpper(r) {
-			b.WriteByte(' ')
-		}
-		b.WriteRune(unicode.ToUpper(r))
-	}
-	return b.String()
+	return strings.ToUpper(capital.ReplaceAllString(strings.TrimSuffix(name, "Stmt"), " $0"))
 }
+
+// capital is a capital letter inside a node name.
+var capital = regexp.MustCompile(`\B[A-Z]`)
 
 // parseStatements parses sql and returns the raw statements.
 func parseStatements(sql string) ([]any, error) {
 	tree, err := parse(sql)
-	if err != nil {
-		return nil, err
-	}
-	root, _ := tree.(map[string]any)
-	stmts, _ := root["stmts"].([]any)
-	return stmts, nil
+	return list(tree["stmts"]), err
 }
 
 // statementNode returns the node name and body of a RawStmt entry.
@@ -281,15 +255,36 @@ func statementNode(raw any) (string, map[string]any) {
 
 // node unpacks a {"NodeName": {...}} wrapper.
 func node(n any) (string, map[string]any) {
-	m, ok := n.(map[string]any)
-	if !ok {
-		return "", nil
-	}
+	m, _ := n.(map[string]any)
 	for k, v := range m {
 		body, _ := v.(map[string]any)
 		return k, body
 	}
 	return "", nil
+}
+
+func list(v any) []any {
+	l, _ := v.([]any)
+	return l
+}
+
+func str(v any) string {
+	s, _ := v.(string)
+	return s
+}
+
+// names returns the texts of a list of String nodes, the parts of a qualified name, or nil when another node, such as
+// the star of t.*, is among them.
+func names(v any) []string {
+	var parts []string
+	for _, n := range list(v) {
+		kind, s := node(n)
+		if kind != "String" {
+			return nil
+		}
+		parts = append(parts, str(s["sval"]))
+	}
+	return parts
 }
 
 // walk calls fn for every value of the tree that is an object, with the key
@@ -310,60 +305,32 @@ func walk(n any, fn func(key string, body map[string]any)) {
 	}
 }
 
-type selectFindings struct{ into, lock, dml bool }
-
 // scanSelect looks, at every nesting level under n, for INTO clauses,
 // locking clauses and data-modifying CTEs.
-func scanSelect(n map[string]any) selectFindings {
-	var f selectFindings
-	check := func(key string, body map[string]any) {
+func scanSelect(n any) (into, lock, dml bool) {
+	walk(n, func(key string, body map[string]any) {
 		switch key {
 		case "SelectStmt":
-			f.into = f.into || body["intoClause"] != nil
-			if l, _ := body["lockingClause"].([]any); len(l) > 0 {
-				f.lock = true
-			}
+			into = into || body["intoClause"] != nil
+			lock = lock || len(list(body["lockingClause"])) > 0
 		case "CommonTableExpr":
 			switch q, _ := node(body["ctequery"]); q {
 			case "InsertStmt", "UpdateStmt", "DeleteStmt", "MergeStmt":
-				f.dml = true
+				dml = true
 			}
 		}
-	}
-	// n itself is a SelectStmt body: check it as a node, then its subtree.
-	check("SelectStmt", n)
-	walk(n, check)
-	return f
-}
-
-// selectRules applies the SELECT-form rules to a SelectStmt body.
-func selectRules(body map[string]any) error {
-	f := scanSelect(body)
-	switch {
-	case f.into:
-		return &ruleError{"select-into", errInto}
-	case f.lock:
-		return &ruleError{"row-locking", errLocking}
-	case f.dml:
-		return &ruleError{"data-modifying-with", errDataWith}
-	}
-	return nil
+	})
+	return into, lock, dml
 }
 
 // explainAnalyze reads the boolean value of the ANALYZE option of an
 // ExplainStmt body. Unreadable values count as true: it is the cautious side.
 func explainAnalyze(body map[string]any) bool {
-	opts, _ := body["options"].([]any)
 	on := false
-	for _, o := range opts {
-		name, def := node(o)
-		if name != "DefElem" {
-			continue
+	for _, o := range list(body["options"]) {
+		if _, def := node(o); def["defname"] == "analyze" || def["defname"] == "analyse" {
+			on = optionBool(def["arg"])
 		}
-		if n, _ := def["defname"].(string); n != "analyze" && n != "analyse" {
-			continue
-		}
-		on = optionBool(def["arg"])
 	}
 	return on
 }
@@ -372,21 +339,16 @@ func explainAnalyze(body map[string]any) bool {
 func optionBool(arg any) bool {
 	kind, v := node(arg)
 	switch kind {
-	case "":
-		return true
 	case "Integer":
 		i, _ := v["ival"].(float64)
 		return i != 0
 	case "String":
-		s, _ := v["sval"].(string)
-		s = strings.ToLower(s)
-		switch {
+		switch s := strings.ToLower(str(v["sval"])); {
 		case s == "":
 			return true
 		case strings.HasPrefix("false", s), strings.HasPrefix("no", s), s == "off", s == "of", s == "0":
 			return false
 		}
-		return true
 	}
 	return true
 }
