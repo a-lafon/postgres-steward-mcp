@@ -4,6 +4,9 @@ description: PostgreSQL MCP server for Claude Code, Codex, Cursor and other AI a
 url: https://a-lafon.github.io
 baseurl: /postgres-steward-mcp
 permalink: pretty
+# Proves to Google Search Console that this site is ours.
+webmaster_verifications:
+  google: 2mytSU_oow7knrhqkwmLvpvGB2rp4jiJXZL5a_3_oe8
 plugins:
   - jekyll-seo-tag
   - jekyll-sitemap
