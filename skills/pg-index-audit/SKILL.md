@@ -1,6 +1,6 @@
 ---
 name: pg-index-audit
-description: Audit the indexes of a PostgreSQL database with the tools of a PostgreSQL MCP server - which ones to add for the real workload and which ones to drop (unused, duplicate, invalid, bloated) - with the evidence for each and safe DDL. Use when the user asks for an index audit, which indexes are missing, unused or redundant, or how to reduce index bloat or write overhead.
+description: Audit the indexes of a PostgreSQL database with the tools of a PostgreSQL MCP server - which ones to add for the real workload and which ones to drop (unused, duplicate, invalid, bloated) - with the evidence for each and safe DDL. Use when the user asks for an index audit, to find the slowest queries of the database and improve their indexes, which indexes are missing, unused or redundant, or how to reduce index bloat or write overhead.
 ---
 
 # Index audit

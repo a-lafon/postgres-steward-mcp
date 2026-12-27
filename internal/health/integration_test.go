@@ -203,7 +203,8 @@ func TestHealthyDatabase(t *testing.T) {
 			t.Errorf("not OK: %q", l)
 		}
 	}
-	for _, line := range []string{"replication  OK (primary, 0 replicas, 0 slots)", "buffer       OK (no cache statistics yet)"} {
+	for _, line := range []string{"index        OK (bloat: no btree index of 100 MB or more to check)",
+		"replication  OK (primary, 0 replicas, 0 slots)", "buffer       OK (no cache statistics yet)"} {
 		if !hasLine(text, line) {
 			t.Errorf("missing %q in:\n%s", line, text)
 		}
@@ -587,6 +588,7 @@ func TestBloatNotEstimated(t *testing.T) {
 func TestBloatPartialStatistics(t *testing.T) {
 	// Above the 1.6 MB a fresh 15 MB index is estimated to waste, below the 11 MB the partial estimate reported.
 	setVar(t, &bloatMinBytes, 4<<20)
+	setVar(t, &unusedMaxScans, -1) // no "rarely used" item, which would hide the OK line
 	partial := loginRole(t, testpg.RO(t), "health_partial")
 	name := testpg.TempDB(t)
 	a := admin(t, testpg.DSN(testpg.Admin(t), name))
@@ -598,8 +600,8 @@ func TestBloatPartialStatistics(t *testing.T) {
 	exec(t, a, "GRANT SELECT (a) ON public.t TO health_partial")
 
 	text, _ := callHealth(t, testpg.DSN(testpg.RO(t), name), str("index"))
-	if strings.Contains(text, "bloat") {
-		t.Errorf("compact index reported with every statistic readable:\n%s", text)
+	if want := "index        OK (bloat checked on 1 btree index of 4.0 MB or more, none wastes 4.0 MB)\n"; text != want {
+		t.Errorf("compact index with every statistic readable: got %q, want %q", text, want)
 	}
 	text, _ = callHealth(t, testpg.DSN(partial, name), str("index"))
 	if want := "index        ! bloat not estimated for 1 index of 4.0 MB or more: statistics not readable by health_partial (estimating bloat needs SELECT on the indexed columns)"; !hasLine(text, want) {
