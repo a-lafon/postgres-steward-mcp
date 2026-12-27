@@ -13,11 +13,11 @@
 
 <p align="center"><img alt="Three Claude Code questions during an incident on the Pagila sample database: analyze_locks finds an idle billing-api transaction that blocks an update on customer, and shows the queries with their literals erased (email = $1); asked for the row, execute_sql gets permission denied for table customer (SQLSTATE 42501) with a hint that gives the GRANT SELECT, and Claude answers that it cannot show it; explain_query with a hypothetical index shows the estimated cost of a query on rental dropping from 310.44 to 33.80" src="assets/demo.gif" width="860"></p>
 
-Let Claude Code, Codex or any MCP client work on a production PostgreSQL database: explore the schema, run SQL, read query plans, test hypothetical indexes, find the slowest queries, see which session blocks which, and check the database's health.
+Postgres Steward is an open-source MCP (Model Context Protocol) server for PostgreSQL. It lets Claude Code, Codex or any MCP client work on a production database: explore the schema, run SQL, read query plans, test hypothetical indexes, find the slowest queries, see which session blocks which, and check the database's health.
 
 What the agent may do is decided in PostgreSQL, not in a prompt. The [`role`](#read-only-role) command prints the script of a role that is granted no write privilege and `SELECT` on no table. You open whole tables one by one, knowing that what the agent reads there goes to the model provider. With [one role per person](#who-did-what), PostgreSQL's log says who ran what, and one person's access ends without touching anyone else's.
 
-A Model Context Protocol server for one PostgreSQL database, with four optional [agent skills](#skills) that turn its tools into DBA workflows.
+Four optional [agent skills](#skills) turn its tools into DBA workflows.
 
 [Install](#install) · [Setup](#setup) · [Read-only role](#read-only-role) · [Skills](#skills) · [Tools](#tools) · [Flags](#flags) · [Security model](#security-model) · [How it compares](#how-it-compares-with-other-postgres-mcp-servers)
 
