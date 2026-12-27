@@ -15,6 +15,7 @@ func FuzzRender(f *testing.F) {
 	f.Add(strings.Repeat("é", 300), "", true, 64, 8, 4096)
 	f.Add("\xff\xfe,\n,\"", "x", true, 0, 0, 1)
 	f.Add("\r,\t\\\r", "", false, 200, 40, 0)
+	f.Add(strings.Repeat(strings.Repeat("é", 30)+"\n", 10), "", true, 300, 40, 0) // the budget counts bytes
 	f.Fuzz(func(t *testing.T, body, prefix string, more bool, maxBytes, maxCell, cellLimit int) {
 		if maxBytes < 0 || maxBytes > 1<<16 || maxCell < 0 || maxCell > 1<<10 || cellLimit < 0 || cellLimit > 1<<12 {
 			t.Skip()

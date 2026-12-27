@@ -156,7 +156,7 @@ func TestListSchemasEndToEnd(t *testing.T) {
 	p := start(t, testpg.RO(t))
 	test.Equal(t, p.Session.InitializeResult().ServerInfo.Name, "postgres-steward-mcp")
 	test.Match(t, p.OK(t, "list_schemas", nil),
-		`\A-- 1 schema not readable by pgdba_ro: no_usage\nschema_name,owner,type,tables\n(.*\n)*public,(.*\n)*-- \d+ rows, \d+ ms\n\z`)
+		`\A-- 1 schema not readable by pgdba_ro: no_usage\nschema_name,owner,type,tables\n(.*\n)*public,(.*\n)*-- \d+ rows, [\d.]+ m?s\n\z`)
 	test.Equal(t, p.Fails(t, "list_schemas", `{"foo": 1}`), `ERROR: invalid arguments: unknown field "foo"`)
 }
 

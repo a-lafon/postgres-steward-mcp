@@ -74,7 +74,8 @@ func TestExposureCorpus(t *testing.T) {
 	}
 	corpus := read("corpus.sql")
 	entries := reExposureCase.FindAllStringSubmatch(corpus, -1)
-	test.Equal(t, len(entries), strings.Count(corpus, "\n-- case: "), "well-formed cases")
+	_, body, _ := strings.Cut(corpus, "\n\n") // what follows the head comment
+	test.Equal(t, strings.TrimSpace(reExposureCase.ReplaceAllString(body, "")), "", "text outside the cases")
 	cases := map[string][]exposureCase{} // by server
 	for _, m := range entries {
 		cases[m[3]] = append(cases[m[3]], exposureCase{m[1], m[2], m[4], m[5], m[6], m[7]})

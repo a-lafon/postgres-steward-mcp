@@ -65,11 +65,11 @@ func TestDocsCountTheAttackStatements(t *testing.T) {
 }
 
 // registeredFlags returns the names of the flags declared on the flag set of config.Parse. The flag set is
-// local to Parse, so the declarations are read from its source: in a call on fs, the name is the first literal that has
-// the shape of one, as the value given to fs.Var can hold a text of its own.
+// local to Parse, so the declarations are read from its source: fs.XxxVar(&dst, "name", ...) or fs.Func("name", ...).
+// The name is the first literal that has the shape of one, as the value given to fs.Var can hold a text of its own.
 func registeredFlags(t *testing.T) []string {
 	t.Helper()
-	declaration := regexp.MustCompile(`\bfs\.\w+\(.*?("[a-z][a-z0-9-]*")`)
+	declaration := regexp.MustCompile(`(?s)\bfs\.\w*(?:Var|Func)\(.*?("[a-z][a-z0-9-]*")`)
 	var names []string
 	for _, m := range declaration.FindAllStringSubmatch(readDoc(t, "internal/config/config.go"), -1) {
 		name, err := strconv.Unquote(m[1])
