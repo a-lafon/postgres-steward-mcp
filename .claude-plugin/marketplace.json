@@ -1,0 +1,16 @@
+{
+  "name": "postgres-steward",
+  "owner": {
+    "name": "Arnaud Lafon",
+    "url": "https://github.com/a-lafon"
+  },
+  "description": "Postgres Steward: a PostgreSQL MCP server you can point at production, and its DBA skills.",
+  "plugins": [
+    {
+      "name": "postgres-steward",
+      "source": "./",
+      "category": "database",
+      "tags": ["postgres", "postgresql", "mcp", "dba"]
+    }
+  ]
+}
