@@ -1,14 +1,17 @@
 package indexadv
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/hypo"
 	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
 )
@@ -22,34 +25,37 @@ var existingSQL string
 // maxWidth is the widest candidate index (crystaldba max_index_width).
 const maxWidth = 3
 
-// table is a relation resolved against the catalog.
+// table is a relation resolved against the catalog. Its exported fields, then those of column, are the columns of
+// columns.sql, in the same order.
 type table struct {
 	OID      int64
+	Kind     string // pg_class.relkind
 	Schema   string
 	Name     string
 	Quoted   string // schema.name, quoted as needed
-	Kind     string // pg_class.relkind
 	Size     int64  // pg_total_relation_size
 	Analyzed bool
-	Cols     map[string]*column
+
+	cols map[string]*column
 }
 
+// column is a column of a table, with its best use over the workload and where it first appears.
 type column struct {
 	Name, Quoted string
 	Long         bool // a long text column, never indexed
+
+	use     safesql.Use
+	pos     int   // in the first query that uses it
+	queries []int // the numbers of the queries that use it, in order
 }
 
-// indexable reports whether the table can get a candidate index: a regular, partitioned or materialized table
-// outside the system schemas.
-func (t *table) indexable() bool {
-	return t.plain() && !t.system()
+// plain reports whether the relation is a regular, partitioned or materialized table; nil is one that is not resolved.
+func (t *table) plain() bool {
+	return t != nil && (t.Kind == "r" || t.Kind == "p" || t.Kind == "m")
 }
-
-// plain reports whether the relation is a regular, partitioned or materialized table.
-func (t *table) plain() bool { return t.Kind == "r" || t.Kind == "p" || t.Kind == "m" }
 
 func (t *table) system() bool {
-	return t.Schema == "pg_catalog" || t.Schema == "information_schema" || t.Schema == "pg_toast"
+	return t != nil && (t.Schema == "pg_catalog" || t.Schema == "information_schema" || t.Schema == "pg_toast")
 }
 
 // relKey identifies a relation as the parser names it.
@@ -59,50 +65,38 @@ type relKey struct{ schema, name string }
 // not exist is absent from the result.
 func resolve(ctx context.Context, tx pgx.Tx, qs []*query) (map[relKey]*table, error) {
 	var keys []relKey
-	seen := map[relKey]bool{}
+	var schemas, names []string
 	for _, q := range qs {
 		for _, r := range q.rels {
-			if k := (relKey{r.Schema, r.Name}); r.Name != "" && !seen[k] {
-				seen[k] = true
-				keys = append(keys, k)
+			if k := (relKey{r.Schema, r.Name}); r.Name != "" && !slices.Contains(keys, k) {
+				keys, schemas, names = append(keys, k), append(schemas, r.Schema), append(names, r.Name)
 			}
 		}
 	}
-	byKey := map[relKey]*table{}
+	tables := map[relKey]*table{}
 	if len(keys) == 0 {
-		return byKey, nil
+		return tables, nil
 	}
-	schemas, names := make([]string, len(keys)), make([]string, len(keys))
-	for i, k := range keys {
-		schemas[i], names[i] = k.schema, k.name
-	}
-	rows, err := tx.Query(ctx, columnsSQL, schemas, names)
+	rows, err := db.Select[struct {
+		Ord int
+		table
+		column
+	}](ctx, tx, columnsSQL, schemas, names)
 	if err != nil {
 		return nil, fmt.Errorf("resolve relations: %w", err)
 	}
-	defer rows.Close()
-	byOID := map[int64]*table{}
-	for rows.Next() {
-		var ord int
-		var oid int64
-		var attname, qattname string
-		var long bool
-		t := &table{}
-		if err := rows.Scan(&ord, &oid, &t.Kind, &t.Schema, &t.Name, &t.Quoted, &t.Size, &t.Analyzed, &attname, &qattname, &long); err != nil {
-			return nil, fmt.Errorf("resolve relations: %w", err)
+	byOID := map[int64]*table{} // a table named with and without its schema is one table
+	for _, r := range rows {
+		t := byOID[r.OID]
+		if t == nil {
+			t = &r.table
+			t.cols = map[string]*column{}
+			byOID[r.OID] = t
 		}
-		t.OID = oid
-		if byOID[oid] == nil {
-			t.Cols = map[string]*column{}
-			byOID[oid] = t
-		}
-		byOID[oid].Cols[attname] = &column{Name: attname, Quoted: qattname, Long: long}
-		byKey[keys[ord-1]] = byOID[oid]
+		t.cols[r.column.Name] = &r.column
+		tables[keys[r.Ord-1]] = t
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("resolve relations: %w", err)
-	}
-	return byKey, nil
+	return tables, nil
 }
 
 // bind attaches to each query its resolved tables and whether they tell the whole story, and drops the
@@ -113,25 +107,13 @@ func bind(qs []*query, tables map[relKey]*table) (kept []*query) {
 		catalogOnly := true
 		for _, r := range q.rels {
 			t := tables[relKey{r.Schema, r.Name}]
-			switch {
-			case r.Name == "" || t == nil:
-				q.exact, catalogOnly = false, false
-			case !t.plain():
-				q.exact = false
-				catalogOnly = catalogOnly && t.system()
-			default:
-				catalogOnly = catalogOnly && t.system()
-			}
-			if t != nil && !q.hasTable(t) {
-				q.tables = append(q.tables, t)
-			}
+			q.tables = append(q.tables, t)
+			q.exact = q.exact && t.plain()
+			catalogOnly = catalogOnly && t.system()
 		}
 		if !catalogOnly {
 			kept = append(kept, q)
 		}
-	}
-	for i, q := range kept {
-		q.idx = i
 	}
 	return kept
 }
@@ -139,56 +121,36 @@ func bind(qs []*query, tables map[relKey]*table) (kept []*query) {
 // candidate is a btree index on one table.
 type candidate struct {
 	Table *table
-	Cols  []*column
+	Cols  []string // their names, not quoted
 	key   string
 	// together is true when one query of the workload uses every column of the candidate, so that the index
 	// can serve all its conditions at once.
 	together bool
 }
 
-// index is the hypopg description of the candidate.
-func (c candidate) index() hypo.Index {
-	names := make([]string, len(c.Cols))
-	for i, col := range c.Cols {
-		names[i] = col.Quoted // hypo parses the columns as SQL identifiers
+// index is the hypopg description of the candidate, which hypo parses as SQL identifiers.
+func (c *candidate) index() hypo.Index {
+	quoted := make([]string, len(c.Cols))
+	for i, name := range c.Cols {
+		quoted[i] = c.Table.cols[name].Quoted
 	}
-	return hypo.Index{Table: pgx.Identifier{c.Table.Schema, c.Table.Name}.Sanitize(), Columns: names}
+	return hypo.Index{Table: c.Table.Quoted, Columns: quoted}
 }
 
 // ddl is the CREATE INDEX statement of the candidate.
-func (c candidate) ddl() string {
-	names := make([]string, len(c.Cols))
-	for i, col := range c.Cols {
-		names[i] = col.Quoted
-	}
-	return "CREATE INDEX ON " + c.Table.Quoted + " (" + strings.Join(names, ", ") + ");"
+func (c *candidate) ddl() string {
+	return "CREATE INDEX ON " + c.Table.Quoted + " (" + strings.Join(c.index().Columns, ", ") + ");"
 }
 
-// usage is the best use of a column over the workload and where it first appears.
-type usage struct {
-	use     safesql.Use
-	qi, pos int
-	qs      map[int]bool // indexes of the queries that use the column
-}
-
-func (u usage) before(o usage) bool {
-	if u.qi != o.qi {
-		return u.qi < o.qi
-	}
-	return u.pos < o.pos
-}
-
-// columnUse maps tables to the columns of their condition clauses.
-type columnUse map[*table]map[string]*usage
-
-// owner returns the one indexable table of the reference's scope that has the column, or nil. A subquery, CTE
-// or function of the scope (an opaque RelRef) is skipped: the query is valid, so an unqualified column that a
-// table of the scope has cannot also belong to another FROM item without being ambiguous.
+// owner returns the one table of the reference's scope that has the column, or nil when it cannot get an index: it is
+// a view or a system table. A subquery, CTE or function of the scope (an opaque RelRef) is skipped: the query is valid,
+// so an unqualified column that a table of the scope has cannot also belong to another FROM item without being
+// ambiguous.
 func owner(ref safesql.ColumnRef, tables map[relKey]*table) *table {
 	var found *table
 	for _, r := range ref.Rels {
 		t := tables[relKey{r.Schema, r.Name}]
-		if t == nil || t.Cols[ref.Column] == nil || t == found {
+		if t == nil || t.cols[ref.Column] == nil || t == found {
 			continue
 		}
 		if found != nil {
@@ -196,153 +158,100 @@ func owner(ref safesql.ColumnRef, tables map[relKey]*table) *table {
 		}
 		found = t
 	}
-	if found == nil || !found.indexable() {
+	if !found.plain() || found.system() {
 		return nil
 	}
 	return found
 }
 
-// collectUse reads the condition columns of the queries and resolves them.
-func collectUse(qs []*query, tables map[relKey]*table) (columnUse, error) {
-	use := columnUse{}
+// collectUse reads the condition columns of the queries, notes their use and returns their tables.
+func collectUse(qs []*query, tables map[relKey]*table) (used []*table, err error) {
 	for _, q := range qs {
 		refs, err := safesql.Refs(q.SQL)
 		if err != nil {
-			return nil, fmt.Errorf("read columns of %s: %w", q.Label, err)
+			return nil, fmt.Errorf("read columns of Q%d: %w", q.n, err)
 		}
 		for _, ref := range refs {
 			t := owner(ref, tables)
-			if t == nil || t.Cols[ref.Column].Long {
+			if t == nil || t.cols[ref.Column].Long {
 				continue
 			}
-			u := usage{use: ref.Use, qi: q.idx, pos: ref.Pos, qs: map[int]bool{q.idx: true}}
-			m := use[t]
-			if m == nil {
-				m = map[string]*usage{}
-				use[t] = m
+			if !slices.Contains(used, t) {
+				used = append(used, t)
 			}
-			if cur := m[ref.Column]; cur == nil {
-				m[ref.Column] = &u
-			} else {
-				cur.qs[q.idx] = true
-				if u.use < cur.use {
-					cur.use = u.use
-				}
-				if u.before(*cur) {
-					cur.qi, cur.pos = u.qi, u.pos
-				}
+			c := t.cols[ref.Column]
+			if c.queries == nil {
+				c.use, c.pos = ref.Use, ref.Pos
 			}
+			c.use = min(c.use, ref.Use)
+			c.queries = append(c.queries, q.n)
 		}
 	}
-	return use, nil
+	return used, nil
 }
 
 // existingIndexes returns, per table OID, the column lists of its valid plain btree indexes.
-func existingIndexes(ctx context.Context, tx pgx.Tx, use columnUse) (map[int64][][]string, error) {
-	oids := make([]int64, 0, len(use))
-	for t := range use {
-		oids = append(oids, t.OID)
-	}
-	out := map[int64][][]string{}
-	if len(oids) == 0 {
-		return out, nil
+func existingIndexes(ctx context.Context, tx pgx.Tx, tables []*table) (map[int64][][]string, error) {
+	oids := make([]int64, len(tables))
+	for i, t := range tables {
+		oids[i] = t.OID
 	}
 	rows, err := tx.Query(ctx, existingSQL, oids)
 	if err != nil {
 		return nil, fmt.Errorf("read existing indexes: %w", err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var oid int64
-		var cols []string
-		if err := rows.Scan(&oid, &cols); err != nil {
-			return nil, fmt.Errorf("read existing indexes: %w", err)
-		}
-		out[oid] = append(out[oid], cols)
-	}
-	return out, rows.Err()
+	var oid int64
+	var cols []string
+	out := map[int64][][]string{}
+	_, err = pgx.ForEachRow(rows, []any{&oid, &cols}, func() error {
+		out[oid] = append(out[oid], slices.Clone(cols))
+		return nil
+	})
+	return out, err
 }
 
-// candidates builds the candidate indexes of 1 to maxWidth columns per table, with one column order per column
-// set: best use, then first position in the workload, then name. They come in evaluation order: table, width,
-// column list. Candidates identical to an existing index are left out.
-func candidates(use columnUse, existing map[int64][][]string) []candidate {
-	var out []candidate
-	for t, cols := range use {
-		names := make([]string, 0, len(cols))
-		for n := range cols {
-			names = append(names, n)
+// candidates builds the candidate indexes of 1 to maxWidth used columns per table, with one column order per column
+// set: best use, then first position in the workload. They come in evaluation order: table, width, column list.
+// Candidates identical to an existing index are left out.
+func candidates(tables []*table, existing map[int64][][]string) []*candidate {
+	var out []*candidate
+	for _, t := range tables {
+		used := slices.DeleteFunc(slices.Collect(maps.Values(t.cols)), func(c *column) bool { return c.queries == nil })
+		slices.SortFunc(used, func(a, b *column) int {
+			return cmp.Or(cmp.Compare(a.use, b.use), cmp.Compare(a.queries[0], b.queries[0]), cmp.Compare(a.pos, b.pos))
+		})
+		sets := [][]string{nil}
+		for _, c := range used {
+			for _, set := range sets { // the sets without c
+				if len(set) < maxWidth {
+					sets = append(sets, append(slices.Clone(set), c.Name))
+				}
+			}
 		}
-		slices.SortFunc(names, func(a, b string) int {
-			ua, ub := cols[a], cols[b]
-			switch {
-			case ua.use != ub.use:
-				return int(ua.use) - int(ub.use)
-			case ua.before(*ub):
-				return -1
-			case ub.before(*ua):
-				return 1
+		for _, set := range sets[1:] {
+			if slices.ContainsFunc(existing[t.OID], func(cols []string) bool { return slices.Equal(cols, set) }) {
+				continue
 			}
-			return strings.Compare(a, b)
-		})
-		combos(len(names), maxWidth, func(pick []int) {
-			c := candidate{Table: t}
-			keys := make([]string, len(pick))
-			for i, p := range pick {
-				c.Cols = append(c.Cols, t.Cols[names[p]])
-				keys[i] = names[p]
-			}
-			c.together = sharedQuery(cols, keys)
-			if slices.ContainsFunc(existing[t.OID], func(e []string) bool { return slices.Equal(e, keys) }) {
-				return
-			}
-			c.key = t.Quoted + "(" + strings.Join(keys, ",") + ")"
-			out = append(out, c)
-		})
+			out = append(out, &candidate{Table: t, Cols: set, key: t.Quoted + "(" + strings.Join(set, ",") + ")", together: sharedQuery(t.cols, set)})
+		}
 	}
-	slices.SortFunc(out, func(a, b candidate) int {
-		if c := strings.Compare(a.Table.Schema, b.Table.Schema); c != 0 {
-			return c
-		}
-		if c := strings.Compare(a.Table.Name, b.Table.Name); c != 0 {
-			return c
-		}
-		if len(a.Cols) != len(b.Cols) {
-			return len(a.Cols) - len(b.Cols)
-		}
-		for i := range a.Cols {
-			if c := strings.Compare(a.Cols[i].Name, b.Cols[i].Name); c != 0 {
-				return c
-			}
-		}
-		return 0
+	slices.SortFunc(out, func(a, b *candidate) int {
+		return cmp.Or(
+			cmp.Compare(a.Table.Schema, b.Table.Schema),
+			cmp.Compare(a.Table.Name, b.Table.Name),
+			cmp.Compare(len(a.Cols), len(b.Cols)),
+			slices.Compare(a.Cols, b.Cols),
+		)
 	})
 	return out
 }
 
 // sharedQuery reports whether one query uses all the named columns.
-func sharedQuery(cols map[string]*usage, names []string) bool {
-	for qi := range cols[names[0]].qs {
-		if !slices.ContainsFunc(names, func(n string) bool { return !cols[n].qs[qi] }) {
+func sharedQuery(cols map[string]*column, names []string) bool {
+	for _, n := range cols[names[0]].queries {
+		if !slices.ContainsFunc(names, func(name string) bool { return !slices.Contains(cols[name].queries, n) }) {
 			return true
 		}
 	}
 	return false
-}
-
-// combos calls fn with every combination of 1 to width indexes among 0..n-1, each in increasing order.
-func combos(n, width int, fn func(pick []int)) {
-	var rec func(start int, pick []int)
-	rec = func(start int, pick []int) {
-		if len(pick) > 0 {
-			fn(pick)
-		}
-		if len(pick) == width {
-			return
-		}
-		for i := start; i < n; i++ {
-			rec(i+1, append(pick, i))
-		}
-	}
-	rec(0, make([]int, 0, width))
 }

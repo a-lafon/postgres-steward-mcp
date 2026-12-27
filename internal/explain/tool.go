@@ -39,14 +39,10 @@ const inputSchema = `{"properties":{` +
 
 // args is the decoded input of explain_query.
 type args struct {
-	SQL     string `json:"sql"`
-	Analyze bool   `json:"analyze"`
-	Verbose bool   `json:"verbose"`
-	Hypo    []struct {
-		Table   string   `json:"table"`
-		Columns []string `json:"columns"`
-		Using   string   `json:"using"`
-	} `json:"hypothetical_indexes"`
+	SQL     string       `json:"sql"`
+	Analyze bool         `json:"analyze"`
+	Verbose bool         `json:"verbose"`
+	Hypo    []hypo.Index `json:"hypothetical_indexes"`
 }
 
 // Register adds explain_query to r.
@@ -64,56 +60,50 @@ func Register(r *server.Registry) {
 	})
 }
 
-// validate applies the checks of the spec in order and returns the hypothetical indexes, plus the function
-// calls the gate still has to settle.
-// info is called only when a check needs the server (hypothetical indexes), so a bad argument costs no round trip.
-func validate(cfg *config.Config, policy *safesql.Policy, info func() (db.Info, error), in args) ([]hypo.Index, []safesql.FuncRef, error) {
-	var idxs []hypo.Index
-	if in.Analyze && len(in.Hypo) > 0 {
-		return nil, nil, errors.New("analyze cannot be combined with hypothetical indexes")
-	}
-	for _, h := range in.Hypo {
-		idx := hypo.Index{Table: h.Table, Columns: h.Columns, Using: h.Using}
-		if err := hypo.Validate(idx); err != nil {
-			return nil, nil, err
+// validate applies the checks of the spec in order and returns the function calls the gate still has to settle.
+// Only the hypothetical indexes need the server, once they are valid, so a bad argument costs no round trip.
+func validate(ctx context.Context, cfg *config.Config, policy *safesql.Policy, d *db.DB, in args) ([]safesql.FuncRef, error) {
+	if len(in.Hypo) > 0 {
+		if in.Analyze {
+			return nil, errors.New("analyze cannot be combined with hypothetical indexes")
 		}
-		idxs = append(idxs, idx)
-	}
-	if len(idxs) > 0 {
-		inf, err := info()
+		if err := hypo.Validate(in.Hypo); err != nil {
+			return nil, err
+		}
+		info, err := d.Info(ctx)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		if !hypo.Available(inf) {
-			return nil, nil, fmt.Errorf("hypothetical indexes need the hypopg extension: run CREATE EXTENSION hypopg (the server needs the postgresql-%d-hypopg package)", inf.VersionNum/10000)
+		if err := hypo.Require(info, "hypothetical indexes need"); err != nil {
+			return nil, err
 		}
 	}
 	count, kind, err := safesql.Classify(in.SQL)
 	switch {
 	case err != nil:
-		return nil, nil, err // already starts with "syntax error:"
+		return nil, err // already starts with "syntax error:"
 	case count != 1:
-		return nil, nil, errors.New("explain_query takes exactly one statement")
+		return nil, errors.New("explain_query takes exactly one statement")
 	case kind == safesql.Explain:
-		return nil, nil, errors.New("pass the query without EXPLAIN; use the analyze and verbose parameters instead")
+		return nil, errors.New("pass the query without EXPLAIN; use the analyze and verbose parameters instead")
 	case in.Analyze && kind != safesql.Select:
-		return nil, nil, errors.New("analyze is only allowed on SELECT, VALUES, TABLE or WITH … SELECT queries")
+		return nil, errors.New("analyze is only allowed on SELECT, VALUES, TABLE or WITH … SELECT queries")
 	}
 	var refs []safesql.FuncRef
 	if cfg.AccessMode == config.Restricted {
 		st, err := safesql.Check(in.SQL, policy)
 		if err != nil {
-			return nil, nil, unrestrictedHint(in, err)
+			return nil, unrestrictedHint(in, err)
 		}
 		if st.Kind != safesql.Select {
-			return nil, nil, errors.New("restricted mode: only SELECT, VALUES, TABLE or WITH … SELECT queries can be explained")
+			return nil, errors.New("restricted mode: only SELECT, VALUES, TABLE or WITH … SELECT queries can be explained")
 		}
 		refs = st.Unresolved
 	}
 	if in.Analyze && safesql.HasParams(in.SQL) {
-		return nil, nil, errors.New("analyze is not possible with $n parameters; replace them with values")
+		return nil, errors.New("analyze is not possible with $n parameters; replace them with values")
 	}
-	return idxs, refs, nil
+	return refs, nil
 }
 
 // unrestrictedHint names the flag when unrestricted mode would have explained the refused statement: EXPLAIN
@@ -134,7 +124,7 @@ func unrestrictedHint(in args, err error) error {
 func explain(ctx context.Context, cfg *config.Config, policy *safesql.Policy, d *db.DB, in args) (string, error) {
 	// A query copied from get_top_queries has `interval $1`: fix it before every check and the EXPLAIN.
 	in.SQL = safesql.RewriteTypedParams(in.SQL)
-	idxs, refs, err := validate(cfg, policy, func() (db.Info, error) { return d.Info(ctx) }, in)
+	refs, err := validate(ctx, cfg, policy, d, in)
 	if err != nil {
 		return "", err
 	}
@@ -146,7 +136,7 @@ func explain(ctx context.Context, cfg *config.Config, policy *safesql.Policy, d 
 			return err
 		}
 		var err error
-		out, err = explainTx(ctx, tx, cfg.MaxBytes, in, idxs)
+		out, err = explainTx(ctx, tx, cfg.MaxBytes, in)
 		return err
 	})
 	if err != nil {
@@ -155,48 +145,32 @@ func explain(ctx context.Context, cfg *config.Config, policy *safesql.Policy, d 
 	return out + "\n" + format.RenderTag("plan", time.Since(start)), nil
 }
 
-func explainTx(ctx context.Context, tx pgx.Tx, maxBytes int, in args, idxs []hypo.Index) (string, error) {
-	s := summary{Analyze: in.Analyze, Generic: safesql.HasParams(in.SQL)}
+func explainTx(ctx context.Context, tx pgx.Tx, maxBytes int, in args) (string, error) {
+	var before, plan *hypo.Plan
+	var err error
+	if len(in.Hypo) > 0 {
+		if before, err = hypo.Explain(ctx, tx, in.SQL, nil, false); err != nil {
+			return "", err
+		}
+	}
 	// Without hypothetical indexes the verbose form needs no JSON plan: skip it, or ANALYZE runs the query twice.
-	if in.Verbose && len(idxs) == 0 {
-		text, err := hypo.ExplainText(ctx, tx, in.SQL, nil, in.Analyze)
-		if err != nil {
+	if before != nil || !in.Verbose {
+		if plan, err = hypo.Explain(ctx, tx, in.SQL, in.Hypo, in.Analyze); err != nil {
 			return "", err
 		}
-		return renderVerbose(text, nil, maxBytes), nil
-	}
-	var before *hypo.Node
-	if len(idxs) > 0 {
-		var err error
-		if before, _, err = hypo.ExplainWithTotals(ctx, tx, in.SQL, nil, false); err != nil {
-			return "", err
-		}
-	}
-	root, tot, err := hypo.ExplainWithTotals(ctx, tx, in.SQL, idxs, in.Analyze)
-	if err != nil {
-		return "", err
-	}
-	if before != nil {
-		s.Hypo = &hypoSummary{Before: before.TotalCost, After: root.TotalCost, Used: usedIndexes(root, tot.HypoIndexNames)}
 	}
 	if in.Verbose {
-		text, err := hypo.ExplainText(ctx, tx, in.SQL, idxs, in.Analyze)
+		text, err := hypo.ExplainText(ctx, tx, in.SQL, in.Hypo, in.Analyze)
 		if err != nil {
 			return "", err
 		}
-		return renderVerbose(text, s.Hypo, maxBytes), nil
+		return renderVerbose(text, before, plan, maxBytes), nil
 	}
-	s.TotalCost, s.Rows, s.ExecutionMs = root.TotalCost, root.PlanRows, tot.ExecutionMs
-	if root.ActualRows != nil {
-		a := *root.ActualRows * loops(root)
-		s.ActualRows = &a
-	}
-	s.Nodes = weigh(root, in.Analyze)
-	schemas, names := seqScanned(s.Nodes)
-	tuples, err := reltuples(ctx, tx, schemas, names)
+	nodes := weigh(plan.Root, in.Analyze)
+	tuples, err := reltuples(ctx, tx, nodes)
 	if err != nil {
 		return "", err
 	}
-	addWarnings(s.Nodes, in.Analyze, tuples)
-	return renderSummary(s, maxBytes), nil
+	addWarnings(nodes, in.Analyze, tuples)
+	return renderSummary(summary{Before: before, Plan: plan, Analyze: in.Analyze, Generic: safesql.HasParams(in.SQL), Nodes: nodes}, maxBytes), nil
 }

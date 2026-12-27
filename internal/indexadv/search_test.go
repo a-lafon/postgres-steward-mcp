@@ -3,193 +3,123 @@ package indexadv
 import (
 	"errors"
 	"math"
-	"slices"
+	"strings"
 	"testing"
+
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
-// fake prices sets from a table: each candidate key has a cost factor, factors multiply.
-type fake struct {
-	base    float64
-	factor  map[string]float64
-	size    map[string]int64
-	calls   int
-	budgetN int // return errBudget from this cost call on (0 = never)
+// offer is a candidate index with a made-up effect: it multiplies the cost of the workload by factor. Of the indexes
+// that start with the same column, only the best one counts.
+type offer struct {
+	cols   string
+	factor float64
+	mb     int64 // -1 when hypopg cannot create the index
+	apart  bool  // no query uses its columns together
 }
 
-func (f *fake) cost(set []candidate) (float64, error) {
-	f.calls++
-	if f.budgetN > 0 && f.calls >= f.budgetN {
-		return 0, errBudget
+// runSearch runs the search on a workload that costs base, over tables of 100 MB. It returns the picks, then "small" when
+// the search reports it. After calls prices or sizes, every one fails with fail.
+func runSearch(offers []offer, base float64, maxMB int64, calls int, fail error) (string, error) {
+	var cands []*candidate
+	byKey := map[string]offer{}
+	for _, o := range offers {
+		cands = append(cands, &candidate{Cols: strings.Split(o.cols, ","), key: o.cols, together: !o.apart})
+		byKey[o.cols] = o
 	}
-	c := f.base
-	for _, s := range set {
-		c *= f.factor[s.key]
+	spent := func() error {
+		if calls--; calls < 0 {
+			return fail
+		}
+		return nil
 	}
-	return c, nil
-}
-
-func (f *fake) sizeOf(c candidate) (int64, error) {
-	if f.size[c.key] < 0 {
-		return 0, errUnusable
+	s := search{base: base, baseSize: 100 * mebibyte, maxBytes: maxMB * mebibyte}
+	s.cost = func(set []*candidate) (float64, error) {
+		best := map[string]float64{}
+		for _, c := range set {
+			if f, ok := best[c.Cols[0]]; !ok || byKey[c.key].factor < f {
+				best[c.Cols[0]] = byKey[c.key].factor
+			}
+		}
+		cost := base
+		for _, f := range best {
+			cost *= f
+		}
+		return cost, spent()
 	}
-	return f.size[c.key], nil
-}
-
-func cand(key string) candidate { return candidate{key: key} }
-
-func keys(ps []pick) []string {
-	var out []string
-	for _, p := range ps {
-		out = append(out, p.cand.key)
+	s.size = func(c *candidate) (int64, error) {
+		if byKey[c.key].mb < 0 {
+			return math.MaxInt64, nil
+		}
+		return byKey[c.key].mb * mebibyte, spent()
 	}
-	return out
+	picks, small, err := s.run(cands)
+	var got []string
+	for _, p := range picks {
+		got = append(got, p.cand.key)
+	}
+	if small {
+		got = append(got, "small")
+	}
+	return strings.Join(got, " "), err
 }
 
 func TestSearch(t *testing.T) {
-	const mb = 1 << 20
-	tests := []struct {
-		name    string
-		f       fake
-		cands   []string
-		baseSz  int64
-		max     int64
-		want    []string
-		partial bool
+	for name, tc := range map[string]struct {
+		offers []offer
+		maxMB  int64
+		want   string
 	}{
-		{"gain below 10% is ignored", fake{base: 100, factor: map[string]float64{"a": 0.95}, size: map[string]int64{"a": mb}},
-			[]string{"a"}, 100 * mb, 100 * mb, nil, false},
-		{"gain of exactly 10% qualifies", fake{base: 100, factor: map[string]float64{"a": 0.9}, size: map[string]int64{"a": mb}},
-			[]string{"a"}, 100 * mb, 100 * mb, []string{"a"}, false},
-		{"larger gain goes first", fake{base: 100, factor: map[string]float64{"a": 0.5, "b": 0.1}, size: map[string]int64{"a": mb, "b": mb}},
-			[]string{"a", "b"}, 100 * mb, 100 * mb, []string{"b", "a"}, false},
-		{"tie keeps the first candidate first", fake{base: 100, factor: map[string]float64{"a": 0.5, "b": 0.5}, size: map[string]int64{"a": mb, "b": mb}},
-			[]string{"b", "a"}, 100 * mb, 100 * mb, []string{"b", "a"}, false},
-		{"second index must still gain 10%", fake{base: 100, factor: map[string]float64{"a": 0.5, "b": 0.95}, size: map[string]int64{"a": mb, "b": mb}},
-			[]string{"a", "b"}, 100 * mb, 100 * mb, []string{"a"}, false},
-		{"two indexes, selection order kept", fake{base: 1000, factor: map[string]float64{"a": 0.5, "b": 0.2}, size: map[string]int64{"a": mb, "b": mb}},
-			[]string{"a", "b"}, 100 * mb, 100 * mb, []string{"b", "a"}, false},
-		{"a gain that does not pay for the space is refused", fake{base: 100, factor: map[string]float64{"a": 0.85}, size: map[string]int64{"a": 1000 * mb}},
-			[]string{"a"}, mb, 2000 * mb, nil, false},
-		{"size budget", fake{base: 100, factor: map[string]float64{"a": 0.1, "b": 0.5}, size: map[string]int64{"a": 10 * mb, "b": mb}},
-			[]string{"a", "b"}, 100 * mb, 5 * mb, []string{"b"}, false},
-		{"unusable candidate skipped", fake{base: 100, factor: map[string]float64{"a": 0.1, "b": 0.5}, size: map[string]int64{"a": -1, "b": mb}},
-			[]string{"a", "b"}, 100 * mb, 100 * mb, []string{"b"}, false},
-		{"failed configuration is no improvement", fake{base: 100, factor: map[string]float64{"a": math.Inf(1), "b": 0.5}, size: map[string]int64{"a": mb, "b": mb}},
-			[]string{"a", "b"}, 100 * mb, 100 * mb, []string{"b"}, false},
-		{"deadline keeps what was chosen", fake{base: 1000, factor: map[string]float64{"a": 0.5, "b": 0.5}, size: map[string]int64{"a": mb, "b": mb}, budgetN: 4},
-			[]string{"a", "b"}, 100 * mb, 100 * mb, []string{"a"}, true},
-		{"zero cost stops", fake{base: 0, factor: map[string]float64{"a": 0.5}, size: map[string]int64{"a": mb}},
-			[]string{"a"}, 100 * mb, 100 * mb, nil, false},
+		"gain below 10%":              {[]offer{{"a", 0.91, 1, false}}, 100, ""},
+		"gain of 10%":                 {[]offer{{"a", 0.9, 1, false}}, 100, "a"},
+		"largest gain first":          {[]offer{{"a", 0.5, 1, false}, {"b", 0.1, 1, false}}, 100, "b a"},
+		"first of equals":             {[]offer{{"b", 0.5, 1, false}, {"a", 0.5, 1, false}}, 100, "b a"},
+		"second gain below 10%":       {[]offer{{"a", 0.5, 1, false}, {"b", 0.95, 1, false}}, 100, "a"},
+		"gain not worth the space":    {[]offer{{"a", 0.85, 10, false}}, 100, ""},
+		"over the size budget":        {[]offer{{"a", 0.1, 6, false}, {"b", 0.5, 5, false}}, 5, "b"},
+		"sizes add up":                {[]offer{{"a", 0.1, 3, false}, {"b", 0.5, 3, false}}, 5, "a"},
+		"unusable":                    {[]offer{{"a", 0.1, -1, false}, {"b", 0.5, 1, false}}, 100, "b"},
+		"no plan with the index":      {[]offer{{"a", math.Inf(1), 1, false}, {"b", 0.5, 1, false}}, 100, "b"},
+		"second gain below 1% of all": {[]offer{{"a", 0.05, 1, false}, {"b", 0.85, 1, false}}, 100, "a small"},
+		"second gain above 1% of all": {[]offer{{"a", 0.5, 1, false}, {"b", 0.9, 1, false}}, 100, "a b"},
+		"neither worth the space":     {[]offer{{"a", 0.05, 1, false}, {"b", 0.85, 20, false}}, 100, "a"},
+		"small gain gone with b":      {[]offer{{"a", 0.05, 1, false}, {"b", 0.5, 1, false}, {"b,c", 0.85, 1, true}}, 100, "a b"},
+
+		"widened within 2%":        {[]offer{{"a", 0.1, 1, false}, {"a,b", 0.101, 2, false}}, 100, "a,b"},
+		"not widened beyond 2%":    {[]offer{{"a", 0.1, 1, false}, {"a,b", 0.103, 2, false}}, 100, "a"},
+		"not used together":        {[]offer{{"a", 0.1, 1, false}, {"a,b", 0.1, 2, true}}, 100, "a"},
+		"widest over the budget":   {[]offer{{"a", 0.1, 1, false}, {"a,b", 0.1, 5, false}, {"a,b,c", 0.1, 6, false}}, 5, "a,b"},
+		"widest unusable":          {[]offer{{"a", 0.1, 1, false}, {"a,b", 0.1, -1, false}}, 100, "a"},
+		"widened twice":            {[]offer{{"a", 0.1, 1, false}, {"a,b", 0.1, 2, false}, {"a,b,c", 0.1, 3, false}}, 100, "a,b,c"},
+		"widened to the cheapest":  {[]offer{{"a", 0.1, 1, false}, {"a,b", 0.1, 20, false}, {"a,c", 0.09, 20, false}}, 100, "a,c"},
+		"widened to the first":     {[]offer{{"a", 0.1, 1, false}, {"a,b", 0.1, 20, false}, {"a,c", 0.1, 20, false}}, 100, "a,b"},
+		"other leading column":     {[]offer{{"a", 0.1, 1, false}, {"b,a", 0.2, 2, false}}, 100, "a b,a"},
+		"widened size in the sum":  {[]offer{{"a", 0.1, 1, false}, {"a,b", 0.1, 4, false}, {"c", 0.5, 2, false}}, 5, "a,b"},
+		"widened cost is the next": {[]offer{{"a", 0.1, 1, false}, {"a,b", 0.05, 45, false}, {"c", 0.5, 1, false}}, 100, "a,b c"},
+	} {
+		got, err := runSearch(tc.offers, 1000, tc.maxMB, math.MaxInt, nil)
+		test.NoErr(t, err)
+		test.Equal(t, got, tc.want, name)
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			var cands []candidate
-			for _, k := range tc.cands {
-				cands = append(cands, cand(k))
-			}
-			s := search{cost: tc.f.cost, size: tc.f.sizeOf, baseSize: tc.baseSz, maxBytes: tc.max}
-			picks, partial, _, err := s.run(cands)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := keys(picks); !slices.Equal(got, tc.want) {
-				t.Errorf("picks %v, want %v", got, tc.want)
-			}
-			if partial != tc.partial {
-				t.Errorf("partial %v, want %v", partial, tc.partial)
-			}
-		})
-	}
+	got, err := runSearch([]offer{{"a", 0.5, 1, false}}, 0, 100, math.MaxInt, nil)
+	test.NoErr(t, err)
+	test.Equal(t, got, "", "a workload that costs nothing")
 }
 
-func TestSearchError(t *testing.T) {
+// The search stops at the first price or size it cannot get: at the time budget with what it picked so far, on any
+// other error with that error.
+func TestSearchStops(t *testing.T) {
+	offers := []offer{{"a", 0.1, 1, false}, {"a,b", 0.1, 2, false}}
 	boom := errors.New("boom")
-	s := search{
-		cost: func([]candidate) (float64, error) { return 0, boom },
-		size: func(candidate) (int64, error) { return 0, nil },
+	// The calls: two for each of the two candidates, then two to widen.
+	for calls, want := range []string{"", "", "", "", "a", "a"} {
+		got, err := runSearch(offers, 1000, 100, calls, errBudget)
+		test.Equal(t, err, errBudget, calls)
+		test.Equal(t, got, want, calls)
+		_, err = runSearch(offers, 1000, 100, calls, boom)
+		test.Equal(t, err, boom, calls)
 	}
-	if _, _, _, err := s.run([]candidate{cand("a")}); !errors.Is(err, boom) {
-		t.Errorf("got %v, want boom", err)
-	}
-}
-
-// wide builds a candidate widening base with extra columns that one query uses together.
-func wide(key string, cols []*column, together bool) candidate {
-	return candidate{key: key, Table: wideTable, Cols: cols, together: together}
-}
-
-var (
-	wideTable = &table{}
-	colA      = &column{Name: "a"}
-	colB      = &column{Name: "b"}
-	colC      = &column{Name: "c"}
-)
-
-func TestSearchWidens(t *testing.T) {
-	const mb = 1 << 20
-	a := wide("a", []*column{colA}, true)
-	ab := wide("a,b", []*column{colA, colB}, true)
-	abc := wide("a,b,c", []*column{colA, colB, colC}, true)
-	tests := []struct {
-		name  string
-		f     fake
-		cands []candidate
-		max   int64
-		want  []string
-	}{
-		{"within tolerance, the wider index replaces the narrower", fake{base: 100, factor: map[string]float64{"a": 0.1, "a,b": 0.101}, size: map[string]int64{"a": mb, "a,b": 2 * mb}},
-			[]candidate{a, ab}, 100 * mb, []string{"a,b"}},
-		{"cheaper wide index wins even when larger", fake{base: 100, factor: map[string]float64{"a": 0.1, "a,b": 0.05}, size: map[string]int64{"a": mb, "a,b": 40 * mb}},
-			[]candidate{a, ab}, 100 * mb, []string{"a,b"}},
-		{"beyond tolerance, the narrower index stays", fake{base: 100, factor: map[string]float64{"a": 0.1, "a,b": 0.13}, size: map[string]int64{"a": mb, "a,b": 2 * mb}},
-			[]candidate{a, ab}, 100 * mb, []string{"a"}},
-		{"columns no query uses together do not widen", fake{base: 100, factor: map[string]float64{"a": 0.1, "a,b": 0.1}, size: map[string]int64{"a": mb, "a,b": 2 * mb}},
-			[]candidate{a, wide("a,b", []*column{colA, colB}, false)}, 100 * mb, []string{"a"}},
-		{"size budget stops the widening", fake{base: 100, factor: map[string]float64{"a": 0.1, "a,b": 0.1}, size: map[string]int64{"a": mb, "a,b": 10 * mb}},
-			[]candidate{a, ab}, 5 * mb, []string{"a"}},
-		{"widening repeats", fake{base: 100, factor: map[string]float64{"a": 0.1, "a,b": 0.1, "a,b,c": 0.1}, size: map[string]int64{"a": mb, "a,b": 2 * mb, "a,b,c": 3 * mb}},
-			[]candidate{a, ab, abc}, 100 * mb, []string{"a,b,c"}},
-		{"leading columns must match", fake{base: 100, factor: map[string]float64{"a": 0.1, "b,c": 0.1}, size: map[string]int64{"a": mb, "b,c": 2 * mb}},
-			[]candidate{a, wide("b,c", []*column{colB, colC}, true)}, 100 * mb, []string{"a"}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			// Overlapping indexes: the best of the set serves the workload, they do not multiply.
-			best := func(set []candidate) (float64, error) {
-				c := tc.f.base
-				for _, x := range set {
-					c = min(c, tc.f.base*tc.f.factor[x.key])
-				}
-				return c, nil
-			}
-			s := search{cost: best, size: tc.f.sizeOf, baseSize: 100 * mb, maxBytes: tc.max}
-			picks, _, _, err := s.run(tc.cands)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := keys(picks); !slices.Equal(got, tc.want) {
-				t.Errorf("picks %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestSearchMinShare(t *testing.T) {
-	const mb = 1 << 20
-	// b brings 10% of the cost left (500 -> 450) but 0.5% of the base cost (10000).
-	f := fake{base: 10000, factor: map[string]float64{"a": 0.05, "b": 0.9}, size: map[string]int64{"a": mb, "b": mb}}
-	s := search{cost: f.cost, size: f.sizeOf, baseSize: 100 * mb, maxBytes: 100 * mb}
-	picks, _, small, err := s.run([]candidate{cand("a"), cand("b")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := keys(picks); !slices.Equal(got, []string{"a"}) || !small {
-		t.Errorf("picks %v, small %v; want [a], true", got, small)
-	}
-	// 0.9 of 10000 is 10% of the base cost: b stays.
-	f = fake{base: 10000, factor: map[string]float64{"a": 0.5, "b": 0.9}, size: map[string]int64{"a": mb, "b": mb}}
-	s = search{cost: f.cost, size: f.sizeOf, baseSize: 100 * mb, maxBytes: 100 * mb}
-	if picks, _, small, _ = s.run([]candidate{cand("a"), cand("b")}); len(picks) != 2 || small {
-		t.Errorf("picks %v, small %v; want 2 picks, false", keys(picks), small)
-	}
+	got, err := runSearch(offers, 1000, 100, 6, boom)
+	test.NoErr(t, err)
+	test.Equal(t, got, "a,b")
 }

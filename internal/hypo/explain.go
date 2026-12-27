@@ -20,154 +20,93 @@ const (
 	cleanupTimeout = 5 * time.Second
 )
 
-// ErrUnexpectedOutput is returned when EXPLAIN (FORMAT JSON) does not return one plan.
-var ErrUnexpectedOutput = errors.New("unexpected EXPLAIN output")
-
 // ErrReset is wrapped by the error of a hypopg_reset() that fails, such as hypopg installed in a schema outside
 // the search_path. It runs outside the savepoint, so the transaction is aborted: callers must not retry.
 var ErrReset = errors.New("reset hypothetical indexes")
 
-// cleanupContext returns a context for the statements that undo a call's session state: it keeps the values of
-// ctx but ignores its cancellation, so a canceled call still resets hypopg and deallocates on the connection
-// that holds the state (behind a transaction pooler, the pool's release hook may reach another server connection).
-func cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
-}
-
-// Explain returns the JSON plan of query, as ExplainWithTotals does.
-func Explain(ctx context.Context, tx pgx.Tx, query string, idxs []Index, analyze bool) (*Node, error) {
-	n, _, err := ExplainWithTotals(ctx, tx, query, idxs, analyze)
-	return n, err
-}
-
-// ExplainWithTotals runs EXPLAIN (FORMAT JSON, VERBOSE) on query with the hypothetical indexes idxs created and
-// returns the plan with its totals. It works inside a READ ONLY transaction.
-func ExplainWithTotals(ctx context.Context, tx pgx.Tx, query string, idxs []Index, analyze bool) (*Node, Totals, error) {
+// Explain runs EXPLAIN (FORMAT JSON, VERBOSE) on query with the hypothetical indexes idxs created. It works inside a
+// READ ONLY transaction. The caller refuses analyze with indexes, which only a plain EXPLAIN sees, and with $n
+// parameters, which get a generic plan and no value.
+func Explain(ctx context.Context, tx pgx.Tx, query string, idxs []Index, analyze bool) (*Plan, error) {
 	out, names, err := run(ctx, tx, query, idxs, analyze, "JSON")
 	if err != nil {
-		return nil, Totals{}, err
+		return nil, err
 	}
 	return parsePlan(out, names)
 }
 
 // parsePlan decodes the one-element JSON array that EXPLAIN (FORMAT JSON) returns.
-func parsePlan(out string, names []string) (*Node, Totals, error) {
-	var plans []struct {
-		Plan        *Node    `json:"Plan"`
-		PlanningMs  *float64 `json:"Planning Time"`
-		ExecutionMs *float64 `json:"Execution Time"`
+func parsePlan(out string, names []string) (*Plan, error) {
+	var plans []Plan
+	if err := json.Unmarshal([]byte(out), &plans); err != nil || len(plans) != 1 || plans[0].Root == nil {
+		return nil, errors.New("unexpected EXPLAIN output")
 	}
-	if err := json.Unmarshal([]byte(out), &plans); err != nil || len(plans) != 1 || plans[0].Plan == nil {
-		return nil, Totals{}, ErrUnexpectedOutput
-	}
-	return plans[0].Plan, Totals{PlanningMs: plans[0].PlanningMs, ExecutionMs: plans[0].ExecutionMs, HypoIndexNames: names}, nil
+	plans[0].Indexes = names
+	return &plans[0], nil
 }
 
-// ExplainText returns the Postgres TEXT plan of query, with the same options as ExplainWithTotals.
+// ExplainText returns the Postgres TEXT plan of query, with the same options as Explain.
 func ExplainText(ctx context.Context, tx pgx.Tx, query string, idxs []Index, analyze bool) (string, error) {
 	out, _, err := run(ctx, tx, query, idxs, analyze, "TEXT")
 	return out, err
 }
 
-// options builds the parenthesised EXPLAIN option list.
-func options(format string, analyze bool) string {
-	opts := "FORMAT " + format + ", VERBOSE"
-	if analyze {
-		opts += ", ANALYZE, BUFFERS"
+// cleanup runs undo, which takes back what a call left in the session, and joins its failure, named what, to err. It
+// ignores the cancellation of ctx: a canceled call still resets hypopg and deallocates on the connection that holds the
+// state (behind a transaction pooler, the pool's release hook may reach another server connection).
+func cleanup(ctx context.Context, err, what error, undo func(ctx context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+	defer cancel()
+	if failed := undo(ctx); failed != nil {
+		return errors.Join(err, fmt.Errorf("%w: %w", what, failed))
 	}
-	return opts
+	return err
 }
 
-// session runs work in a savepoint, rolled back on error so that the transaction stays usable. When reset is
+// session runs work in a savepoint, rolled back on error so that the transaction stays usable. When hypothetical is
 // true, hypopg state is reset before and after, on success and on error.
-func session(ctx context.Context, tx pgx.Tx, reset bool, work func(ctx context.Context, tx pgx.Tx) error) (err error) {
-	if reset {
-		if _, err := tx.Exec(ctx, "SELECT hypopg_reset()"); err != nil {
+func session(ctx context.Context, tx pgx.Tx, hypothetical bool, work func(tx pgx.Tx) error) (err error) {
+	if hypothetical {
+		reset := func(ctx context.Context) error {
+			_, err := tx.Exec(ctx, "SELECT hypopg_reset()")
+			return err
+		}
+		if err := reset(ctx); err != nil {
 			return fmt.Errorf("%w: %w", ErrReset, err)
 		}
-		defer func() {
-			cctx, cancel := cleanupContext(ctx)
-			defer cancel()
-			if _, rerr := tx.Exec(cctx, "SELECT hypopg_reset()"); rerr != nil {
-				err = errors.Join(err, fmt.Errorf("%w: %w", ErrReset, rerr))
-			}
-		}()
+		defer func() { err = cleanup(ctx, err, ErrReset, reset) }()
 	}
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("open savepoint: %w", err)
 	}
-	if err := work(ctx, sp); err != nil {
-		cctx, cancel := cleanupContext(ctx)
-		defer cancel()
-		if rerr := sp.Rollback(cctx); rerr != nil {
-			err = errors.Join(err, fmt.Errorf("roll back savepoint: %w", rerr))
-		}
-		return err
+	if err := work(sp); err != nil {
+		return cleanup(ctx, err, errors.New("roll back savepoint"), sp.Rollback)
 	}
 	return sp.Commit(ctx)
-}
-
-// createAll creates the hypothetical indexes from their validated DDL and returns the names hypopg gave them.
-func createAll(ctx context.Context, tx pgx.Tx, ddls []string) ([]string, error) {
-	names := make([]string, 0, len(ddls))
-	for _, d := range ddls {
-		var oid uint32
-		var name string
-		if err := tx.QueryRow(ctx, "SELECT indexrelid, indexname FROM hypopg_create_index($1)", d).Scan(&oid, &name); err != nil {
-			return nil, fmt.Errorf("create hypothetical index: %w", err)
-		}
-		names = append(names, name)
-	}
-	return names, nil
-}
-
-func validateAll(idxs []Index) ([]string, error) {
-	ddls := make([]string, len(idxs))
-	for i, idx := range idxs {
-		d, err := ddl(idx)
-		if err != nil {
-			return nil, err
-		}
-		ddls[i] = d
-	}
-	return ddls, nil
 }
 
 // run executes the EXPLAIN and returns its raw output (one JSON document, or the TEXT lines) and the names of
 // the hypothetical indexes it created.
 func run(ctx context.Context, tx pgx.Tx, query string, idxs []Index, analyze bool, output string) (out string, names []string, err error) {
-	if analyze && len(idxs) > 0 {
-		return "", nil, errors.New("analyze cannot be combined with hypothetical indexes")
+	explain := "EXPLAIN (FORMAT " + output + ", VERBOSE"
+	if analyze {
+		explain += ", ANALYZE, BUFFERS"
 	}
-	params := safesql.HasParams(query)
-	if analyze && params {
-		return "", nil, errors.New("analyze is not possible with $n parameters; replace them with values")
-	}
-	ddls, err := validateAll(idxs)
-	if err != nil {
-		return "", nil, err
-	}
-	opts := options(output, analyze)
-	prepared := false
-	if params {
-		defer func() {
-			if !prepared {
-				return
+	explain += ") "
+	params, prepared := safesql.HasParams(query), false
+	err = session(ctx, tx, len(idxs) > 0, func(tx pgx.Tx) error {
+		for _, idx := range idxs {
+			d, err := ddl(idx)
+			if err != nil {
+				return err
 			}
-			cctx, cancel := cleanupContext(ctx)
-			defer cancel()
-			if _, derr := tx.Exec(cctx, "DEALLOCATE "+preparedName); derr != nil {
-				err = errors.Join(err, fmt.Errorf("deallocate prepared statement: %w", derr))
+			var name string
+			if err := tx.QueryRow(ctx, "SELECT indexrelid, indexname FROM hypopg_create_index($1)", d).Scan(nil, &name); err != nil {
+				return fmt.Errorf("create hypothetical index: %w", err)
 			}
-		}()
-	}
-	err = session(ctx, tx, len(idxs) > 0, func(ctx context.Context, tx pgx.Tx) error {
-		var err error
-		if names, err = createAll(ctx, tx, ddls); err != nil {
-			return err
+			names = append(names, name)
 		}
-		stmt := query
 		if params {
 			prefix := "PREPARE " + preparedName + " AS "
 			if _, err := tx.Exec(ctx, prefix+query); err != nil {
@@ -181,37 +120,22 @@ func run(ctx context.Context, tx pgx.Tx, query string, idxs []Index, analyze boo
 			if err := tx.QueryRow(ctx, "SELECT cardinality(parameter_types) FROM pg_prepared_statements WHERE name = $1", preparedName).Scan(&n); err != nil {
 				return fmt.Errorf("read parameter count: %w", err)
 			}
-			stmt = "EXECUTE " + preparedName
-			if n > 0 {
-				stmt += "(" + strings.TrimSuffix(strings.Repeat("NULL, ", n), ", ") + ")"
-			}
+			query = "EXECUTE " + preparedName + "(" + strings.TrimSuffix(strings.Repeat("NULL, ", n), ", ") + ")"
 		}
-		prefix := "EXPLAIN (" + opts + ") "
-		// The position of an error in the user's query counts from after the prefix; after EXECUTE it means nothing to them.
-		shift := func(err error) error {
-			if params {
-				return err
-			}
-			return format.ShiftPosition(err, len(prefix))
-		}
-		rows, err := tx.Query(ctx, prefix+stmt)
-		if err != nil {
-			return shift(err)
-		}
-		defer rows.Close()
-		var lines []string
-		for rows.Next() {
-			var l string
-			if err := rows.Scan(&l); err != nil {
-				return err
-			}
-			lines = append(lines, l)
-		}
+		rows, _ := tx.Query(ctx, explain+query) // CollectRows returns its error
+		lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
 		out = strings.Join(lines, "\n")
-		return shift(rows.Err())
+		if params {
+			return err
+		}
+		// The position of an error in the user's query counts from after the prefix; after EXECUTE it means nothing to them.
+		return format.ShiftPosition(err, len(explain))
 	})
-	if err != nil {
-		return "", nil, err
+	if prepared {
+		err = cleanup(ctx, err, errors.New("deallocate prepared statement"), func(ctx context.Context) error {
+			_, err := tx.Exec(ctx, "DEALLOCATE "+preparedName)
+			return err
+		})
 	}
-	return out, names, nil
+	return out, names, err
 }

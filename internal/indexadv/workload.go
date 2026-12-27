@@ -5,14 +5,13 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"strconv"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
-	"github.com/a-lafon/postgres-steward-mcp/internal/hypo"
 	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
 )
 
@@ -27,152 +26,76 @@ var (
 
 // query is one statement of the analyzed workload.
 type query struct {
-	Label  string  // Q1, Q2, ...
 	SQL    string  // as given, never lowercased
 	Weight float64 // 1, or total_exec_time for the workload tool
 	Calls  int64   // workload tool only
 	MeanMs float64 // workload tool only
 
-	idx     int
-	rels    []safesql.RelRef
-	tables  []*table          // distinct resolved tables
-	refs    []safesql.FuncRef // calls the gate settles before any EXPLAIN
-	exact   bool              // every relation is a resolved table, so its plan depends on the indexes of q.tables only
-	failure error             // why EXPLAIN failed on the empty set
+	n           int // its position, from 1, which names it Q1, Q2, ...
+	rels        []safesql.RelRef
+	tables      []*table // of rels, nil for a relation that is not resolved
+	exact       bool     // every relation is a resolved table, so its plan depends on the indexes of q.tables only
+	cost        float64  // the planner's, without any hypothetical index
+	base, final float64  // the weighted cost, before and after the picks
+	skipped     error    // why it is left out of the analysis
 }
 
-// hasTable reports whether q references t.
-func (q *query) hasTable(t *table) bool {
-	for _, x := range q.tables {
-		if x == t {
-			return true
-		}
-	}
-	return false
-}
-
-// skip is a query left out of the analysis, with the reason.
-type skip struct{ Label, Reason string }
-
-// precheck verifies the extensions the analysis needs.
-func precheck(info db.Info, workload bool) error {
-	if !hypo.Available(info) {
-		return fmt.Errorf("index analysis needs the hypopg extension: run CREATE EXTENSION hypopg (the server needs the postgresql-%d-hypopg package)", info.VersionNum/10000)
-	}
-	if !workload {
-		return nil
-	}
-	return info.RequireStatements("analyze_workload_indexes", 9) // the workload query filters on toplevel
-}
-
-// emptyWorkload is the text returned when no statement reaches the thresholds.
-func emptyWorkload() string {
-	return "No query in pg_stat_statements for this database has calls >= " + strconv.FormatInt(minCalls, 10) +
-		" and mean time >= " + strconv.FormatFloat(minMeanMs, 'f', -1, 64) + " ms."
-}
-
-// loadWorkload reads the frequent, slow statements of the current database, heaviest first.
-func loadWorkload(ctx context.Context, tx pgx.Tx) ([]*query, error) {
-	rows, err := tx.Query(ctx, workloadSQL, minCalls, minMeanMs)
-	if err != nil {
-		return nil, db.StatementsError("read pg_stat_statements", err)
-	}
-	defer rows.Close()
-	var qs []*query
-	for rows.Next() {
-		var id *int64
+// loadWorkload reads the frequent, slow statements of the current database, heaviest first. It leaves out, and counts,
+// the ones whose text is masked, which no planner can read.
+func loadWorkload(ctx context.Context, tx pgx.Tx) (qs []*query, masked int, err error) {
+	rows, _ := tx.Query(ctx, workloadSQL, minCalls, minMeanMs) // CollectRows returns its error
+	all, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*query, error) {
 		q := &query{}
-		var total float64
-		if err := rows.Scan(&id, &q.SQL, &q.Calls, &total, &q.MeanMs); err != nil {
-			return nil, fmt.Errorf("read pg_stat_statements: %w", err)
-		}
-		q.Weight = total
-		qs = append(qs, q)
+		return q, row.Scan(nil, &q.SQL, &q.Calls, &q.Weight, &q.MeanMs)
+	})
+	if err != nil {
+		return nil, 0, db.StatementsError("read pg_stat_statements", err)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, db.StatementsError("read pg_stat_statements", err)
-	}
-	return qs, nil
+	qs = slices.DeleteFunc(all, func(q *query) bool { return q.SQL == db.MaskedText })
+	return qs, len(all) - len(qs), nil
 }
 
-// withoutMasked sets aside the statements whose text is masked, which no planner can read, and counts them.
-func withoutMasked(qs []*query) (kept []*query, masked int) {
-	for _, q := range qs {
-		if q.SQL == db.MaskedText {
-			masked++
-			continue
-		}
-		kept = append(kept, q)
-	}
-	return kept, masked
-}
-
-// intake keeps the queries that are a single SELECT, labels them Q1, Q2, ... by input position and reports the
-// others. In restricted mode the safesql policy applies; in unrestricted mode only the statement kind does.
-func intake(cfg *config.Config, policy *safesql.Policy, qs []*query) (kept []*query, skipped []skip) {
+// intake numbers the queries and returns the ones that are a single SELECT which the policy and the gate let through.
+// The others get the reason why they are skipped.
+func (a *advisor) intake(ctx context.Context, tx pgx.Tx, qs []*query) (kept []*query, err error) {
 	for i, q := range qs {
-		q.Label = "Q" + strconv.Itoa(i+1)
+		q.n = i + 1
 		// pg_stat_statements writes a typed literal as `interval $1`: fix it before the check, so that the
 		// checked text is the text that EXPLAIN runs.
 		q.SQL = safesql.RewriteTypedParams(q.SQL)
-		refs, err := accept(cfg, policy, q.SQL)
-		if err != nil {
-			skipped = append(skipped, skip{q.Label, err.Error()})
-			continue
-		}
-		q.idx, q.refs = len(kept), refs
-		kept = append(kept, q)
-	}
-	return kept, skipped
-}
-
-var errNotSelect = errors.New("not a single SELECT")
-
-// accept returns the function calls the gate still has to settle, empty in unrestricted mode.
-func accept(cfg *config.Config, policy *safesql.Policy, sql string) ([]safesql.FuncRef, error) {
-	if cfg.AccessMode == config.Restricted {
-		st, err := safesql.Check(sql, policy)
-		if err != nil {
-			return nil, err
-		}
-		if st.Kind != safesql.Select {
-			return nil, errNotSelect
-		}
-		return st.Unresolved, nil
-	}
-	count, kind, err := safesql.Classify(sql)
-	if err != nil {
-		return nil, err
-	}
-	if count != 1 || kind != safesql.Select {
-		return nil, errNotSelect
-	}
-	return nil, nil
-}
-
-// gate sets aside the queries the gate refuses, in the transaction of the analysis. The tools only plan, so
-// only a SECURITY DEFINER call is refused: planning evaluates STABLE and IMMUTABLE calls. A failed catalog
-// query aborts the transaction, so it ends the analysis.
-func gate(ctx context.Context, tx pgx.Tx, qs []*query) (kept []*query, skipped []skip, err error) {
-	for _, q := range qs {
-		if err := safesql.Gate(ctx, tx, q.refs, false); err != nil {
-			var pe *pgconn.PgError
-			if errors.As(err, &pe) || ctx.Err() != nil {
-				return nil, nil, err
+		calls, err := a.check(q.SQL)
+		if err == nil {
+			// The tools only plan, so only a SECURITY DEFINER call is refused: planning evaluates STABLE and IMMUTABLE calls.
+			err = safesql.Gate(ctx, tx, calls, false)
+			// A failed catalog query aborts the transaction, so it ends the analysis.
+			if _, failed := errors.AsType[*pgconn.PgError](err); failed || err != nil && ctx.Err() != nil {
+				return nil, err
 			}
-			skipped = append(skipped, skip{q.Label, err.Error()})
+		}
+		if err != nil {
+			q.skipped = err
 			continue
+		}
+		if q.rels, err = safesql.Relations(q.SQL); err != nil {
+			return nil, fmt.Errorf("read relations of Q%d: %w", q.n, err)
 		}
 		kept = append(kept, q)
 	}
-	return kept, skipped, nil
+	return kept, nil
 }
 
-// reason is the short text for a failed statement: Postgres' message, or the error text.
-func reason(err error) string {
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) {
-		return pe.Message
+// check applies the safesql policy in restricted mode, and only the statement kind in unrestricted mode. It returns the
+// function calls the gate still has to settle.
+func (a *advisor) check(sql string) (calls []safesql.FuncRef, err error) {
+	var st safesql.Statement
+	count := 1 // or Check refuses the text
+	if a.cfg.AccessMode == config.Restricted {
+		st, err = safesql.Check(sql, a.policy)
+	} else {
+		count, st.Kind, err = safesql.Classify(sql)
 	}
-	return err.Error()
+	if err == nil && (count != 1 || st.Kind != safesql.Select) {
+		err = errors.New("not a single SELECT")
+	}
+	return st.Unresolved, err
 }
