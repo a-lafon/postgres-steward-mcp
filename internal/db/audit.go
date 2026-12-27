@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -122,11 +121,8 @@ const oldestTestedMajor = 14
 // CheckVersion returns an error when serverVersion, the server_version a connection reports ("13.14", "9.6.24",
 // "18beta1"), is older than oldestTestedMajor. A value it cannot read refuses nothing.
 func CheckVersion(serverVersion string) error {
-	digits := strings.IndexFunc(serverVersion, func(r rune) bool { return r < '0' || r > '9' })
-	if digits < 0 {
-		digits = len(serverVersion)
-	}
-	if major, err := strconv.Atoi(serverVersion[:digits]); err == nil && major < oldestTestedMajor {
+	var major int
+	if _, err := fmt.Sscanf(serverVersion, "%d", &major); err == nil && major < oldestTestedMajor {
 		number, _, _ := strings.Cut(serverVersion, " ") // without the packager's suffix, "(Debian 13.14-1.pgdg120+1)"
 		return fmt.Errorf("PostgreSQL %d or later is needed: this server is PostgreSQL %s", oldestTestedMajor, number)
 	}
@@ -143,77 +139,60 @@ func versionWarning(versionNum int) string {
 }
 
 // auditMemberships maps a privileged membership to the text of its warning.
-var auditMemberships = []struct{ role, text string }{
-	{"pg_read_all_data", "reads every table (pg_read_all_data)"},
-	{"pg_write_all_data", "writes to every table, those created later too (pg_write_all_data)"},
-	{"pg_maintain", "can run VACUUM, CLUSTER, REINDEX and LOCK TABLE on every table (pg_maintain)"},
-	{"pg_checkpoint", "can run CHECKPOINT (pg_checkpoint)"},
-	{"pg_create_subscription", "can create subscriptions (pg_create_subscription)"},
-	{"pg_read_server_files", "can read server files (pg_read_server_files)"},
-	{"pg_write_server_files", "can write server files (pg_write_server_files)"},
-	{"pg_execute_server_program", "can run server programs (pg_execute_server_program)"},
-	{"pg_signal_backend", "can cancel or terminate other sessions (pg_signal_backend)"},
-	{"rds_superuser", "has cloud admin rights (rds_superuser)"},
-	{"azure_pg_admin", "has cloud admin rights (azure_pg_admin)"},
+var auditMemberships = map[string]string{
+	"pg_read_all_data":          "reads every table",
+	"pg_write_all_data":         "writes to every table, those created later too",
+	"pg_maintain":               "can run VACUUM, CLUSTER, REINDEX and LOCK TABLE on every table",
+	"pg_checkpoint":             "can run CHECKPOINT",
+	"pg_create_subscription":    "can create subscriptions",
+	"pg_read_server_files":      "can read server files",
+	"pg_write_server_files":     "can write server files",
+	"pg_execute_server_program": "can run server programs",
+	"pg_signal_backend":         "can cancel or terminate other sessions",
+	"rds_superuser":             "has cloud admin rights",
+	"azure_pg_admin":            "has cloud admin rights",
 }
 
-// startAudit launches the role audit after a successful connection, unless it ran already, is running,
-// or the access mode is unrestricted. A failed audit logs its error once and goes back to idle so the next
-// connection runs it again.
+// startAudit launches the role audit after a successful connection, unless it ran already, is running (it calls
+// ReadOnly itself), or the access mode is unrestricted. A failed audit logs its error once, and the next connection runs
+// it again.
 func (d *DB) startAudit() {
-	if d.cfg.AccessMode == config.Unrestricted {
-		return
+	if d.cfg.AccessMode != config.Unrestricted && d.audited.CompareAndSwap(false, true) {
+		go d.runAudit()
 	}
-	d.mu.Lock()
-	if d.audit != auditIdle {
-		d.mu.Unlock()
-		return
-	}
-	d.audit = auditRunning
-	d.mu.Unlock()
-	go d.runAudit()
 }
 
 func (d *DB) runAudit() {
 	ctx, cancel := context.WithTimeout(context.Background(), auditTimeout)
 	defer cancel()
 	var lines []string
-	err := d.run(ctx, true, false, func(ctx context.Context, tx pgx.Tx) error {
+	err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		a, err := ReadAccess(ctx, tx)
 		if err != nil {
 			return err
 		}
-		warnings, _, err := AuditRole(ctx, tx)
 		lines = []string{a.String()}
 		if w := a.UncountedWarning(); w != "" {
 			lines = append(lines, w)
 		}
+		warnings, _, err := AuditRole(ctx, tx)
 		lines = append(lines, warnings...)
 		return err
 	})
-
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if err != nil {
-		// Logged once: an audit that always fails would otherwise repeat the line on every call. A pool closed
-		// under the audit is a shutdown, not a failure: it says so, or cancels the connection being opened while
-		// the audit's own context is still live.
-		closed := errors.Is(err, puddle.ErrClosedPool) || errors.Is(err, context.Canceled) && ctx.Err() == nil
-		if !d.auditFailed && !closed {
-			d.auditFailed = true
-			log.Printf("WARNING: role audit failed: %v", err)
-		}
-		d.audit = auditIdle
+	if err == nil {
+		log.Print(strings.Join(lines, "\n"))
 		return
 	}
-	for _, l := range lines {
-		log.Print(l)
+	// A pool closed under the audit is a shutdown, not a failure: it says so, or cancels the connection being opened
+	// while the audit's own context is still live.
+	if !errors.Is(err, puddle.ErrClosedPool) && (!errors.Is(err, context.Canceled) || ctx.Err() != nil) {
+		// Logged once: an audit that always fails would otherwise repeat the line on every call.
+		d.auditFailed.Do(func() { log.Printf("WARNING: role audit failed: %v", err) })
 	}
-	d.audit = auditComplete
-	close(d.auditDone)
+	d.audited.Store(false)
 }
 
-// Access is what the role reads of the user tables and views of the database.
+// Access is what the role reads of the user tables and views of the database: the columns of readAccessSQL.
 type Access struct {
 	Role            string
 	Readable, Total int64
@@ -246,16 +225,13 @@ func (a Access) UncountedWarning() string {
 
 // ReadAccess counts the user tables and views the role of tx may read.
 func ReadAccess(ctx context.Context, tx pgx.Tx) (Access, error) {
-	var a Access
-	err := tx.QueryRow(ctx, readAccessSQL).Scan(&a.Role, &a.Readable, &a.Total, &a.Names, &a.ReadsAll, &a.Uncounted, &a.UncountedNames)
-	return a, err
+	rows, _ := tx.Query(ctx, readAccessSQL) // rows holds the error
+	return pgx.CollectExactlyOneRow(rows, pgx.RowToStructByPos[Access])
 }
 
 // names joins the first 5 of list, with an ellipsis when total is larger.
 func names(list []string, total int64) string {
-	if len(list) > 5 {
-		list = list[:5]
-	}
+	list = list[:min(len(list), 5)]
 	s := strings.Join(list, ", ")
 	if total > int64(len(list)) {
 		s += ", …"
@@ -281,37 +257,26 @@ func AuditRole(ctx context.Context, tx pgx.Tx) (warnings []string, writes bool, 
 	if w := versionWarning(versionNum); w != "" {
 		warnings = append(warnings, w)
 	}
-	prefix := "WARNING: role " + name + ": "
-	if super {
-		warnings = append(warnings, prefix+"is a superuser; use a dedicated read-only role")
-	}
-	if bypass {
-		warnings = append(warnings, prefix+"bypasses row-level security")
-	}
-	for _, r := range roles {
-		if i := slices.IndexFunc(auditMemberships, func(m struct{ role, text string }) bool { return m.role == r }); i >= 0 {
-			warnings = append(warnings, prefix+auditMemberships[i].text)
+	warn := func(on bool, format string, args ...any) {
+		if on {
+			warnings = append(warnings, "WARNING: role "+name+": "+fmt.Sprintf(format, args...))
 		}
 	}
-	if owns {
-		warnings = append(warnings, prefix+"owns tables; prefer a role with SELECT only")
+	warn(super, "is a superuser; use a dedicated read-only role")
+	warn(bypass, "bypasses row-level security")
+	for _, r := range roles {
+		text, privileged := auditMemberships[r]
+		warn(privileged, "%s (%s)", text, r)
 	}
-	if writableCount > 0 {
-		warnings = append(warnings, fmt.Sprintf("%scan write to %d table(s) or view(s), with its own rights or those of a role it is a member of: %s; restricted mode refuses writes, but only a role with SELECT only holds for every client",
-			prefix, writableCount, names(writable, writableCount)))
-	}
-	if pubWritableCount > 0 {
-		warnings = append(warnings, fmt.Sprintf("%scan write to %d table(s) or view(s) through a grant to PUBLIC, which every role holds: %s; restricted mode refuses writes, but only a role with SELECT only holds for every client",
-			prefix, pubWritableCount, names(pubWritable, pubWritableCount)))
-	}
-	if pubCount > 0 {
-		warnings = append(warnings, fmt.Sprintf("%s%d table(s) or view(s) readable by every role through a grant to PUBLIC: %s",
-			prefix, pubCount, names(pub, pubCount)))
-	}
-	if secdefCount > 0 {
-		warnings = append(warnings, fmt.Sprintf("%scan execute %d SECURITY DEFINER function(s), which run with their owner's rights (PostgreSQL grants EXECUTE to PUBLIC by default): %s",
-			prefix, secdefCount, names(secdef, secdefCount)))
-	}
+	warn(owns, "owns tables; prefer a role with SELECT only")
+	const refused = "; restricted mode refuses writes, but only a role with SELECT only holds for every client"
+	warn(writableCount > 0, "can write to %d table(s) or view(s), with its own rights or those of a role it is a member of: %s"+refused,
+		writableCount, names(writable, writableCount))
+	warn(pubWritableCount > 0, "can write to %d table(s) or view(s) through a grant to PUBLIC, which every role holds: %s"+refused,
+		pubWritableCount, names(pubWritable, pubWritableCount))
+	warn(pubCount > 0, "%d table(s) or view(s) readable by every role through a grant to PUBLIC: %s", pubCount, names(pub, pubCount))
+	warn(secdefCount > 0, "can execute %d SECURITY DEFINER function(s), which run with their owner's rights (PostgreSQL grants EXECUTE to PUBLIC by default): %s",
+		secdefCount, names(secdef, secdefCount))
 	// A superuser and a member of pg_write_all_data write to tables that do not exist yet: the count alone misses them.
 	return warnings, writableCount > 0 || pubWritableCount > 0 || super || slices.Contains(roles, "pg_write_all_data"), nil
 }

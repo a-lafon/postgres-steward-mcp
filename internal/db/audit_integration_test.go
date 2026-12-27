@@ -14,14 +14,10 @@ import (
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
-// waitAudit waits until the role audit of d is in state: auditComplete, or auditIdle after a failure.
-func waitAudit(t *testing.T, d *DB, state auditState) {
+// waitAudit waits until logs has the lines of a role audit, which are written at once.
+func waitAudit(t *testing.T, logs *test.Buffer) {
 	t.Helper()
-	test.Eventually(t, "the role audit", func() bool {
-		d.mu.Lock()
-		defer d.mu.Unlock()
-		return d.audit == state
-	})
+	test.Eventually(t, "the role audit", func() bool { return strings.Contains(logs.String(), " tables and views") })
 }
 
 // audit returns what the server logs of the role of dsn over several calls, then what setup and --require-observer ask:
@@ -38,9 +34,8 @@ func audit(t *testing.T, dsn string) string {
 		_, writes, err = AuditRole(ctx, tx)
 		return err
 	}))
-	waitAudit(t, d, auditComplete)
+	waitAudit(t, logs)
 	read[int](t, d, "SELECT 1") // it starts no second audit
-	waitAudit(t, d, auditComplete)
 	return fmt.Sprintf("%swrites %t, reads all %t", logs, writes, a.ReadsAll)
 }
 
@@ -154,7 +149,7 @@ func TestUnrestrictedModeRunsNoAudit(t *testing.T) {
 	logs := test.Log(t)
 	d := open(t, noAudit, testpg.Admin(t))
 	read[int](t, d, "SELECT 1")
-	test.Equal(t, d.audit, auditIdle)
+	test.Equal(t, d.audited.Load(), false)
 	test.Equal(t, logs.String(), "")
 }
 
@@ -169,7 +164,7 @@ func TestRoleAuditRunsAgainAfterFailure(t *testing.T) {
 	test.NoErr(t, d.ReadOnly(context.Background(), func(context.Context, pgx.Tx) error {
 		for range 2 {
 			d.startAudit()
-			waitAudit(t, d, auditIdle)
+			test.Eventually(t, "the audit to fail", func() bool { return !d.audited.Load() })
 		}
 		return nil
 	}))
@@ -178,6 +173,6 @@ func TestRoleAuditRunsAgainAfterFailure(t *testing.T) {
 
 	testpg.Exec(t, a, "ALTER ROLE audit_it CONNECTION LIMIT -1")
 	read[int](t, d, "SELECT 1")
-	waitAudit(t, d, auditComplete)
+	waitAudit(t, logs)
 	test.Match(t, logs.String(), `\nrole audit_it: reads \d+ of \d+ tables and views`)
 }

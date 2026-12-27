@@ -3,6 +3,7 @@
 package db
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -11,9 +12,12 @@ import (
 	"math"
 	"net"
 	"os/user"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -59,17 +63,14 @@ func ApplicationName(params map[string]string) string {
 	if who == "" {
 		return serverName
 	}
-	who = strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '_' || r == '-' {
-			return r
-		}
-		return '_'
-	}, who)
-	return (serverName + "/" + who)[:min(len(serverName)+1+len(who), 63)]
+	name := serverName + "/" + unsafeInName.ReplaceAllString(who, "_")
+	return name[:min(len(name), 63)]
 }
 
+var unsafeInName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
+
 // settingsSQL returns the statement that sets the session values for the current transaction only, so they hold
-// behind any pooler, for the application name app, and the search_path of the connection URI when withSearchPath.
+// behind any pooler, for the application name app and the search_path of the connection URI, if any, and its arguments.
 // application_name is set again: behind PgBouncer, the DISCARD ALL of afterRelease resets it to the value the
 // server connection started with, and PgBouncer keeps that value for the client. It is a literal on the first
 // line, not a parameter, so that a server that logs statements shows it on the log line that opens each transaction.
@@ -83,8 +84,10 @@ func ApplicationName(params map[string]string) string {
 // GB18030 the server reads a byte of a UTF-8 character and the \ after it as one character.
 // $2 is the search_path; it is set per transaction, because PgBouncer before 1.21 refuses a search_path in the
 // startup packet.
-func settingsSQL(app string, withSearchPath bool) string {
-	sql := `SELECT set_config('application_name', '` + app + `', true),
+func settingsSQL(app, searchPath string, timeout time.Duration) (sql string, args []any) {
+	ms := max(1, int64(math.Ceil(float64(timeout)/float64(time.Millisecond))))
+	args = []any{strconv.FormatInt(ms, 10)}
+	sql = `SELECT set_config('application_name', '` + app + `', true),
   set_config('statement_timeout', least(nullif(r.st, 0), $1::bigint)::text, true),
   set_config('lock_timeout', least(nullif(r.lt, 0), 10000)::text, true),
   set_config('idle_in_transaction_session_timeout', least(nullif(r.it, 0), 60000)::text, true),
@@ -94,16 +97,18 @@ func settingsSQL(app string, withSearchPath bool) string {
   set_config('bytea_output', 'hex', true),
   set_config('standard_conforming_strings', 'on', true),
   set_config('client_encoding', 'UTF8', true)`
-	if withSearchPath {
+	if searchPath != "" {
+		args = append(args, searchPath)
 		sql += `,
   set_config('search_path', $2, true)`
 	}
 	// One scan of pg_settings: it builds every setting, so one per timeout cost three times as much.
-	return sql + `
+	sql += `
 FROM (SELECT max(reset_val::bigint) FILTER (WHERE name = 'statement_timeout') AS st,
     max(reset_val::bigint) FILTER (WHERE name = 'lock_timeout') AS lt,
     max(reset_val::bigint) FILTER (WHERE name = 'idle_in_transaction_session_timeout') AS it
   FROM pg_settings WHERE name IN ('statement_timeout', 'lock_timeout', 'idle_in_transaction_session_timeout')) AS r`
+	return sql, args
 }
 
 // ConnectError reports a failure to obtain a connection to the database.
@@ -144,35 +149,44 @@ type DB struct {
 	cfg  *config.Config
 	// searchPath is what the connection URI asked for, empty when it asked for nothing.
 	searchPath string
-	// settings is settingsSQL for the application name of this server and its search_path.
-	settings string
+	// settings is settingsSQL for the application name of this server, its search_path and its timeout.
+	settings     string
+	settingsArgs []any
 
-	mu          sync.Mutex
-	info        *Info
-	infoRead    time.Time
-	hypopg      bool // last catalog answer of hasHypopg, for the calls that never read Info
-	hypopgRead  time.Time
-	vectors     map[uint32]bool // last answer of VectorTypes
-	vectorsRead time.Time
-	audit       auditState
-	auditFailed bool          // a failure of the role audit was logged; later ones stay silent
-	auditDone   chan struct{} // closed once the role audit has completed
+	info cached[Info]
+	// hypopg says whether it is installed. It is not read from info, which execute_sql never asks for: each release of a
+	// connection would then cost one more round trip.
+	hypopg  cached[bool]
+	vectors cached[map[uint32]bool] // the answer of VectorTypes
+
+	audited     atomic.Bool // the role audit has started, and has not failed
+	auditFailed sync.Once   // logs the first failure of the role audit; later ones stay silent
 }
 
-type auditState int
+// cached is an answer of the server, reused for infoTTL. The caller that finds it stale reads it again.
+type cached[T any] struct {
+	mu   sync.Mutex
+	v    T
+	read time.Time
+}
 
-const (
-	auditIdle auditState = iota
-	auditRunning
-	auditComplete
-)
+func (c *cached[T]) get() (v T, fresh bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.v, time.Since(c.read) < infoTTL
+}
 
-// poolConfig builds the pool configuration for cfg. It returns the search_path the connection URI
-// asked for, if any, which begin applies per transaction.
-func poolConfig(cfg *config.Config) (*pgxpool.Config, string, error) {
+func (c *cached[T]) set(v T) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.v, c.read = v, time.Now()
+}
+
+// New builds the pool. It opens no connection: the first one is opened by the first call.
+func New(cfg *config.Config) (*DB, error) {
 	pc, err := pgxpool.ParseConfig(cfg.DSN)
 	if err != nil {
-		return nil, "", fmt.Errorf("parse database URI: %w", err)
+		return nil, fmt.Errorf("parse database URI: %w", err)
 	}
 	pc.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
 	pc.ConnConfig.MaxProtocolMessageBodyLen = MaxRowBytes
@@ -186,44 +200,28 @@ func poolConfig(cfg *config.Config) (*pgxpool.Config, string, error) {
 		switch {
 		case k == "search_path" || k == "application_name":
 		case strings.HasPrefix(k, "ssl"):
-			return nil, "", fmt.Errorf("database URI: %q is not a connection option; the TLS options are sslmode, sslrootcert, sslcert, sslkey and sslpassword, and a misspelled one would leave the server's certificate unchecked", k)
+			return nil, fmt.Errorf("database URI: %q is not a connection option; the TLS options are sslmode, sslrootcert, sslcert, sslkey and sslpassword, and a misspelled one would leave the server's certificate unchecked", k)
 		default:
 			log.Printf("database URI: %q is ignored: a server setting cannot travel in the connection, because a transaction pooler refuses it there", k)
 		}
 	}
 	pc.ConnConfig.RuntimeParams = map[string]string{"application_name": ApplicationName(pc.ConnConfig.RuntimeParams)}
-	if pc.ConnConfig.ConnectTimeout == 0 {
-		pc.ConnConfig.ConnectTimeout = connectTimeout
-	}
+	pc.ConnConfig.ConnectTimeout = cmp.Or(pc.ConnConfig.ConnectTimeout, connectTimeout)
 	// Set after parsing so that pool_* DSN parameters cannot override them.
-	pc.MaxConns = MaxConns
-	pc.MinConns = 0
-	pc.MinIdleConns = 0
+	pc.MaxConns, pc.MinConns, pc.MinIdleConns = MaxConns, 0, 0
 	pc.MaxConnIdleTime = maxConnIdleTime
 	pc.HealthCheckPeriod = healthCheckPeriod
 	pc.PingTimeout = pingTimeout
 	if cfg.PasswordCommand != "" {
 		if err := usePasswordCommand(pc, cfg.DSN, cfg.PasswordCommand); err != nil {
-			return nil, "", err
+			return nil, err
 		}
 	}
-	return pc, searchPath, nil
-}
-
-// New builds the pool. It opens no connection: the first one is opened by the first call.
-func New(cfg *config.Config) (*DB, error) {
-	pc, searchPath, err := poolConfig(cfg)
-	if err != nil {
-		return nil, err
-	}
-	d := &DB{cfg: cfg, searchPath: searchPath, auditDone: make(chan struct{})}
-	d.settings = settingsSQL(pc.ConnConfig.RuntimeParams["application_name"], searchPath != "")
+	d := &DB{cfg: cfg, searchPath: searchPath}
+	d.settings, d.settingsArgs = settingsSQL(pc.ConnConfig.RuntimeParams["application_name"], searchPath, cfg.StatementTimeout)
 	pc.AfterRelease = d.afterRelease
 	d.pool, err = pgxpool.NewWithConfig(context.Background(), pc)
-	if err != nil {
-		return nil, fmt.Errorf("create pool: %w", err)
-	}
-	return d, nil
+	return d, err
 }
 
 // Close closes the pool, waiting for the connections in use to be released.
@@ -234,22 +232,27 @@ func (d *DB) Close() { d.pool.Close() }
 func (d *DB) afterRelease(conn *pgx.Conn) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 	defer cancel()
-	hypopg, err := d.hasHypopg(ctx, conn)
-	if err != nil {
+	hypopg, fresh := d.hypopg.get()
+	if !fresh {
+		// Stale: ask the catalog rather than keep resetting an extension that may be gone, which would fail every
+		// release and have the pool rebuild the connection on each call.
+		if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'hypopg')").Scan(&hypopg); err != nil {
+			return false
+		}
+		d.hypopg.set(hypopg)
+	}
+	if hypopg && d.resetHypopg(ctx, conn) != nil {
 		return false
 	}
-	if hypopg && !d.resetHypopg(ctx, conn) {
-		return false
-	}
-	_, err = conn.Exec(ctx, "DISCARD ALL")
+	_, err := conn.Exec(ctx, "DISCARD ALL")
 	return err == nil
 }
 
 // resetHypopg drops the hypothetical indexes of conn. It runs in its own transaction, because hypopg
 // may be reachable only through the URI's search_path, which only begin applies: a session-level setting
 // would stay behind on one server connection of a transaction pooler and reach another client.
-func (d *DB) resetHypopg(ctx context.Context, conn *pgx.Conn) bool {
-	err := pgx.BeginFunc(ctx, conn, func(t pgx.Tx) error {
+func (d *DB) resetHypopg(ctx context.Context, conn *pgx.Conn) error {
+	return pgx.BeginFunc(ctx, conn, func(t pgx.Tx) error {
 		if d.searchPath != "" {
 			if _, err := t.Exec(ctx, "SELECT set_config('search_path', $1, true)", d.searchPath); err != nil {
 				return err
@@ -258,34 +261,6 @@ func (d *DB) resetHypopg(ctx context.Context, conn *pgx.Conn) bool {
 		_, err := t.Exec(ctx, "SELECT hypopg_reset()")
 		return err
 	})
-	return err == nil
-}
-
-func (d *DB) hasHypopg(ctx context.Context, conn *pgx.Conn) (bool, error) {
-	d.mu.Lock()
-	info := d.info
-	fresh := time.Since(d.infoRead) < infoTTL
-	hypopg, hypopgFresh := d.hypopg, time.Since(d.hypopgRead) < infoTTL
-	d.mu.Unlock()
-	if info != nil && fresh {
-		_, ok := info.Extensions["hypopg"]
-		return ok, nil
-	}
-	// The catalog answer has its own cache: execute_sql never reads Info, so without it every release of a
-	// connection would ask again, which is one round trip on every call of the tool.
-	if hypopgFresh {
-		return hypopg, nil
-	}
-	// Stale: ask the catalog rather than keep resetting an extension that may be gone, which would fail
-	// every release and have the pool rebuild the connection on each call.
-	var ok bool
-	if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'hypopg')").Scan(&ok); err != nil {
-		return false, err
-	}
-	d.mu.Lock()
-	d.hypopg, d.hypopgRead = ok, time.Now()
-	d.mu.Unlock()
-	return ok, nil
 }
 
 // vectorTypesSQL finds the types of the pgvector extension whose text form is a bracketed list of numbers. An
@@ -298,28 +273,20 @@ WHERE e.extname = 'vector' AND t.typname IN ('vector', 'halfvec')`
 // VectorTypes returns the OIDs of pgvector's vector and halfvec types, empty without pgvector. A stale answer is
 // read again through t, the caller's transaction, so that a fresh one costs no transaction of its own.
 func (d *DB) VectorTypes(ctx context.Context, t pgx.Tx) (map[uint32]bool, error) {
-	d.mu.Lock()
-	cached, fresh := d.vectors, time.Since(d.vectorsRead) < infoTTL
-	d.mu.Unlock()
-	if cached != nil && fresh {
-		return cached, nil
+	if types, fresh := d.vectors.get(); fresh {
+		return types, nil
 	}
-	rows, err := t.Query(ctx, vectorTypesSQL)
-	if err != nil {
-		return nil, err
-	}
+	rows, _ := t.Query(ctx, vectorTypesSQL) // rows holds the error
 	oids, err := pgx.CollectRows(rows, pgx.RowTo[uint32])
 	if err != nil {
 		return nil, err
 	}
-	m := make(map[uint32]bool, len(oids))
-	for _, o := range oids {
-		m[o] = true
+	types := make(map[uint32]bool, len(oids))
+	for _, oid := range oids {
+		types[oid] = true
 	}
-	d.mu.Lock()
-	d.vectors, d.vectorsRead = m, time.Now()
-	d.mu.Unlock()
-	return m, nil
+	d.vectors.set(types)
+	return types, nil
 }
 
 // tx wraps pgx.Tx so that every statement travels on the extended protocol, which accepts a single statement.
@@ -328,44 +295,37 @@ type tx struct{ pgx.Tx }
 
 // Exec runs sql through Query, drains the rows and returns the command tag.
 func (t tx) Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
-	rows, err := t.Query(ctx, sql, args...)
-	if err != nil {
-		return pgconn.CommandTag{}, err
-	}
-	rows.Close() // drains the remaining rows, which fixes the command tag
+	rows, _ := t.Query(ctx, sql, args...) // rows holds the error
+	rows.Close()                          // drains the remaining rows, which fixes the command tag
 	return rows.CommandTag(), rows.Err()
 }
 
 // Begin opens a savepoint, wrapped the same way.
 func (t tx) Begin(ctx context.Context) (pgx.Tx, error) {
 	sp, err := t.Tx.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return tx{sp}, nil
+	return tx{sp}, err
 }
 
 // Select runs sql in t and reads every row into a T, a struct, by the position of its exported fields.
 func Select[T any](ctx context.Context, t pgx.Tx, sql string, args ...any) ([]T, error) {
-	rows, err := t.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
+	rows, _ := t.Query(ctx, sql, args...) // rows holds the error
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[T])
 }
 
+var readOnly = pgx.TxOptions{AccessMode: pgx.ReadOnly}
+
 // ReadOnly runs fn in a READ ONLY transaction that is always rolled back.
 func (d *DB) ReadOnly(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error {
-	return d.run(ctx, true, true, fn)
+	return d.run(ctx, readOnly, fn)
 }
 
 // ReadWrite runs fn in a transaction that is committed when fn succeeds and rolled back otherwise.
 // Tools call it only in unrestricted mode.
 func (d *DB) ReadWrite(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error {
-	return d.run(ctx, false, true, fn)
+	return d.run(ctx, pgx.TxOptions{}, fn)
 }
 
-func (d *DB) run(ctx context.Context, readOnly, audit bool, fn func(context.Context, pgx.Tx) error) error {
+func (d *DB) run(ctx context.Context, opts pgx.TxOptions, fn func(context.Context, pgx.Tx) error) error {
 	for attempt := 0; ; attempt++ {
 		c, err := d.pool.Acquire(ctx)
 		if err != nil {
@@ -379,10 +339,8 @@ func (d *DB) run(ctx context.Context, readOnly, audit bool, fn func(context.Cont
 			c.Release()
 			return err
 		}
-		if audit {
-			d.startAudit()
-		}
-		t, limit, err := d.begin(ctx, c, readOnly)
+		d.startAudit()
+		t, limit, err := d.begin(ctx, c, opts)
 		if err != nil {
 			// A connection pgx has closed under us (backend killed) counts as a connection error too.
 			dead := c.Conn().IsClosed() && ctx.Err() == nil
@@ -392,9 +350,8 @@ func (d *DB) run(ctx context.Context, readOnly, audit bool, fn func(context.Cont
 			}
 			return err
 		}
-		err = d.finish(ctx, c, t, readOnly, fn)
-		var pe *pgconn.PgError
-		if errors.As(err, &pe) && pe.Code == "57014" {
+		err = finish(ctx, c, t, opts != readOnly, fn)
+		if pe, ok := errors.AsType[*pgconn.PgError](err); ok && pe.Code == "57014" {
 			return &TimeoutError{Limit: limit, Err: err}
 		}
 		return err
@@ -417,48 +374,34 @@ func (e *TimeoutError) Unwrap() error { return e.Err }
 
 // begin opens the transaction and applies the session settings; nothing of the caller's function has run yet. It
 // returns the statement_timeout in force, which set_config returns.
-func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, readOnly bool) (tx, string, error) {
-	opts := pgx.TxOptions{}
-	if readOnly {
-		opts.AccessMode = pgx.ReadOnly
-	}
+func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, opts pgx.TxOptions) (tx, string, error) {
 	pt, err := c.BeginTx(ctx, opts)
 	if err != nil {
 		return tx{}, "", err
 	}
-	t := tx{pt}
-	ms := max(1, int64(math.Ceil(float64(d.cfg.StatementTimeout)/float64(time.Millisecond))))
-	args := []any{strconv.FormatInt(ms, 10)}
-	if d.searchPath != "" {
-		args = append(args, d.searchPath)
-	}
-	var limit string
-	rows, err := t.Query(ctx, d.settings, args...)
-	if err == nil {
-		var v []any
-		if rows.Next() {
-			v, err = rows.Values()
-		}
-		rows.Close()
-		if err == nil {
-			err = rows.Err()
-		}
-		if err == nil && len(v) > 1 {
-			limit, _ = v[1].(string) // the column of statement_timeout
-		}
-	}
+	rows, _ := pt.Query(ctx, d.settings, d.settingsArgs...) // rows holds the error
+	set, err := pgx.CollectExactlyOneRow(rows, pgx.CollectableRow.Values)
 	if err != nil {
 		_ = pt.Rollback(context.WithoutCancel(ctx))
 		return tx{}, "", err
 	}
-	return t, limit, nil
+	limit, _ := set[1].(string) // the column of statement_timeout
+	return tx{pt}, limit, nil
 }
 
-func (d *DB) finish(ctx context.Context, c *pgxpool.Conn, t tx, readOnly bool, fn func(context.Context, pgx.Tx) error) (err error) {
+// finish runs fn, ends the transaction and gives the connection back, also when fn panics. It commits only when write is
+// set and fn succeeded.
+func finish(ctx context.Context, c *pgxpool.Conn, t tx, write bool, fn func(context.Context, pgx.Tx) error) (err error) {
 	endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
-	var endErr error
+	commit := false
 	defer func() {
+		var endErr error
+		if !commit {
+			endErr = t.Rollback(endCtx)
+		} else if endErr = t.Commit(endCtx); endErr != nil {
+			err = fmt.Errorf("commit: %w", endErr)
+		}
 		// A transaction that cannot be ended leaves the connection unusable: close it.
 		if endErr != nil {
 			discard(endCtx, c)
@@ -466,22 +409,8 @@ func (d *DB) finish(ctx context.Context, c *pgxpool.Conn, t tx, readOnly bool, f
 		}
 		c.Release()
 	}()
-	defer func() {
-		if r := recover(); r != nil {
-			_ = t.Rollback(endCtx)
-			panic(r)
-		}
-	}()
-
 	err = fn(ctx, t)
-	if err == nil && !readOnly {
-		if cerr := t.Commit(endCtx); cerr != nil {
-			endErr = cerr
-			return fmt.Errorf("commit: %w", cerr)
-		}
-		return nil
-	}
-	endErr = t.Rollback(endCtx)
+	commit = write && err == nil
 	return err
 }
 
@@ -499,26 +428,17 @@ func retryable(ctx context.Context, err error) bool {
 
 // isConnError reports whether err is a connection error: SQLSTATE class 08, 57P01 to 57P03, or a network error.
 func isConnError(err error) bool {
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) {
-		c := pe.Code
-		return strings.HasPrefix(c, "08") || c == "57P01" || c == "57P02" || c == "57P03"
+	if pe, ok := errors.AsType[*pgconn.PgError](err); ok {
+		return strings.HasPrefix(pe.Code, "08") || slices.Contains([]string{"57P01", "57P02", "57P03"}, pe.Code)
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) {
-		return true
-	}
-	var ne net.Error
-	return errors.As(err, &ne) && !ne.Timeout()
+	ne, ok := errors.AsType[net.Error](err)
+	return ok && !ne.Timeout() || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed)
 }
 
 // Info returns the server version and installed extensions, fetched on first use and cached on success.
 func (d *DB) Info(ctx context.Context) (Info, error) {
-	d.mu.Lock()
-	cached := d.info
-	fresh := time.Since(d.infoRead) < infoTTL
-	d.mu.Unlock()
-	if cached != nil && fresh {
-		return *cached, nil
+	if info, fresh := d.info.get(); fresh {
+		return info, nil
 	}
 	info := Info{Extensions: map[string]string{}}
 	err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
@@ -526,31 +446,21 @@ func (d *DB) Info(ctx context.Context) (Info, error) {
 		if err := tx.QueryRow(ctx, "SELECT current_setting('server_version_num')").Scan(&v); err != nil {
 			return err
 		}
-		n, err := strconv.Atoi(v)
-		if err != nil {
+		var err error
+		if info.VersionNum, err = strconv.Atoi(v); err != nil {
 			return fmt.Errorf("parse server_version_num %q: %w", v, err)
 		}
-		info.VersionNum = n
-		rows, err := tx.Query(ctx, "SELECT extname, extversion FROM pg_extension")
-		if err != nil {
-			return err
+		extensions, err := Select[struct{ Name, Version string }](ctx, tx, "SELECT extname, extversion FROM pg_extension")
+		for _, e := range extensions {
+			info.Extensions[e.Name] = e.Version
 		}
-		defer rows.Close()
-		for rows.Next() {
-			var name, version string
-			if err := rows.Scan(&name, &version); err != nil {
-				return err
-			}
-			info.Extensions[name] = version
-		}
-		return rows.Err()
+		return err
 	})
 	if err != nil {
 		return Info{}, fmt.Errorf("load server info: %w", err)
 	}
-	d.mu.Lock()
-	d.info = &info
-	d.infoRead = time.Now()
-	d.mu.Unlock()
+	d.info.set(info)
+	_, hypopg := info.Extensions["hypopg"]
+	d.hypopg.set(hypopg)
 	return info, nil
 }

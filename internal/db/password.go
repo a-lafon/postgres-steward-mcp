@@ -30,9 +30,8 @@ func usePasswordCommand(pc *pgxpool.Config, dsn, command string) error {
 		return errors.New("--password-command: the connection must require TLS, or the password could travel in clear: " +
 			"add sslmode=verify-full to the database URI, with sslrootcert for the certificate of the provider")
 	}
-	pc.BeforeConnect = func(ctx context.Context, cc *pgx.ConnConfig) error {
-		password, err := runPasswordCommand(ctx, command)
-		cc.Password = password
+	pc.BeforeConnect = func(ctx context.Context, cc *pgx.ConnConfig) (err error) {
+		cc.Password, err = runPasswordCommand(ctx, command)
 		return err
 	}
 	return nil
