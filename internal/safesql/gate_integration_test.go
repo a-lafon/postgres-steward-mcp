@@ -175,6 +175,16 @@ func TestGate(t *testing.T) {
 				t.Fatalf("let through, want an error naming %q", tt.wantErr)
 			case tt.wantErr != "" && !strings.Contains(err.Error(), tt.wantErr):
 				t.Fatalf("error %q, want one containing %q", err, tt.wantErr)
+			case tt.wantErr != "":
+				rule := "function:"
+				if strings.Contains(tt.wantErr, "SECURITY DEFINER") {
+					rule = "security-definer:"
+				} else if strings.Contains(tt.wantErr, "VOLATILE") {
+					rule = "volatile:"
+				}
+				if r, ok := err.(Refusal); !ok || !strings.HasPrefix(r.Rule(), rule) || !strings.Contains(tt.sql, strings.TrimPrefix(r.Rule(), rule)) {
+					t.Errorf("%v is not a refusal by a rule %s<name in the statement>", err, rule)
+				}
 			}
 		})
 	}

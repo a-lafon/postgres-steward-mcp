@@ -32,7 +32,7 @@ var (
 )
 
 const toolDescription = `Analyzes database health. health_type is one check, a comma-separated list of them, or all (the default):
-- index - invalid, duplicate, bloated and rarely used indexes
+- index - invalid, duplicate, bloated (btree, 100 MB wasted or more) and rarely used indexes
 - connection - connection count and utilization
 - vacuum - transaction id wraparound and dead rows
 - sequence - sequences near their maximum value

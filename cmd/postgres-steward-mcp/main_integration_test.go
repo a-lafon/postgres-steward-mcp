@@ -310,6 +310,34 @@ func TestSIGTERMWhileIdle(t *testing.T) {
 	}
 }
 
+// A refused statement never reaches PostgreSQL, so the call log is the only trace of it: it names the rule, whether
+// the text of the statement or the catalog decided, and not the statement.
+func TestRefusalInCallLog(t *testing.T) {
+	testpg.SecurityDefiner(t)
+	p := start(t, testpg.RO(t))
+	p.initialize()
+	for _, tt := range []struct{ tool, sql, rule string }{
+		{"execute_sql", "DROP TABLE secret_table", "statement:DROP"},
+		{"execute_sql", "SELECT pg_read_file('secret_file')", "function:pg_read_file"},
+		{"execute_sql", "SELECT secdef_it.peek_stable()", "security-definer:secdef_it.peek_stable"},
+		{"explain_query", "SELECT secdef_it.peek_stable()", "security-definer:secdef_it.peek_stable"},
+		{"explain_query", "SELECT query FROM pg_stat_activity", "activity:pg_stat_activity"},
+	} {
+		if isErr, text := p.callTool(tt.tool, map[string]any{"sql": tt.sql}); !isErr {
+			t.Errorf("%s %s: accepted: %s", tt.tool, tt.sql, text)
+		}
+		line := regexp.MustCompile(`(?m)^call tool=` + tt.tool + ` ms=\d+ status=refused rule=` + regexp.QuoteMeta(tt.rule) + `$`)
+		if got := p.waitStderr("rule=" + tt.rule + "\n"); !line.MatchString(got) {
+			t.Errorf("%s %s: no line for the rule %s in %q", tt.tool, tt.sql, tt.rule, got)
+		}
+	}
+	// PostgreSQL refuses this one: it keeps its SQLSTATE.
+	p.callTool("execute_sql", map[string]any{"sql": "SELECT v FROM secdef_it.secret"})
+	if got := p.waitStderr("sqlstate=42501"); !strings.Contains(got, "status=error sqlstate=42501\n") || strings.Contains(got, "secret") {
+		t.Errorf("stderr = %q", got)
+	}
+}
+
 func TestStdinClosed(t *testing.T) {
 	p := start(t, testpg.RO(t))
 	p.initialize()
