@@ -3,312 +3,199 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
+
+// unreachable is a database that nothing serves.
+const unreachable = "postgres://pgdba_ro:pgdba@127.0.0.1:1/pgdba?sslmode=disable"
 
 var binary string
 
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "pgdba-bin-")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		panic(err)
 	}
+	defer func() { _ = os.RemoveAll(dir) }()
 	binary = filepath.Join(dir, "postgres-steward-mcp")
 	if out, err := exec.Command("go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
-		fmt.Fprintf(os.Stderr, "build: %v\n%s", err, out)
-		_ = os.RemoveAll(dir)
-		os.Exit(1)
+		panic(fmt.Sprintf("build: %v\n%s", err, out))
 	}
-	code := m.Run()
-	_ = os.RemoveAll(dir)
-	os.Exit(code)
+	m.Run()
 }
 
-// syncBuf is a bytes.Buffer safe for the exec package's copying goroutine.
-type syncBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+// command is the binary with args and no DATABASE_URI, killed after one minute or when the test ends.
+func command(t *testing.T, args ...string) *exec.Cmd {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Env = append(os.Environ(), "DATABASE_URI=")
+	return cmd
 }
 
-func (b *syncBuf) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
+// result is how a run of the binary ended, and what it wrote.
+type result struct {
+	code           int
+	stdout, stderr string
 }
 
-func (b *syncBuf) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
+// finish runs the binary until it ends by itself.
+func finish(t *testing.T, args ...string) result {
+	cmd := command(t, args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	_ = cmd.Run()
+	return result{cmd.ProcessState.ExitCode(), stdout.String(), stderr.String()}
 }
 
-// proc is the built binary speaking raw JSON-RPC over its stdio.
+// proc is the binary behind an MCP client, over stdio: a line of stdout that is not a message of the protocol ends the
+// session.
 type proc struct {
-	t      *testing.T
+	*testmcp.Client
 	cmd    *exec.Cmd
-	in     io.WriteCloser
-	lines  chan string
-	stderr *syncBuf
-	stdout []string // every line read, in order
-	nextID int
-	done   chan struct{} // closed when the process has exited
-	exit   error
+	stderr *test.Buffer
 }
 
 func start(t *testing.T, args ...string) *proc {
 	t.Helper()
-	p := &proc{t: t, cmd: exec.Command(binary, args...), stderr: &syncBuf{}, lines: make(chan string, 64), done: make(chan struct{})}
+	p := &proc{cmd: command(t, args...), stderr: &test.Buffer{}}
 	p.cmd.Stderr = p.stderr
-	var err error
-	if p.in, err = p.cmd.StdinPipe(); err != nil {
-		t.Fatal(err)
-	}
-	out, err := p.cmd.StdoutPipe()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(context.Background(),
+		&mcp.CommandTransport{Command: p.cmd}, &mcp.ClientSessionOptions{ProtocolVersion: "2025-06-18"})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("%v; stderr: %s", err, p.stderr)
 	}
-	if err := p.cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		sc := bufio.NewScanner(out)
-		sc.Buffer(make([]byte, 1<<20), 1<<20)
-		for sc.Scan() {
-			p.lines <- sc.Text()
-		}
-		close(p.lines)
-	}()
-	go func() { p.exit = p.cmd.Wait(); close(p.done) }()
-	t.Cleanup(func() {
-		_ = p.cmd.Process.Kill()
-		select {
-		case <-p.done:
-		case <-time.After(2 * time.Second):
-		}
-	})
+	p.Client = &testmcp.Client{Session: cs}
+	t.Cleanup(func() { p.stop(t) })
 	return p
 }
 
-// waitStderr returns stderr once it contains want, or what it holds after 5s. exec.Cmd copies stderr in its own
-// goroutine, so a line the server wrote before its first response can still be in flight when that response arrives.
-func (p *proc) waitStderr(want string) string {
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		s := p.stderr.String()
-		if strings.Contains(s, want) || time.Now().After(deadline) {
-			return s
-		}
-		time.Sleep(10 * time.Millisecond)
+// stop closes stdin, on which the server must exit with status 0, and returns all it wrote on stderr.
+func (p *proc) stop(t *testing.T) string {
+	t.Helper()
+	test.NoErr(t, p.Session.Close())
+	return p.stderr.String()
+}
+
+// logs waits for line on stderr: the audit of the role runs beside the calls.
+func (p *proc) logs(t *testing.T, line string) {
+	t.Helper()
+	test.Eventually(t, line, func() bool { return strings.Contains(p.stderr.String(), line) })
+}
+
+// The runs that end before serving.
+func TestExitStatus(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		want result
+	}{
+		{[]string{"--version"}, result{0, "postgres-steward-mcp dev\n", ""}},
+		{nil, result{2, "", "error: no database URI: pass it as an argument or set DATABASE_URI\n"}},
+		{[]string{"--tools=schema,foo", "postgres://u@h/db"}, result{2, "",
+			"error: --tools: unknown group \"foo\" (valid: schema, query, explain, stats, health, index, locks, all)\n"}},
+		{[]string{"--transport=streamable-http", "--host=0.0.0.0", "postgres://u@h/db"}, result{2, "",
+			"error: --host 0.0.0.0: binding a non-loopback address requires --allow-remote\n"}},
+		{[]string{"--password-command=echo x", "postgres://u@h/db"}, result{2, "",
+			"error: --password-command: the connection must require TLS, or the password could travel in clear: add sslmode=verify-full " +
+				"to the database URI, with sslrootcert for the certificate of the provider\n"}},
+	} {
+		test.Equal(t, finish(t, tt.args...), tt.want, tt.args)
 	}
 }
 
-func (p *proc) send(msg map[string]any) {
-	p.t.Helper()
-	msg["jsonrpc"] = "2.0"
-	b, _ := json.Marshal(msg)
-	if _, err := fmt.Fprintf(p.in, "%s\n", b); err != nil {
-		p.t.Fatal(err)
-	}
-}
-
-// request sends a request and returns the response with the same id.
-func (p *proc) request(method string, params any) map[string]any {
-	p.t.Helper()
-	p.nextID++
-	id := p.nextID
-	p.send(map[string]any{"id": id, "method": method, "params": params})
-	for {
-		select {
-		case line, ok := <-p.lines:
-			if !ok {
-				p.t.Fatalf("stdout closed while waiting for %s; stderr: %s", method, p.stderr.String())
-			}
-			p.stdout = append(p.stdout, line)
-			var m map[string]any
-			if err := json.Unmarshal([]byte(line), &m); err != nil {
-				p.t.Fatalf("stdout line is not JSON: %q", line)
-			}
-			if m["id"] == float64(id) {
-				return m
-			}
-		case <-time.After(15 * time.Second):
-			p.t.Fatalf("no response to %s; stderr: %s", method, p.stderr.String())
-		}
-	}
-}
-
-func (p *proc) initialize() map[string]any {
-	p.t.Helper()
-	res := p.request("initialize", map[string]any{
-		"protocolVersion": "2025-06-18", "capabilities": map[string]any{},
-		"clientInfo": map[string]any{"name": "test", "version": "1"},
+// The server ends with status 0 when its client closes stdin, and on SIGTERM while idle, over stdio and HTTP.
+func TestStops(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	test.NoErr(t, err)
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	test.NoErr(t, ln.Close())
+	overHTTP, stderr := command(t, "--transport=streamable-http", "--port="+port, testpg.RO(t)), &test.Buffer{}
+	overHTTP.Stderr = stderr
+	test.NoErr(t, overHTTP.Start())
+	test.Eventually(t, "the HTTP server", func() bool {
+		return strings.Contains(stderr.String(), "listening on http://127.0.0.1:"+port+"/mcp\n")
 	})
-	p.send(map[string]any{"method": "notifications/initialized"})
-	return res
-}
+	closed, killed := start(t, testpg.RO(t)), start(t, testpg.RO(t))
 
-// callTool returns isError and the text of the single content block.
-func (p *proc) callTool(name string, args map[string]any) (bool, string) {
-	p.t.Helper()
-	params := map[string]any{"name": name}
-	if args != nil {
-		params["arguments"] = args
-	}
-	res := p.request("tools/call", params)
-	result, ok := res["result"].(map[string]any)
-	if !ok {
-		p.t.Fatalf("tools/call %s: no result in %v", name, res)
-	}
-	content := result["content"].([]any)
-	if len(content) != 1 {
-		p.t.Fatalf("content has %d items, want 1", len(content))
-	}
-	isErr, _ := result["isError"].(bool)
-	return isErr, content[0].(map[string]any)["text"].(string)
-}
-
-func (p *proc) wait(timeout time.Duration) (int, bool) {
-	select {
-	case <-p.done:
-		if p.exit == nil {
-			return 0, true
+	for name, stop := range map[string]func() error{
+		"stdin closed":       closed.Session.Close,
+		"SIGTERM over stdio": func() error { _ = killed.cmd.Process.Signal(syscall.SIGTERM); return killed.Session.Wait() },
+		"SIGTERM over HTTP":  func() error { _ = overHTTP.Process.Signal(syscall.SIGTERM); return overHTTP.Wait() },
+	} {
+		begin := time.Now()
+		if err := stop(); err != nil || time.Since(begin) > 2*time.Second {
+			t.Errorf("%s: %v after %v, want status 0 within 2 s", name, err, time.Since(begin))
 		}
-		if ee, ok := p.exit.(*exec.ExitError); ok {
-			return ee.ExitCode(), true
-		}
-		return -1, true
-	case <-time.After(timeout):
-		return 0, false
 	}
 }
 
 func TestDatabaseDownAtStartup(t *testing.T) {
-	p := start(t, "postgres://pgdba_ro:pgdba@127.0.0.1:1/pgdba?sslmode=disable")
-	if res := p.initialize(); res["error"] != nil {
-		t.Fatalf("initialize: %v", res)
-	}
-	if res := p.request("tools/list", map[string]any{}); res["error"] != nil {
-		t.Fatalf("tools/list: %v", res)
-	}
-	isErr, text := p.callTool("list_schemas", nil)
-	if !isErr || !strings.HasPrefix(text, "ERROR: cannot connect to the database:") {
-		t.Errorf("call = %v %q", isErr, text)
-	}
+	p := start(t, unreachable)
+	p.Tools(t)
+	test.Match(t, p.Fails(t, "list_schemas", nil), `\AERROR: cannot connect to the database: `)
 }
 
-func TestPasswordNeverLogged(t *testing.T) {
-	const pw = "wrongpw-xyz-123"
-	base := testpg.RO(t)
-	pc := config.Config{DSN: base}
-	target := strings.TrimPrefix(pc.Redacted(), "pgdba_ro@") // host:port/db
-	dsn := fmt.Sprintf("postgres://pgdba_ro:%s@%s?sslmode=disable", pw, target)
-	p := start(t, dsn)
-	p.initialize()
-	isErr, text := p.callTool("list_schemas", nil)
-	if !isErr || !strings.HasPrefix(text, "ERROR: cannot connect to the database:") {
-		t.Errorf("wrong password call = %v %q", isErr, text)
-	}
-	stderr := p.waitStderr("target pgdba_ro@" + target + ",")
-	if strings.Contains(text, pw) || strings.Contains(stderr, pw) {
-		t.Errorf("password found in the tool text or stderr: %q / %q", text, stderr)
-	}
-	if !strings.Contains(stderr, "target pgdba_ro@"+target+",") {
-		t.Errorf("stderr = %q", stderr)
-	}
+func TestListSchemasEndToEnd(t *testing.T) {
+	p := start(t, testpg.RO(t))
+	test.Equal(t, p.Session.InitializeResult().ServerInfo.Name, "postgres-steward-mcp")
+	test.Match(t, p.OK(t, "list_schemas", nil),
+		`\A-- 1 schema not readable by pgdba_ro: no_usage\nschema_name,owner,type,tables\n(.*\n)*public,(.*\n)*-- \d+ rows, \d+ ms\n\z`)
+	test.Equal(t, p.Fails(t, "list_schemas", `{"foo": 1}`), `ERROR: invalid arguments: unknown field "foo"`)
 }
 
-func TestStartupLine(t *testing.T) {
-	dsn := testpg.RO(t)
-	p := start(t, dsn)
-	p.initialize()
-	target := (&config.Config{DSN: dsn}).Redacted()
-	want := "postgres-steward-mcp dev: target " + target + ", access mode restricted, transport stdio\n"
-	if got := p.waitStderr(want); !strings.Contains(got, want) {
-		t.Errorf("stderr = %q, want it to contain %q", got, want)
-	}
-	if !regexp.MustCompile(`^pgdba_ro@localhost:\d+/pgdba$`).MatchString(target) {
-		t.Errorf("target = %q", target)
-	}
-}
-
-func TestUnrestrictedWarningAndStdoutProtocolOnly(t *testing.T) {
+func TestUnrestrictedWarning(t *testing.T) {
 	p := start(t, "--access-mode=unrestricted", testpg.RO(t))
-	p.initialize()
-	p.request("tools/list", map[string]any{})
-	p.callTool("list_schemas", nil)
-	const warning = "WARNING: unrestricted mode: tools can modify the database; use a read-only role or --access-mode=restricted outside development"
-	if got := p.waitStderr(warning); !strings.Contains(got, warning) {
-		t.Errorf("stderr = %q", got)
-	}
-	if len(p.stdout) == 0 {
-		t.Fatal("no stdout line read")
-	}
-	for _, l := range p.stdout {
-		var m map[string]any
-		if err := json.Unmarshal([]byte(l), &m); err != nil || m["jsonrpc"] != "2.0" {
-			t.Errorf("stdout line is not a JSON-RPC message: %q", l)
-		}
-	}
+	p.OK(t, "list_schemas", nil)
+	test.Contains(t, p.stop(t), "WARNING: unrestricted mode: tools can modify the database; use a read-only role or "+
+		"--access-mode=restricted outside development\n")
+}
+
+// Neither the tool nor the log, whose first line says what the server is and where it connects, shows the password.
+func TestPasswordNeverLogged(t *testing.T) {
+	p := start(t, login(testpg.RO(t), "pgdba_ro", "wrongpw-xyz-123"))
+	text := p.Fails(t, "list_schemas", nil)
+	test.Match(t, text, `\AERROR: cannot connect to the database: `)
+	test.Lacks(t, text, "wrongpw-xyz-123")
+	test.Like(t, p.stop(t), "postgres-steward-mcp dev: target pgdba_ro@localhost:<n>/pgdba, access mode restricted, transport stdio\n"+
+		"call tool=list_schemas ms=<n> status=error sqlstate=28P01\n")
+}
+
+// What the password command writes on stderr can hold a secret: it goes to the log, not to the model.
+func TestPasswordCommandFailure(t *testing.T) {
+	p := start(t, "--password-command", "echo secret-detail >&2; exit 3", "postgres://pgdba_ro@localhost:1/pgdba?sslmode=require")
+	test.Equal(t, p.Fails(t, "list_schemas", nil), "ERROR: cannot connect to the database: the password command failed (exit status 3); "+
+		"what it wrote on stderr is in the log of the server")
+	test.Contains(t, p.stop(t), "password command: secret-detail\n")
 }
 
 func TestNoConnectionBeforeFirstCall(t *testing.T) {
-	ctx := context.Background()
-	admin, err := pgx.Connect(ctx, testpg.Admin(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = admin.Close(ctx) }()
-	// A database of its own: sessions of other tests, still closing, are not counted.
-	name := testpg.TempDB(t)
-	count := func() int {
-		var n int
-		if err := admin.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE datname = $1", name).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
+	name := testpg.TempDB(t) // where the sessions of other tests, still closing, are not counted
+	admin := testpg.Conn(t, testpg.Admin(t))
+	connected := func() bool {
+		return testpg.Get[bool](t, admin, "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = $1)", name)
 	}
 	p := start(t, testpg.DSN(testpg.RO(t), name))
-	p.initialize()
-	p.request("tools/list", map[string]any{})
-	if n := count(); n != 0 {
-		t.Errorf("sessions after tools/list = %d, want 0", n)
-	}
-	p.callTool("list_schemas", nil)
-	if n := count(); n == 0 {
-		t.Error("no session after the first call")
-	}
-}
-
-func TestSIGTERMWhileIdle(t *testing.T) {
-	p := start(t, testpg.RO(t))
-	p.initialize()
-	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	if code, ok := p.wait(2 * time.Second); !ok || code != 0 {
-		t.Errorf("exit code = %d, exited = %v, want 0 within 2s", code, ok)
-	}
+	p.Tools(t)
+	test.Equal(t, connected(), false, "after tools/list")
+	p.OK(t, "list_schemas", nil)
+	test.Equal(t, connected(), true, "after the first call")
 }
 
 // A refused statement never reaches PostgreSQL, so the call log is the only trace of it: it names the rule, whether
@@ -316,135 +203,19 @@ func TestSIGTERMWhileIdle(t *testing.T) {
 func TestRefusalInCallLog(t *testing.T) {
 	testpg.SecurityDefiner(t)
 	p := start(t, testpg.RO(t))
-	p.initialize()
-	for _, tt := range []struct{ tool, sql, rule string }{
-		{"execute_sql", "DROP TABLE secret_table", "statement:DROP"},
-		{"execute_sql", "SELECT pg_read_file('secret_file')", "function:pg_read_file"},
-		{"execute_sql", "SELECT secdef_it.peek_stable()", "security-definer:secdef_it.peek_stable"},
-		{"explain_query", "SELECT secdef_it.peek_stable()", "security-definer:secdef_it.peek_stable"},
-		{"explain_query", "SELECT query FROM pg_stat_activity", "activity:pg_stat_activity"},
+	want := ""
+	for _, tt := range [][3]string{
+		{"execute_sql", "DROP TABLE secret_table", "refused rule=statement:DROP"},
+		{"execute_sql", "SELECT pg_read_file('secret_file')", "refused rule=function:pg_read_file"},
+		{"execute_sql", "SELECT secdef_it.peek_stable()", "refused rule=security-definer:secdef_it.peek_stable"},
+		{"explain_query", "SELECT secdef_it.peek_stable()", "refused rule=security-definer:secdef_it.peek_stable"},
+		{"explain_query", "SELECT query FROM pg_stat_activity", "refused rule=activity:pg_stat_activity"},
+		{"execute_sql", "SELECT v FROM secdef_it.secret", "error sqlstate=42501"}, // refused by PostgreSQL
 	} {
-		if isErr, text := p.callTool(tt.tool, map[string]any{"sql": tt.sql}); !isErr {
-			t.Errorf("%s %s: accepted: %s", tt.tool, tt.sql, text)
-		}
-		line := regexp.MustCompile(`(?m)^call tool=` + tt.tool + ` ms=\d+ status=refused rule=` + regexp.QuoteMeta(tt.rule) + `$`)
-		if got := p.waitStderr("rule=" + tt.rule + "\n"); !line.MatchString(got) {
-			t.Errorf("%s %s: no line for the rule %s in %q", tt.tool, tt.sql, tt.rule, got)
-		}
+		p.Fails(t, tt[0], map[string]string{"sql": tt[1]})
+		want += "call tool=" + tt[0] + " ms=<n> status=" + tt[2] + "\n"
 	}
-	// PostgreSQL refuses this one: it keeps its SQLSTATE.
-	p.callTool("execute_sql", map[string]any{"sql": "SELECT v FROM secdef_it.secret"})
-	if got := p.waitStderr("sqlstate=42501"); !strings.Contains(got, "status=error sqlstate=42501\n") || strings.Contains(got, "secret") {
-		t.Errorf("stderr = %q", got)
-	}
-}
-
-// What the password command writes on stderr can hold a secret: it goes to the log, not to the model.
-func TestPasswordCommandFailure(t *testing.T) {
-	pc, err := pgconn.ParseConfig(testpg.RO(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	dsn := fmt.Sprintf("postgres://pgdba_ro@%s:%d/%s", pc.Host, pc.Port, pc.Database)
-	p := start(t, "--password-command", "echo secret-detail >&2; exit 3", dsn+"?sslmode=require")
-	p.initialize()
-	isErr, text := p.callTool("list_schemas", nil)
-	want := "ERROR: cannot connect to the database: the password command failed (exit status 3); what it wrote on stderr is in the log of the server"
-	if !isErr || text != want {
-		t.Errorf("got %v %q, want %q", isErr, text, want)
-	}
-	if got := p.waitStderr("secret-detail"); !strings.Contains(got, "password command: secret-detail\n") {
-		t.Errorf("stderr = %q", got)
-	}
-
-	clear := start(t, "--password-command", "echo x", dsn)
-	if code, ok := clear.wait(2 * time.Second); !ok || code != 2 {
-		t.Errorf("without TLS: exit code = %d, exited = %v, want 2", code, ok)
-	}
-	if got := clear.waitStderr("TLS"); !strings.Contains(got, "error: --password-command: the connection must require TLS") {
-		t.Errorf("stderr = %q", got)
-	}
-}
-
-func TestStdinClosed(t *testing.T) {
-	p := start(t, testpg.RO(t))
-	p.initialize()
-	_ = p.in.Close()
-	if code, ok := p.wait(2 * time.Second); !ok || code != 0 {
-		t.Errorf("exit code = %d, exited = %v, want 0 within 2s; stderr: %s", code, ok, p.stderr.String())
-	}
-}
-
-func TestUsageErrors(t *testing.T) {
-	tests := []struct {
-		name string
-		args []string
-		want string
-	}{
-		{"no URI", nil, "error: no database URI: pass it as an argument or set DATABASE_URI\n"},
-		{"bad group", []string{"--tools=schema,foo", "postgres://u@h/db"}, "error: --tools: unknown group \"foo\""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			cmd := exec.Command(binary, tt.args...)
-			cmd.Env = append(os.Environ(), "DATABASE_URI=")
-			var stderr syncBuf
-			cmd.Stderr = &stderr
-			err := cmd.Run()
-			ee, ok := err.(*exec.ExitError)
-			if !ok || ee.ExitCode() != 2 {
-				t.Errorf("err = %v, want exit status 2", err)
-			}
-			if !strings.HasPrefix(stderr.String(), tt.want) {
-				t.Errorf("stderr = %q, want prefix %q", stderr.String(), tt.want)
-			}
-		})
-	}
-}
-
-func TestVersion(t *testing.T) {
-	cmd := exec.Command(binary, "--version")
-	cmd.Env = append(os.Environ(), "DATABASE_URI=")
-	out, err := cmd.Output()
-	if err != nil || string(out) != "postgres-steward-mcp dev\n" {
-		t.Errorf("output = %q, err = %v", out, err)
-	}
-}
-
-func TestListSchemasEndToEnd(t *testing.T) {
-	p := start(t, testpg.RO(t))
-	res := p.initialize()
-	info := res["result"].(map[string]any)["serverInfo"].(map[string]any)
-	if info["name"] != "postgres-steward-mcp" {
-		t.Errorf("serverInfo = %v", info)
-	}
-	isErr, text := p.callTool("list_schemas", nil)
-	if isErr {
-		t.Fatalf("list_schemas failed: %s", text)
-	}
-	if !strings.HasPrefix(text, "-- 1 schema not readable by pgdba_ro: no_usage\nschema_name,owner,type,tables\n") || !strings.Contains(text, "\npublic,") {
-		t.Errorf("text = %q", text)
-	}
-	if !regexp.MustCompile(`\n-- \d+ rows, \d+ ms\n$`).MatchString(text) {
-		t.Errorf("footer missing in %q", text)
-	}
-	isErr, text = p.callTool("list_schemas", map[string]any{"foo": 1})
-	if !isErr || text != `ERROR: invalid arguments: unknown field "foo"` {
-		t.Errorf("unknown argument = %v %q", isErr, text)
-	}
-}
-
-// TestStartupLatency logs how long the binary takes from exec to the answer to initialize.
-func TestStartupLatency(t *testing.T) {
-	best := time.Hour
-	for i := 0; i < 10; i++ {
-		begin := time.Now()
-		p := start(t, "postgres://pgdba_ro:pgdba@127.0.0.1:1/pgdba?sslmode=disable")
-		p.initialize()
-		if d := time.Since(begin); d < best {
-			best = d
-		}
-		_ = p.cmd.Process.Kill()
-	}
-	t.Logf("fastest of 10 runs, exec to initialize response: %v", best)
+	log := p.stop(t)
+	test.Like(t, strings.Join(regexp.MustCompile(`(?m)^call .*\n`).FindAllString(log, -1), ""), want)
+	test.Lacks(t, log, "secret")
 }
