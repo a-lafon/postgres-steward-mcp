@@ -98,7 +98,7 @@ func compose(res result, withHints, withQueries bool, rows int) string {
 		if pe, ok := errors.AsType[*pgconn.PgError](q.skipped); ok {
 			reason = pe.Message
 		}
-		skipped = append(skipped, fmt.Sprintf("Q%d (%s)", q.n, format.Shorten(reason, reasonCap)))
+		skipped = append(skipped, fmt.Sprintf("Q%d (%s)", q.n, format.OneLine(format.Shorten(reason, reasonCap))))
 	}
 	if skipped != nil {
 		fmt.Fprintf(&b, "Skipped: %s\n", strings.Join(skipped, "; "))

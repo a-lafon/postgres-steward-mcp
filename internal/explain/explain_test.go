@@ -98,6 +98,8 @@ func TestNodes(t *testing.T) {
 				Schema: "public", Relation: "events", IndexCond: strings.Repeat("x", 150), TotalCost: 70, PlanRows: 20}}},
 			"-> Index Scan Backward using <1>btree_events_a on public.events: 70.0% of cost, rows 20, index cond: " + strings.Repeat("x", 120) + "…[+30 chars]\n" +
 				"-> Hash Join (Inner): 30.0% of cost, rows 1.2k, hash cond: h, merge cond: m, join filter: j"},
+		{"a name cannot forge a line", &hypo.Node{NodeType: "Seq Scan", Schema: "s", Relation: "t\n-> forged", TotalCost: 1, PlanRows: 1},
+			`-> Seq Scan on s.t\n-> forged: 100.0% of cost, rows 1`},
 		{"five nodes of 10% at most", appendOf(10), strings.TrimSpace(strings.Repeat("-> Seq Scan: 10.0% of cost, rows 1\n", 5))},
 		{"no node of 10%: the first alone", appendOf(20), "-> Seq Scan: 5.0% of cost, rows 1"},
 		// The Limit costs less than what is below it, and the rows of a parallel scan are those of one process of three.

@@ -304,7 +304,7 @@ func (s *session) run(ctx context.Context) error {
 	}
 	var labels []string
 	for _, c := range picked {
-		if err := s.register(ctx, c, env, bare, command); err != nil {
+		if err := s.register(ctx, c, env, command); err != nil {
 			return err
 		}
 		if inline && password != "" {

@@ -77,6 +77,7 @@ func TestRender(t *testing.T) {
 		{vacuumResult{wraparound, []deadRowsTable{{"s", "t", 1, 3, &since, since}}}, ten + "\n! … and 3 more wraparound\n" +
 			"! dead rows: s.t 25.0% (1 dead, 3 live), last vacuum 2026-10-23 08:00 UTC"},
 		{sequenceResult{Readable: 2}, "OK"},
+		{constraintResult{{Schema: "s", Table: "t", Name: "c\n! forged"}}, `! s.t.c\n! forged is NOT VALID`},
 		{replicationResult{Replicas: 2, Slots: 3}, "OK (primary, 2 replicas, 3 slots)"},
 		{replicationResult{Inactive: []inactiveSlot{{"s", "logical", "app"}}}, "! inactive slot s (logical), database app"},
 		{replicationResult{Replica: true, Streaming: true}, "OK (replica, streaming)"},

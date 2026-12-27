@@ -53,8 +53,8 @@ func TestCheckRefuses(t *testing.T) {
 		{"statement:EXPLAIN DELETE", "EXPLAIN is only allowed on SELECT, VALUES, TABLE or WITH … SELECT", []string{
 			"EXPLAIN ANALYZE DELETE FROM t", "EXPLAIN DELETE FROM t WHERE pg_notify('a', 'b') IS NULL"}},
 		{"select-into", "SELECT … INTO is not allowed", []string{"SELECT * INTO x FROM t FOR UPDATE", "SELECT pg_notify('a', 'b') INTO x",
-			"WITH c AS (SELECT * INTO x FROM t) SELECT 1", "EXPLAIN SELECT * INTO t2 FROM t"}},
-		{"row-locking", "row locking (FOR UPDATE/SHARE) is not allowed", []string{"SELECT * FROM t FOR SHARE",
+			"WITH c AS (SELECT * INTO x FROM t) SELECT 1", "EXPLAIN SELECT * INTO t2 FROM t", "SELECT 1 INTO x UNION SELECT 2"}},
+		{"row-locking", "row locking (FOR UPDATE/SHARE) is not allowed", []string{"SELECT * FROM t FOR SHARE", "SELECT 1 UNION ALL (SELECT 1 EXCEPT (SELECT x FROM t FOR UPDATE))",
 			"WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d FOR UPDATE"}},
 		{"data-modifying-with", "data-modifying WITH (INSERT/UPDATE/DELETE/MERGE) is not allowed", []string{
 			"WITH d AS (DELETE FROM t RETURNING *) SELECT pg_notify('a', 'b') FROM d", "EXPLAIN WITH d AS (DELETE FROM t) SELECT 1",
@@ -158,6 +158,10 @@ func TestCheckAccepts(t *testing.T) {
 		test.Equal(t, st, Statement{Kind: Select, Unresolved: funcRefs(calls)}, sql)
 		test.Equal(t, st.Executes(), true, sql)
 	}
+	// Two functions whose names read the same once joined.
+	st, err := Check(`SELECT "a.b".c(), a."b.c"()`, p)
+	test.NoErr(t, err)
+	test.Equal(t, st.Unresolved, []FuncRef{{Schema: "a.b", Name: "c", Full: "a.b.c"}, {Schema: "a", Name: "b.c", Full: "a.b.c"}})
 	for options, analyze := range map[string]bool{
 		"": false, "(ANALYZE false)": false, "(ANALYZE off)": false, "(ANALYZE 0)": false, "ANALYZE": true, "(ANALYZE, BUFFERS)": true,
 		"(ANALYSE)": true, "(ANALYZE true, VERBOSE off)": true, "(ANALYZE on)": true, "(ANALYZE '')": true,
@@ -167,7 +171,7 @@ func TestCheckAccepts(t *testing.T) {
 		test.Equal(t, st, Statement{Kind: Explain, Analyze: analyze}, options)
 		test.Equal(t, st.Executes(), analyze, options) // a plain EXPLAIN evaluates no volatile function
 	}
-	st, err := Check("SHOW server_version", p)
+	st, err = Check("SHOW server_version", p)
 	test.NoErr(t, err)
 	test.Equal(t, st, Statement{Kind: Show})
 	test.Equal(t, st.Executes(), false)

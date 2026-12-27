@@ -24,7 +24,7 @@ type section struct {
 
 // add adds a problem.
 func (s *section) add(text string, values ...any) {
-	s.lines = append(s.lines, "! "+fmt.Sprintf(text, values...))
+	s.lines = append(s.lines, "! "+format.OneLine(fmt.Sprintf(text, values...)))
 }
 
 // addAll adds a problem per finding, up to maxPerKind, then the number of the others, which kind names.
