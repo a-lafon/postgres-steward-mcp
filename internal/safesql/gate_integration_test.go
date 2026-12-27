@@ -9,183 +9,146 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
-// TestGate runs the gate against a real catalog: a function the name rules
-// leave undecided is refused only when the server does not ship it and it is
-// either SECURITY DEFINER, or VOLATILE, cleared by no review and executed.
+// gate runs Check then Gate on sql, and returns the rule and the text of the refusal on two lines, or "".
+func gate(t *testing.T, tx pgx.Tx, sql, allow string, executes bool) string {
+	t.Helper()
+	st, err := Check(sql, policy(t, allow, ""))
+	test.NoErr(t, err)
+	if err := Gate(context.Background(), tx, st.Unresolved, executes); err != nil {
+		return outcome(Statement{}, err) + "\n" + err.Error()
+	}
+	return ""
+}
+
+// The gate refuses a function that the server does not ship when it is SECURITY DEFINER, or VOLATILE, cleared by no review
+// and executed.
 func TestGate(t *testing.T) {
-	ctx := context.Background()
-	admin, err := pgx.Connect(ctx, testpg.Admin(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Registered first, so it runs after the cleanup that needs the connection.
-	t.Cleanup(func() { _ = admin.Close(ctx) })
+	tx := testpg.Tx(t, testpg.Fresh(t, `
+		CREATE EXTENSION hypopg;
+		CREATE FUNCTION stab() RETURNS int STABLE RETURN 1;
+		CREATE FUNCTION vol() RETURNS int RETURN 1;
+		CREATE SCHEMA off_path;
+		CREATE FUNCTION off_path.hidden() RETURNS int RETURN 1;
+		CREATE FUNCTION def() RETURNS int STABLE SECURITY DEFINER RETURN 1;
+		CREATE FUNCTION vol_def() RETURNS int SECURITY DEFINER RETURN 1;
+		-- Built-in names: with the arguments of the built-in function, with others, and of SQL/JSON syntax.
+		CREATE FUNCTION random() RETURNS int RETURN 1;
+		CREATE FUNCTION random(int) RETURNS int RETURN 1;
+		CREATE FUNCTION public.json_value(text, text) RETURNS int STABLE SECURITY DEFINER RETURN 1;
+		-- A name written as a field, (expr).f, passes one value: two() cannot be called so.
+		CREATE FUNCTION field(text) RETURNS int STABLE SECURITY DEFINER RETURN 1;
+		CREATE FUNCTION defaults(text, int DEFAULT 1, int DEFAULT 2) RETURNS int RETURN 1;
+		CREATE FUNCTION many(VARIADIC text[]) RETURNS int RETURN 1;
+		CREATE FUNCTION two(text, int) RETURNS int RETURN 1;
+		-- An aggregate runs its support functions, which its own row of pg_proc does not describe.
+		CREATE FUNCTION step(int, int) RETURNS int IMMUTABLE RETURN 1;
+		CREATE FUNCTION step_vol(int, int) RETURNS int RETURN 1;
+		CREATE FUNCTION step_def(int, int) RETURNS int STABLE SECURITY DEFINER RETURN 1;
+		CREATE FUNCTION final_def(int) RETURNS int STABLE SECURITY DEFINER RETURN 1;
+		CREATE AGGREGATE agg(int) (STYPE = int, SFUNC = step);
+		CREATE AGGREGATE agg_builtin(int) (STYPE = int, SFUNC = int4larger);
+		CREATE AGGREGATE agg_vol(int) (STYPE = int, SFUNC = step_vol);
+		CREATE AGGREGATE agg_def(int) (STYPE = int, SFUNC = step_def);
+		CREATE AGGREGATE agg_final(int) (STYPE = int, SFUNC = step_def, FINALFUNC = final_def);
+		CREATE AGGREGATE agg_combine(int) (STYPE = int, SFUNC = step, COMBINEFUNC = step_def);
+		CREATE AGGREGATE agg_moving(int) (STYPE = int, SFUNC = step, MSTYPE = int, MSFUNC = step_def, MINVFUNC = step);
+		CREATE AGGREGATE agg_activity(int) (STYPE = int, SFUNC = int4larger, FINALFUNC = pg_stat_get_backend_activity)`))
 
-	// gate_path is put on the search path of each test transaction, so its
-	// random() shadows a built-in name, while gate_off_path stays out of
-	// reach. Nothing is created in public: a fixture object of the same name
-	// must never be dropped by this test.
-	setup := []string{
-		`CREATE SCHEMA IF NOT EXISTS gate_path`,
-		`CREATE SCHEMA IF NOT EXISTS gate_off_path`,
-		`GRANT USAGE ON SCHEMA gate_path TO PUBLIC`,
-		`CREATE FUNCTION gate_path.gate_volatile() RETURNS int LANGUAGE sql AS 'SELECT 1'`,
-		`CREATE FUNCTION gate_path.gate_stable() RETURNS int LANGUAGE sql STABLE AS 'SELECT 1'`,
-		`CREATE FUNCTION gate_path.random() RETURNS int LANGUAGE sql AS 'SELECT 1'`,
-		`CREATE FUNCTION gate_path.random(v int) RETURNS int LANGUAGE sql AS 'SELECT v'`,
-		`CREATE FUNCTION gate_off_path.gate_hidden() RETURNS int LANGUAGE sql AS 'SELECT 1'`,
-		`CREATE FUNCTION gate_path.gate_definer() RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT 1'`,
-		`CREATE FUNCTION gate_path.gate_definer_volatile() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'`,
+	const ( // $ is the name that the rule ends with
+		denied   = "function $() is not allowed"
+		definer  = " is SECURITY DEFINER, so it runs with the rights of its owner, not those of the server's role; pass --allow-function $ to call it anyway"
+		volatile = " is VOLATILE and was not reviewed, so a read-only transaction cannot undo what it may do; declare it STABLE if it only reads, " +
+			"or pass --allow-function $"
+		field = " (written alias.$ or (expr).$, it calls $(expr) when there is no column $; to read a column of that name, select it without a qualifier, " +
+			"from a subquery if needed)"
+		aggregate = "() (run by the aggregate $())"
+	)
+	for _, tt := range []struct{ sql, rule, text string }{
+		{"SELECT vol()", "volatile:vol", "$()" + volatile},
+		{"SELECT public.vol()", "volatile:public.vol", "$()" + volatile},
+		{"SELECT off_path.hidden()", "volatile:off_path.hidden", "$()" + volatile},
+		// Which overload is called depends on the arguments: a built-in candidate must not stand for the whole name.
+		{"SELECT random()", "volatile:random", "$()" + volatile},
+		{"SELECT random(1)", "volatile:random", "$()" + volatile},
+		{"SELECT x.defaults FROM upper('a') AS x", "volatile:defaults", "$()" + volatile + field},
+		{"SELECT ('a'::text).many", "volatile:many", "$()" + volatile + field},
+		{"SELECT agg_vol(1)", "volatile:agg_vol", "step_vol" + aggregate + volatile},
+		{"SELECT def()", "security-definer:def", "$()" + definer},
+		{"SELECT vol_def()", "security-definer:vol_def", "$()" + definer},
 		// PostgreSQL 16 and older call this function for json_value(x, '$'), which the parser reads as SQL/JSON syntax.
-		`CREATE FUNCTION gate_path.json_value(a text, b text) RETURNS text LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT a'`,
-		// Names written as fields: (expr).f calls f(expr) when there is no field f.
-		`CREATE FUNCTION gate_path.gate_field(t text) RETURNS text LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT t'`,
-		`CREATE FUNCTION gate_path.gate_field_defaults(a text, b int DEFAULT 1, c int DEFAULT 2) RETURNS text LANGUAGE sql AS 'SELECT a'`,
-		`CREATE FUNCTION gate_path.gate_field_variadic(VARIADIC a text[]) RETURNS text LANGUAGE sql AS 'SELECT a[1]'`,
-		`CREATE FUNCTION gate_path.gate_field_two(a text, b int) RETURNS text LANGUAGE sql AS 'SELECT a'`,
-		// Aggregates run their support functions, which the aggregate's own pg_proc row does not describe.
-		`CREATE FUNCTION gate_path.gate_step(s int, v int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT s + v'`,
-		`CREATE FUNCTION gate_path.gate_step_definer(s int, v int) RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT s + v'`,
-		`CREATE FUNCTION gate_path.gate_step_volatile(s int, v int) RETURNS int LANGUAGE sql AS 'SELECT s + v'`,
-		`CREATE FUNCTION gate_path.gate_final_definer(s int) RETURNS int LANGUAGE sql STABLE SECURITY DEFINER AS 'SELECT s'`,
-		`CREATE AGGREGATE gate_path.gate_agg(int) (SFUNC = gate_path.gate_step, STYPE = int, INITCOND = '0')`,
-		`CREATE AGGREGATE gate_path.gate_agg_builtin(int) (SFUNC = int4larger, STYPE = int)`,
-		`CREATE AGGREGATE gate_path.gate_agg_definer(int) (SFUNC = gate_path.gate_step_definer, STYPE = int, INITCOND = '0')`,
-		`CREATE AGGREGATE gate_path.gate_agg_final(int) (SFUNC = gate_path.gate_step, STYPE = int, INITCOND = '0', FINALFUNC = gate_path.gate_final_definer)`,
-		`CREATE AGGREGATE gate_path.gate_agg_combine(int) (SFUNC = gate_path.gate_step, STYPE = int, INITCOND = '0', COMBINEFUNC = gate_path.gate_step_definer, PARALLEL = SAFE)`,
-		`CREATE AGGREGATE gate_path.gate_agg_moving(int) (SFUNC = gate_path.gate_step, STYPE = int, INITCOND = '0',
-			MSFUNC = gate_path.gate_step_definer, MINVFUNC = gate_path.gate_step, MSTYPE = int, MINITCOND = '0')`,
-		`CREATE AGGREGATE gate_path.gate_agg_volatile(int) (SFUNC = gate_path.gate_step_volatile, STYPE = int, INITCOND = '0')`,
-		`CREATE AGGREGATE gate_path.gate_agg_activity(int) (SFUNC = int4larger, STYPE = int, FINALFUNC = pg_stat_get_backend_activity)`,
-	}
-	drop := func() {
-		for _, s := range []string{
-			`DROP SCHEMA IF EXISTS gate_path CASCADE`,
-			`DROP SCHEMA IF EXISTS gate_off_path CASCADE`,
-		} {
-			if _, err := admin.Exec(ctx, s); err != nil {
-				t.Fatalf("%s: %v", s, err)
-			}
+		{"SELECT json_value('a', '$')", "security-definer:json_value", "$()" + definer},
+		{"SELECT ('a'::text).field", "security-definer:field", "$()" + definer + field},
+		{"SELECT agg_def(1)", "security-definer:agg_def", "step_def" + aggregate + definer},
+		{"SELECT public.agg_final(1)", "security-definer:public.agg_final", "final_def" + aggregate + definer},
+		{"SELECT agg_combine(1)", "security-definer:agg_combine", "step_def" + aggregate + definer},
+		{"SELECT agg_moving(1) OVER (ROWS 1 PRECEDING)", "security-definer:agg_moving", "step_def" + aggregate + definer},
+		{"SELECT (42::bigint).pg_try_advisory_lock", "function:pg_try_advisory_lock", denied + field},
+		{"SELECT (42::bigint).pg_try_advisory_lock.text", "function:pg_try_advisory_lock", denied + field},
+		{"SELECT x.ts_stat FROM upper('select 1') AS x", "function:ts_stat", denied + field},
+		// The name rules never see a built-in support function: one that is not immutable is refused as a denied name.
+		{"SELECT agg_activity(1)", "function:agg_activity", "function pg_stat_get_backend_activity" + aggregate + " is not allowed; " +
+			"pass --allow-function $ to call the aggregate anyway"},
+	} {
+		kind, name, _ := strings.Cut(tt.rule, ":")
+		want := tt.rule + "\nrestricted mode: " + strings.ReplaceAll(tt.text, "$", name)
+		test.Equal(t, gate(t, tx, tt.sql, "", true), want, tt.sql)
+		test.Equal(t, gate(t, tx, tt.sql, name, true), "", tt.sql, " allowed by the user")
+		if kind == "volatile" {
+			want = "" // the planner evaluates no volatile function
 		}
-	}
-	drop()
-	t.Cleanup(drop)
-	for _, s := range setup {
-		if _, err := admin.Exec(ctx, s); err != nil {
-			t.Fatalf("%s: %v", s, err)
-		}
+		test.Equal(t, gate(t, tx, tt.sql, "", false), want, tt.sql, " only planned")
 	}
 
-	tests := []struct {
-		name, sql string
-		allow     []string
-		planned   bool   // the statement is only planned: Gate gets executes false
-		wantErr   string // substring; empty means the gate lets it through
-	}{
-		{name: "built-in volatile", sql: "SELECT now()"},
-		{name: "a shadow of a built-in name is refused", sql: "SELECT random()", wantErr: "random() is VOLATILE"},
-		// The built-in takes no int, so the server calls public.random(int):
-		// a candidate in pg_catalog must not stand for the whole name.
-		{name: "a shadow the built-in does not cover", sql: "SELECT random(1)", wantErr: "random() is VOLATILE"},
-		{name: "reviewed extension function", sql: "SELECT hypopg_reset()"},
-		{name: "user stable", sql: "SELECT gate_stable()"},
-		{name: "unknown name resolves to nothing", sql: "SELECT gate_does_not_exist()"},
-		{name: "user volatile", sql: "SELECT gate_volatile()", wantErr: "gate_volatile() is VOLATILE and was not reviewed"},
-		{name: "user volatile, qualified", sql: "SELECT gate_path.gate_volatile()", wantErr: "gate_path.gate_volatile() is VOLATILE"},
-		{name: "volatile off the search path, qualified", sql: "SELECT gate_off_path.gate_hidden()", wantErr: "gate_off_path.gate_hidden() is VOLATILE"},
-		{name: "a shadow reached by its schema", sql: "SELECT gate_path.random()", wantErr: "gate_path.random() is VOLATILE"},
-		{name: "user allow wins over the gate", sql: "SELECT gate_volatile()", allow: []string{"gate_volatile"}},
-		{name: "user volatile, only planned", sql: "SELECT gate_volatile()", planned: true},
-		{name: "security definer", sql: "SELECT gate_definer()", wantErr: "gate_definer() is SECURITY DEFINER, so it runs with the rights of its owner"},
-		{name: "security definer, only planned", sql: "SELECT gate_definer()", planned: true, wantErr: "gate_definer() is SECURITY DEFINER"},
-		{name: "volatile security definer gets the definer refusal", sql: "SELECT gate_definer_volatile()", wantErr: "gate_definer_volatile() is SECURITY DEFINER"},
-		{name: "SQL/JSON syntax that older servers read as a call", sql: "SELECT json_value('a', '$')", wantErr: "json_value() is SECURITY DEFINER"},
-		{name: "SQL/JSON syntax that reaches no user function", sql: "SELECT json_scalar(1), json_array(1, 2)"},
-		{name: "user allow wins over the definer refusal", sql: "SELECT gate_definer()", allow: []string{"gate_definer"}},
-		{name: "denied built-in written as a field", sql: "SELECT (42::bigint).pg_try_advisory_lock", wantErr: "function pg_try_advisory_lock() is not allowed (written alias.pg_try_advisory_lock"},
-		{name: "denied built-in, any field of a chain", sql: "SELECT (42::bigint).pg_try_advisory_lock.text", wantErr: "function pg_try_advisory_lock() is not allowed"},
-		{name: "denied built-in as the field of an alias", sql: "SELECT x.ts_stat FROM upper('select 1') AS x", wantErr: "function ts_stat() is not allowed"},
-		{name: "denied built-in written as a field, only planned", sql: "SELECT (42::bigint).pg_try_advisory_lock", planned: true, wantErr: "function pg_try_advisory_lock() is not allowed"},
-		{name: "a column named like a denied pattern reaches no function", sql: "SELECT l.http_status FROM (VALUES (200)) AS l(http_status)"},
-		{name: "qualified columns of the catalog", sql: "SELECT c.oid, c.relname, (c).relkind FROM pg_class c"},
-		{name: "security definer written as a field", sql: "SELECT ('a'::text).gate_field", wantErr: "gate_field() is SECURITY DEFINER"},
-		{name: "one argument and two defaults", sql: "SELECT x.gate_field_defaults FROM upper('a') AS x", wantErr: "gate_field_defaults() is VOLATILE"},
-		{name: "variadic", sql: "SELECT ('a'::text).gate_field_variadic", wantErr: "gate_field_variadic() is VOLATILE"},
-		{name: "two arguments cannot be a field", sql: "SELECT x.gate_field_two FROM upper('a') AS x"},
-		{name: "user allow wins over a field", sql: "SELECT ('a'::text).gate_field", allow: []string{"gate_field"}},
-		{name: "built-in aggregate", sql: "SELECT sum(x), array_agg(x) FROM (VALUES (1)) AS v(x)"},
-		{name: "user aggregate of immutable functions", sql: "SELECT gate_agg(x) FROM (VALUES (1)) AS v(x)"},
-		{name: "user aggregate of an immutable built-in", sql: "SELECT gate_agg_builtin(x) FROM (VALUES (1)) AS v(x)"},
-		{name: "aggregate with a SECURITY DEFINER transition function", sql: "SELECT gate_agg_definer(x) FROM (VALUES (1)) AS v(x)",
-			wantErr: "gate_step_definer() (run by the aggregate gate_agg_definer()) is SECURITY DEFINER, so it runs with the rights of its owner, " +
-				"not those of the server's role; pass --allow-function gate_agg_definer to call it anyway"},
-		{name: "aggregate with a SECURITY DEFINER transition function, only planned", sql: "SELECT gate_agg_definer(x) FROM (VALUES (1)) AS v(x)",
-			planned: true, wantErr: "gate_step_definer() (run by the aggregate gate_agg_definer()) is SECURITY DEFINER"},
-		{name: "aggregate with a SECURITY DEFINER final function", sql: "SELECT gate_path.gate_agg_final(x) FROM (VALUES (1)) AS v(x)",
-			wantErr: "gate_final_definer() (run by the aggregate gate_path.gate_agg_final()) is SECURITY DEFINER"},
-		{name: "aggregate with a SECURITY DEFINER combine function", sql: "SELECT gate_agg_combine(x) FROM (VALUES (1)) AS v(x)",
-			wantErr: "gate_step_definer() (run by the aggregate gate_agg_combine()) is SECURITY DEFINER"},
-		{name: "aggregate with a SECURITY DEFINER moving-aggregate function", sql: "SELECT gate_agg_moving(x) OVER (ROWS 1 PRECEDING) FROM (VALUES (1)) AS v(x)",
-			wantErr: "gate_step_definer() (run by the aggregate gate_agg_moving()) is SECURITY DEFINER"},
-		{name: "aggregate with a volatile transition function", sql: "SELECT gate_agg_volatile(x) FROM (VALUES (1)) AS v(x)",
-			wantErr: "gate_step_volatile() (run by the aggregate gate_agg_volatile()) is VOLATILE and was not reviewed"},
-		{name: "aggregate with a volatile transition function, only planned", sql: "SELECT gate_agg_volatile(x) FROM (VALUES (1)) AS v(x)", planned: true},
-		{name: "aggregate with a built-in final function that is not immutable", sql: "SELECT gate_agg_activity(x) FROM (VALUES (1)) AS v(x)",
-			wantErr: "function pg_stat_get_backend_activity() (run by the aggregate gate_agg_activity()) is not allowed; " +
-				"pass --allow-function gate_agg_activity to call the aggregate anyway"},
-		{name: "user allow wins over an aggregate", sql: "SELECT gate_agg_definer(x) FROM (VALUES (1)) AS v(x)", allow: []string{"gate_agg_definer"}},
+	for _, sql := range []string{
+		"SELECT now()", "SELECT hypopg_reset()", "SELECT stab()", "SELECT hidden(), nowhere()", "SELECT json_scalar(1), json_array(1, 2)",
+		"SELECT sum(x), array_agg(x) FROM v", "SELECT agg(1)", "SELECT agg_builtin(1)", "SELECT c.oid, c.relname, (c).relkind FROM pg_class c",
+		"SELECT x.two FROM upper('a') AS x", "SELECT l.http_status FROM (VALUES (200)) AS l(http_status)",
+	} {
+		test.Equal(t, gate(t, tx, sql, "", true), "", sql)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			p, err := NewPolicy(tt.allow, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			st, err := Check(tt.sql, p)
-			if err != nil {
-				t.Fatalf("Check: %v", err)
-			}
-			if !st.Executes() {
-				t.Fatalf("Executes() is false for %q", tt.sql)
-			}
-			conn, err := pgx.Connect(ctx, testpg.RO(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = conn.Close(ctx) }()
-			tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = tx.Rollback(ctx) }()
-			// The gate resolves names in this transaction, so the shadows of
-			// gate_path only count once it is on its search path.
-			if _, err := tx.Exec(ctx, "SET LOCAL search_path TO gate_path, public"); err != nil {
-				t.Fatal(err)
-			}
 
-			err = Gate(ctx, tx, st.Unresolved, !tt.planned)
-			switch {
-			case tt.wantErr == "" && err != nil:
-				t.Fatalf("refused: %v", err)
-			case tt.wantErr != "" && err == nil:
-				t.Fatalf("let through, want an error naming %q", tt.wantErr)
-			case tt.wantErr != "" && !strings.Contains(err.Error(), tt.wantErr):
-				t.Fatalf("error %q, want one containing %q", err, tt.wantErr)
-			case tt.wantErr != "":
-				rule := "function:"
-				if strings.Contains(tt.wantErr, "SECURITY DEFINER") {
-					rule = "security-definer:"
-				} else if strings.Contains(tt.wantErr, "VOLATILE") {
-					rule = "volatile:"
-				}
-				if r, ok := err.(Refusal); !ok || !strings.HasPrefix(r.Rule(), rule) || !strings.Contains(tt.sql, strings.TrimPrefix(r.Rule(), rule)) {
-					t.Errorf("%v is not a refusal by a rule %s<name in the statement>", err, rule)
-				}
-			}
-		})
+	// A refusal lists every call it is about, and SECURITY DEFINER comes before VOLATILE.
+	test.Equal(t, gate(t, tx, "SELECT vol(), def(), stab(), public.def()", "", true),
+		"security-definer:def\nrestricted mode: def(), public.def()"+strings.ReplaceAll(definer, "$", "def"))
+
+	test.NoErr(t, tx.Rollback(context.Background()))
+	test.Err(t, Gate(context.Background(), tx, funcRefs("now"), true), "restricted mode: cannot classify the functions of the query: tx is closed")
+}
+
+// The legitimate statements, which TestCorpora runs through the name rules, pass the gate too.
+func TestLegitCorpusPassesTheGate(t *testing.T) {
+	tx, gated := testpg.Tx(t, testpg.RO(t)), 0
+	for _, c := range test.Corpus(t, "legit.sql") {
+		st, err := Check(c.SQL, policy(t, "", ""))
+		test.NoErr(t, err)
+		if st.Executes() && len(st.Unresolved) > 0 {
+			gated++
+		}
+		if err := Gate(context.Background(), tx, st.Unresolved, st.Executes()); err != nil {
+			t.Errorf("%s: %v", c.ID, err)
+		}
+	}
+	if gated == 0 {
+		t.Error("no statement of the corpus reaches the gate")
+	}
+}
+
+// TestCatalogVolatileClassified fails when a volatile function of pg_catalog is neither denied nor reviewed, for
+// instance one added by a new PostgreSQL major. A denylist holds only if every built-in function with side effects is
+// known; stable and immutable functions cannot write, so only volatile ones need a decision.
+func TestCatalogVolatileClassified(t *testing.T) {
+	p, reviewed := policy(t, "", ""), reviewedBuiltins(t)
+	// A function with an internal argument cannot be called from SQL.
+	for _, name := range testpg.Get[[]string](t, testpg.Conn(t, testpg.RO(t)), `SELECT array_agg(DISTINCT proname::text) FROM pg_proc
+		WHERE pronamespace = 'pg_catalog'::regnamespace AND prokind <> 'p' AND provolatile = 'v'
+		  AND NOT 'internal'::regtype = ANY (proargtypes::oid[])`) {
+		if !reviewed[name] && !deniedName(p, name) {
+			t.Errorf("volatile function %s of pg_catalog neither denied nor reviewed: add it to builtinDeny, or to "+
+				"testdata/safesql/catalog_volatile.txt with the reason it is safe", name)
+		}
 	}
 }

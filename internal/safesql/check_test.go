@@ -2,274 +2,201 @@ package safesql
 
 import (
 	"errors"
-	"reflect"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
-func defaultPolicy(t testing.TB) *Policy {
+// policy builds a Policy from patterns separated by spaces.
+func policy(t testing.TB, allow, deny string) *Policy {
 	t.Helper()
-	p, err := NewPolicy(nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	p, err := NewPolicy(strings.Fields(allow), strings.Fields(deny))
+	test.NoErr(t, err)
 	return p
 }
 
-func activityErr(name, tool string) string {
-	hint := tool + " shows them with literals and comments erased"
-	if tool == "analyze_locks" {
-		hint = "analyze_locks shows the lock waits and open transactions with literals and comments erased from their queries, " +
-			"analyze_db_health counts the sessions"
+// outcome tells what Check did: the rule that refused the statement, the text of an error that is not a Refusal, "gate:"
+// and the name of a denied function written as a field, which only the catalog tells from a column, or "" when it is
+// accepted.
+func outcome(st Statement, err error) string {
+	if r, ok := errors.AsType[Refusal](err); ok {
+		return r.Rule()
 	}
-	return "restricted mode: " + name + " is not allowed, since query texts carry the values of other sessions; " + hint
+	if err != nil {
+		return err.Error()
+	}
+	for _, r := range st.Unresolved {
+		if r.Denied {
+			return "gate:" + r.Name
+		}
+	}
+	return ""
 }
 
-func TestCheck(t *testing.T) {
-	const notAllowed = "restricted mode: %s statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW)"
-	na := func(n string) string { return strings.Replace(notAllowed, "%s", n, 1) }
-	tests := []struct {
-		name, sql string
-		want      Statement
-		wantErr   string // exact message; empty means accepted
+func TestCheckRefuses(t *testing.T) {
+	const (
+		statement = "$ statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW)"
+		function  = "function $() is not allowed"
+		texts     = "$ is not allowed, since query texts carry the values of other sessions; get_top_queries shows them with literals and comments erased"
+		sessions  = "$ is not allowed, since query texts carry the values of other sessions; analyze_locks shows the lock waits and open transactions " +
+			"with literals and comments erased from their queries, analyze_db_health counts the sessions"
+	)
+	p := policy(t, "", "")
+	for _, tt := range []struct {
+		rule, text string // $ in the text is the end of the rule
+		sqls       []string
 	}{
-		{"trailing semicolon", "SELECT 1;", Statement{Kind: Select}, ""},
-		{"two statements", "SELECT 1; DROP TABLE t", Statement{}, "restricted mode: only one statement per call is allowed"},
-		{"empty", "", Statement{}, "restricted mode: empty query"},
-		{"whitespace and comments", "  -- x\n /* y */ ", Statement{}, "restricted mode: empty query"},
-		{"values", "VALUES (1), (2)", Statement{Kind: Select}, ""},
-		{"table", "TABLE accounts", Statement{Kind: Select}, ""},
-		{"union", "SELECT 1 UNION SELECT 2", Statement{Kind: Select}, ""},
-		{"with select", "WITH c AS (SELECT 1) SELECT * FROM c", Statement{Kind: Select}, ""},
-		{"show", "SHOW server_version", Statement{Kind: Show}, ""},
-		{"insert", "INSERT INTO t VALUES (1)", Statement{}, na("INSERT")},
-		{"delete", "DELETE FROM t", Statement{}, na("DELETE")},
-		{"with delete", "WITH c AS (SELECT 1) DELETE FROM t", Statement{}, na("DELETE")},
-		{"create table", "CREATE TABLE t (x int)", Statement{}, na("CREATE TABLE")},
-		{"alter table", "ALTER TABLE t ADD COLUMN y int", Statement{}, na("ALTER TABLE")},
-		{"create materialized view", "CREATE MATERIALIZED VIEW v AS SELECT 1", Statement{}, na("CREATE TABLE AS")},
-		{"vacuum", "VACUUM t", Statement{}, na("VACUUM or ANALYZE")},
-		{"commit", "COMMIT", Statement{}, na("transaction control")},
-		{"set transaction", "SET TRANSACTION READ WRITE", Statement{}, na("SET or RESET")},
-		{"set role", "SET ROLE postgres", Statement{}, na("SET or RESET")},
-		{"reset all", "RESET ALL", Statement{}, na("SET or RESET")},
-		{"explain delete", "EXPLAIN ANALYZE DELETE FROM t", Statement{}, "restricted mode: EXPLAIN is only allowed on SELECT, VALUES, TABLE or WITH … SELECT"},
-		{"explain analyze select", "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM events WHERE account_id = 1", Statement{Kind: Explain, Analyze: true}, ""},
-		{"explain plain", "EXPLAIN SELECT 1", Statement{Kind: Explain}, ""},
-		{"explain legacy analyze", "EXPLAIN ANALYZE SELECT 1", Statement{Kind: Explain, Analyze: true}, ""},
-		{"explain analyze false", "EXPLAIN (ANALYZE false) SELECT 1", Statement{Kind: Explain}, ""},
-		{"explain analyze off", "EXPLAIN (ANALYZE off) SELECT 1", Statement{Kind: Explain}, ""},
-		{"explain analyze 0", "EXPLAIN (ANALYZE 0) SELECT 1", Statement{Kind: Explain}, ""},
-		{"explain analyze true", "EXPLAIN (ANALYZE true) SELECT 1", Statement{Kind: Explain, Analyze: true}, ""},
-		{"explain analyze on", "EXPLAIN (ANALYZE on) SELECT 1", Statement{Kind: Explain, Analyze: true}, ""},
-		{"explain analyse spelling", "EXPLAIN (ANALYSE) SELECT 1", Statement{Kind: Explain, Analyze: true}, ""},
-		{"explain into", "EXPLAIN SELECT * INTO t2 FROM t", Statement{}, "restricted mode: SELECT … INTO is not allowed"},
-		{"data-modifying cte", "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", Statement{}, "restricted mode: data-modifying WITH (INSERT/UPDATE/DELETE/MERGE) is not allowed"},
-		{"cte in subquery", "SELECT * FROM (WITH d AS (UPDATE t SET x = 1 RETURNING *) SELECT * FROM d) s", Statement{}, "restricted mode: data-modifying WITH (INSERT/UPDATE/DELETE/MERGE) is not allowed"},
-		{"explain data-modifying cte", "EXPLAIN WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", Statement{}, "restricted mode: data-modifying WITH (INSERT/UPDATE/DELETE/MERGE) is not allowed"},
-		{"lock in subquery", "SELECT * FROM (SELECT * FROM t FOR UPDATE) s", Statement{}, "restricted mode: row locking (FOR UPDATE/SHARE) is not allowed"},
-		{"for share", "SELECT * FROM t FOR SHARE", Statement{}, "restricted mode: row locking (FOR UPDATE/SHARE) is not allowed"},
-		{"for no key update", "SELECT * FROM t FOR NO KEY UPDATE", Statement{}, "restricted mode: row locking (FOR UPDATE/SHARE) is not allowed"},
-		{"for key share", "SELECT * FROM t FOR KEY SHARE", Statement{}, "restricted mode: row locking (FOR UPDATE/SHARE) is not allowed"},
-		{"select into", "SELECT * INTO newtable FROM t", Statement{}, "restricted mode: SELECT … INTO is not allowed"},
-		{"select into in cte", "WITH c AS (SELECT * INTO x FROM t) SELECT 1", Statement{}, "restricted mode: SELECT … INTO is not allowed"},
-		{"order: multi before type", "DROP TABLE t; SELECT 1 INTO x", Statement{}, "restricted mode: only one statement per call is allowed"},
-		{"order: type before function", "EXPLAIN DELETE FROM t WHERE pg_notify('a', 'b') IS NULL", Statement{}, "restricted mode: EXPLAIN is only allowed on SELECT, VALUES, TABLE or WITH … SELECT"},
-		{"order: into before locking", "SELECT * INTO x FROM t FOR UPDATE", Statement{}, "restricted mode: SELECT … INTO is not allowed"},
-		{"order: locking before data-modifying with", "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d FOR UPDATE", Statement{}, "restricted mode: row locking (FOR UPDATE/SHARE) is not allowed"},
-		{"order: data-modifying with before function", "WITH d AS (DELETE FROM t RETURNING *) SELECT pg_notify('a', 'b') FROM d", Statement{}, "restricted mode: data-modifying WITH (INSERT/UPDATE/DELETE/MERGE) is not allowed"},
-		{"order: into before function", "SELECT pg_notify('a', 'b') INTO x", Statement{}, "restricted mode: SELECT … INTO is not allowed"},
-		{"function in from", "SELECT * FROM pg_read_file('/etc/passwd')", Statement{}, "restricted mode: function pg_read_file() is not allowed"},
-		{"function nested", "SELECT (SELECT length(lo_get(x)) FROM (VALUES (1)) v(x))", Statement{}, "restricted mode: function lo_get() is not allowed"},
-		{"function in cte", "WITH c AS (SELECT pg_terminate_backend(123)) SELECT * FROM c", Statement{}, "restricted mode: function pg_terminate_backend() is not allowed"},
-		{"schema and case", "SELECT pg_catalog.SET_CONFIG('statement_timeout', '0', false)", Statement{}, "restricted mode: function pg_catalog.set_config() is not allowed"},
-		{"public lo_import", "SELECT public.lo_import('/etc/passwd')", Statement{}, "restricted mode: function public.lo_import() is not allowed"},
-		{"quoted upper", `SELECT "LO_IMPORT"('x')`, Statement{}, "restricted mode: function LO_IMPORT() is not allowed"},
-		{"first denied in source order", "SELECT pg_notify('a', 'b'), lo_get(1)", Statement{}, "restricted mode: function pg_notify() is not allowed"},
-		{"ordinary functions", "SELECT now(), count(*), ST_Distance(a, b), my_schema.score(x) FROM t GROUP BY 1", Statement{Kind: Select, Unresolved: []FuncRef{
-			{Name: "now", Full: "now"}, {Name: "count", Full: "count"},
-			{Name: "st_distance", Full: "st_distance"}, {Schema: "my_schema", Name: "score", Full: "my_schema.score"},
-		}}, ""},
-		{"http_get", "SELECT http_get('http://x')", Statement{}, "restricted mode: function http_get() is not allowed"},
-		{"net.http_post", "SELECT net.http_post('http://x')", Statement{}, "restricted mode: function net.http_post() is not allowed"},
-		{"pg_file_write", "SELECT pg_file_write('f', 'x', false)", Statement{}, "restricted mode: function pg_file_write() is not allowed"},
-		{"slash in quoted name", `SELECT "lo_/x"(1)`, Statement{}, "restricted mode: function lo_/x() is not allowed"},
-		{"pg_stat_activity", "SELECT pid, query FROM pg_stat_activity", Statement{}, activityErr("pg_stat_activity", "analyze_locks")},
-		{"pg_stat_activity, read without its query texts", "SELECT state, count(*) FROM pg_stat_activity GROUP BY 1", Statement{}, activityErr("pg_stat_activity", "analyze_locks")},
-		{"pg_stat_activity qualified in a subquery", "SELECT 1 WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity)", Statement{}, activityErr("pg_stat_activity", "analyze_locks")},
-		{"pg_stat_activity as TABLE", "TABLE pg_stat_activity", Statement{}, activityErr("pg_stat_activity", "analyze_locks")},
-		{"pg_stat_activity in a cte under explain", "EXPLAIN WITH a AS (SELECT * FROM pg_stat_activity) SELECT * FROM a", Statement{}, activityErr("pg_stat_activity", "analyze_locks")},
-		{"pg_stat_get_activity", "SELECT (pg_stat_get_activity(NULL)).query", Statement{}, activityErr("pg_stat_get_activity", "analyze_locks")},
-		{"pg_stat_get_backend_activity", "SELECT pg_catalog.pg_stat_get_backend_activity(1)", Statement{}, activityErr("pg_stat_get_backend_activity", "analyze_locks")},
-		{"pg_stat_statements view", "SELECT query FROM public.pg_stat_statements", Statement{}, activityErr("pg_stat_statements", "get_top_queries")},
-		{"pg_stat_statements function", "SELECT * FROM pg_stat_statements(true)", Statement{}, activityErr("pg_stat_statements", "get_top_queries")},
-		{"pg_stat_monitor", "SELECT query FROM pg_stat_monitor", Statement{}, activityErr("pg_stat_monitor", "get_top_queries")},
-		{"pg_qualstats", "SELECT * FROM pg_qualstats_pretty", Statement{}, activityErr("pg_qualstats_pretty", "get_top_queries")},
-		{"pg_stat_statements_info has no text", "SELECT dealloc FROM pg_stat_statements_info", Statement{Kind: Select}, ""},
-		{"denied function before activity", "SELECT pg_cancel_backend(pid) FROM pg_stat_activity", Statement{}, "restricted mode: function pg_cancel_backend() is not allowed"},
-		{"relation named by a value", "SELECT table_to_xml('pg_stat_activity'::regclass, true, false, '')", Statement{}, "restricted mode: function table_to_xml() is not allowed"},
-		{"schema named by a value", "SELECT schema_to_xml_and_xmlschema('pg_catalog', true, false, '')", Statement{}, "restricted mode: function schema_to_xml_and_xmlschema() is not allowed"},
-		{"field selection, every field", "SELECT (42::bigint).pg_try_advisory_lock.text", Statement{Kind: Select, Unresolved: []FuncRef{
-			{Name: "pg_try_advisory_lock", Full: "pg_try_advisory_lock", Implicit: true, Denied: true},
-			{Name: "text", Full: "text", Implicit: true},
-		}}, ""},
-		{"alias of a function in from", "SELECT x.ts_stat FROM upper('a') AS x", Statement{Kind: Select, Unresolved: []FuncRef{
-			{Name: "upper", Full: "upper"}, {Name: "ts_stat", Full: "ts_stat", Implicit: true, Denied: true},
-		}}, ""},
-		{"qualified columns once, stars left out", "SELECT t.id, t.*, s.t.id, (t).* FROM t", Statement{Kind: Select, Unresolved: []FuncRef{
-			{Name: "id", Full: "id", Implicit: true},
-		}}, ""},
-		{"activity function written as a field", "SELECT (NULL::int).pg_stat_get_activity", Statement{}, activityErr("pg_stat_get_activity", "analyze_locks")},
-		{"activity function as the field of an alias", "SELECT x.pg_stat_get_backend_activity FROM abs(1) AS x", Statement{}, activityErr("pg_stat_get_backend_activity", "analyze_locks")},
-	}
-	p := defaultPolicy(t)
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := Check(tt.sql, p)
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("unexpected error: %v", err)
-				}
-				if !reflect.DeepEqual(got, tt.want) {
-					t.Fatalf("got %+v, want %+v", got, tt.want)
-				}
-				return
-			}
-			if err == nil {
-				t.Fatalf("accepted, want error %q", tt.wantErr)
-			}
-			if err.Error() != tt.wantErr {
-				t.Fatalf("error %q, want %q", err, tt.wantErr)
-			}
-			// The call log counts as refused what is a Refusal. A syntax error and an empty query are not.
-			var r Refusal
-			if want := strings.HasPrefix(tt.wantErr, "restricted mode:") && tt.wantErr != errEmpty; errors.As(err, &r) != want {
-				t.Fatalf("%q is a Refusal: %v, want %v", err, !want, want)
-			}
-		})
-	}
-}
+		// The rules apply in this order: some statements break a later one too.
+		{"multiple-statements", "only one statement per call is allowed", []string{"SELECT 1; DROP TABLE t", "DROP TABLE t; SELECT 1 INTO x"}},
+		{"statement:EXPLAIN DELETE", "EXPLAIN is only allowed on SELECT, VALUES, TABLE or WITH … SELECT", []string{
+			"EXPLAIN ANALYZE DELETE FROM t", "EXPLAIN DELETE FROM t WHERE pg_notify('a', 'b') IS NULL"}},
+		{"select-into", "SELECT … INTO is not allowed", []string{"SELECT * INTO x FROM t FOR UPDATE", "SELECT pg_notify('a', 'b') INTO x",
+			"WITH c AS (SELECT * INTO x FROM t) SELECT 1", "EXPLAIN SELECT * INTO t2 FROM t"}},
+		{"row-locking", "row locking (FOR UPDATE/SHARE) is not allowed", []string{"SELECT * FROM t FOR SHARE",
+			"WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d FOR UPDATE"}},
+		{"data-modifying-with", "data-modifying WITH (INSERT/UPDATE/DELETE/MERGE) is not allowed", []string{
+			"WITH d AS (DELETE FROM t RETURNING *) SELECT pg_notify('a', 'b') FROM d", "EXPLAIN WITH d AS (DELETE FROM t) SELECT 1",
+			"SELECT * FROM (WITH d AS (UPDATE t SET x = 1 RETURNING *) SELECT * FROM d) s"}},
+		{"function:pg_cancel_backend", function, []string{"SELECT pg_cancel_backend(pid) FROM pg_stat_activity"}},
 
-func TestRefusalRule(t *testing.T) {
-	p := defaultPolicy(t)
-	for sql, want := range map[string]string{
-		"DROP TABLE t":                         "statement:DROP",
-		"CREATE TABLE t (id int)":              "statement:CREATE TABLE",
-		"EXPLAIN ANALYZE DELETE FROM t":        "statement:EXPLAIN DELETE",
-		"SELECT 1; DROP TABLE t":               "multiple-statements",
-		"SELECT * INTO t2 FROM t":              "select-into",
-		"SELECT * FROM t FOR SHARE":            "row-locking",
-		"WITH d AS (DELETE FROM t) SELECT 1":   "data-modifying-with",
-		"SELECT pg_catalog.pg_read_file('/x')": "function:pg_catalog.pg_read_file",
-		"SELECT query FROM pg_stat_activity":   "activity:pg_stat_activity",
+		{"statement:INSERT", statement, []string{"INSERT INTO t VALUES (1)"}}, {"statement:DROP", statement, []string{"DROP TABLE t"}},
+		{"statement:DELETE", statement, []string{"DELETE FROM t", "WITH c AS (SELECT 1) DELETE FROM t"}},
+		{"statement:ALTER TABLE", statement, []string{"ALTER TABLE t ADD COLUMN y int"}},
+		{"statement:CREATE TABLE", statement, []string{"CREATE TABLE t (x int)"}},
+		{"statement:CREATE TABLE AS", statement, []string{"CREATE MATERIALIZED VIEW v AS SELECT 1"}},
+		{"statement:VACUUM or ANALYZE", statement, []string{"VACUUM t"}}, {"statement:transaction control", statement, []string{"COMMIT"}},
+		{"statement:SET or RESET", statement, []string{"SET TRANSACTION READ WRITE", "SET ROLE postgres", "RESET ALL"}},
+
+		// Every clause that can hold a call: a generic walk must not forget any.
+		{"function:lo_get", function, []string{
+			"SELECT lo_get(1)", "SELECT * FROM lo_get(1)", "SELECT * FROM lo_get(1) WITH ORDINALITY", "SELECT * FROM ROWS FROM (lo_get(1))",
+			"SELECT * FROM accounts a, LATERAL lo_get(a.id)", "SELECT 1 FROM t WHERE lo_get(1) IS NULL", "SELECT 1 FROM t JOIN u ON lo_get(u.id) IS NULL",
+			"SELECT 1 FROM t GROUP BY lo_get(1)", "SELECT 1 FROM t GROUP BY a HAVING lo_get(1) IS NULL", "SELECT 1 FROM t ORDER BY lo_get(1)",
+			"SELECT sum(a) OVER (PARTITION BY lo_get(1)) FROM t", "SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY lo_get(1))",
+			"SELECT * FROM (VALUES (lo_get(1))) v(x)", "VALUES (lo_get(1))", "SELECT (SELECT length(lo_get(x)) FROM (VALUES (1)) v(x))",
+			"SELECT 1 WHERE EXISTS (SELECT lo_get(1))", "SELECT 1 WHERE 1 IN (SELECT lo_get(1))", "WITH c AS (SELECT lo_get(1)) SELECT * FROM c",
+			"SELECT upper(lower(lo_get(1)))", "SELECT lo_get(1)::text", "SELECT CASE WHEN true THEN lo_get(1) END", "SELECT coalesce(NULL, lo_get(1))",
+			"SELECT count(*) FILTER (WHERE lo_get(1) IS NULL) FROM t", "SELECT sum(lo_get(1)) FROM t", "SELECT 1 UNION SELECT lo_get(1)",
+			"SELECT 1 LIMIT lo_get(1)", "EXPLAIN SELECT lo_get(1)", "EXPLAIN (ANALYZE) SELECT * FROM lo_get(1)"}},
+		{"function:pg_notify", function, []string{"SELECT pg_notify('a', 'b'), lo_get(1)"}}, // the first one of the text
+		{"function:pg_catalog.set_config", function, []string{"SELECT pg_catalog.SET_CONFIG('statement_timeout', '0', false)"}},
+		{"function:LO_IMPORT", function, []string{`SELECT "LO_IMPORT"('x')`}},
+		{"function:lo_/x", function, []string{`SELECT "lo_/x"(1)`}},
+
+		{"activity:pg_stat_activity", sessions, []string{"SELECT pid, query FROM pg_stat_activity", "SELECT state, count(*) FROM pg_stat_activity GROUP BY 1",
+			"SELECT 1 WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity)", "TABLE pg_stat_activity",
+			"EXPLAIN WITH a AS (SELECT * FROM pg_stat_activity) SELECT * FROM a"}},
+		{"activity:pg_stat_get_activity", sessions, []string{"SELECT (pg_stat_get_activity(NULL)).query", "SELECT (NULL::int).pg_stat_get_activity"}},
+		{"activity:pg_stat_get_backend_activity", sessions, []string{"SELECT pg_catalog.pg_stat_get_backend_activity(1)",
+			"SELECT x.pg_stat_get_backend_activity FROM abs(1) AS x"}},
+		{"activity:pg_stat_statements", texts, []string{"SELECT query FROM public.pg_stat_statements", "SELECT * FROM pg_stat_statements(true)"}},
+		{"activity:pg_stat_monitor", texts, []string{"SELECT query FROM pg_stat_monitor"}},
+		{"activity:pg_qualstats_pretty", texts, []string{"SELECT * FROM pg_qualstats_pretty"}},
 	} {
-		_, err := Check(sql, p)
-		var r Refusal
-		if !errors.As(err, &r) || r.Rule() != want {
-			t.Errorf("%s: %v, want a refusal by the rule %q", sql, err, want)
+		_, name, _ := strings.Cut(tt.rule, ":")
+		for _, sql := range tt.sqls {
+			st, err := Check(sql, p)
+			test.Equal(t, outcome(st, err), tt.rule, sql)
+			test.Equal(t, fmt.Sprint(err), "restricted mode: "+strings.ReplaceAll(tt.text, "$", name), sql)
 		}
 	}
 }
 
-// A name the user allows is settled by its name, written as a field too.
-func TestCheckFieldAllowed(t *testing.T) {
-	p, err := NewPolicy([]string{"ts_stat"}, nil)
-	if err != nil {
-		t.Fatal(err)
+// Neither a syntax error nor an empty query is a Refusal, which the call log counts.
+func TestCheckErrors(t *testing.T) {
+	p := policy(t, "", "")
+	for sql, want := range map[string]string{
+		"": errEmpty, "  -- x\n /* y */ ": errEmpty,
+		"SELEC 1":        `syntax error: syntax error at or near "SELEC" (position 1)`,
+		"SELECT 1 +":     "syntax error: syntax error at end of input (position 11)",
+		`SELECT E'\xff'`: `syntax error: invalid byte sequence for encoding "UTF8": 0xff`, // without a position from the parser
+	} {
+		test.Equal(t, outcome(Check(sql, p)), want, sql)
+		if _, _, err := Classify(sql); want != errEmpty {
+			test.Err(t, err, want)
+		}
 	}
-	st, err := Check("SELECT x.ts_stat FROM upper('a') AS x", p)
-	if want := []FuncRef{{Name: "upper", Full: "upper"}}; err != nil || !reflect.DeepEqual(st.Unresolved, want) {
-		t.Fatalf("got %+v, %v; want %+v", st.Unresolved, err, want)
+	_, err := Check("SELECT 1", nil)
+	test.Err(t, err, "nil policy")
+}
+
+// funcRefs reads calls such as "now s.f .id !.ts_stat": "." starts a name written as a field, "!" one the name rules deny.
+func funcRefs(calls string) (out []FuncRef) {
+	for _, c := range strings.Fields(calls) {
+		c, denied := strings.CutPrefix(c, "!")
+		c, field := strings.CutPrefix(c, ".")
+		parts := append([]string{""}, strings.Split(c, ".")...)
+		out = append(out, FuncRef{Schema: parts[len(parts)-2], Name: parts[len(parts)-1], Full: c, Implicit: field, Denied: denied})
+	}
+	return out
+}
+
+// Check leaves to the gate the calls that no name rule settles, once each, in source order and with the case that pg_proc
+// holds, then the names written as fields.
+func TestCheckAccepts(t *testing.T) {
+	p := policy(t, "score pg_sleep", "")
+	for sql, calls := range map[string]string{
+		"SELECT 1;": "", "VALUES (1), (2)": "", "TABLE accounts": "", "SELECT 1 UNION SELECT 2": "", "WITH c AS (SELECT 1) SELECT * FROM c": "",
+		"SELECT dealloc FROM pg_stat_statements_info":                                     "", // it holds no query text
+		"SELECT now(), count(*), ST_Distance(a, b), my_schema.score(x) FROM t GROUP BY 1": "now count st_distance",
+		// The tree holds OFFSET before LIMIT: the order comes from the locations.
+		"SELECT lower(b), lower(a), b.f(), a.f(), db.a.g() FROM t WHERE c() ORDER BY a.f() LIMIT d() OFFSET e()": "lower b.f a.f db.a.g c d e",
+		`SELECT "MyFunc"(), utl_file.fopen('/tmp', 'x', 'w')`:                                                    "MyFunc utl_file.fopen",
+		"SELECT (42::bigint).pg_try_advisory_lock.text":                                                          "!.pg_try_advisory_lock .text",
+		"SELECT x.ts_stat, x.pg_sleep FROM upper('a') AS x":                                                      "upper !.ts_stat",
+		"SELECT t.id, t.*, s.t.id, (t).*, (x).b.a, t.b FROM t":                                                   ".id .a .b",
+		// PostgreSQL 14 to 16 read this syntax as the call of a function of that name, which a user may have created.
+		`SELECT json_value(x, '$'), json_query(x, '$'), json_exists(x, '$'), json(x), json_scalar(1), json_serialize(x), json_array(1, 2),
+			json_object('a': 1), json_arrayagg(x), json_objectagg(k: x), x IS JSON FROM t`: "json_value json_query json_exists json json_scalar " +
+			"json_serialize json_array json_object json_arrayagg json_objectagg",
+		"SELECT json_array(SELECT 1)": "json_array", "SELECT merge_action()": "merge_action",
+	} {
+		st, err := Check(sql, p)
+		test.NoErr(t, err)
+		test.Equal(t, st, Statement{Kind: Select, Unresolved: funcRefs(calls)}, sql)
+		test.Equal(t, st.Executes(), true, sql)
+	}
+	for options, analyze := range map[string]bool{
+		"": false, "(ANALYZE false)": false, "(ANALYZE off)": false, "(ANALYZE 0)": false, "ANALYZE": true, "(ANALYZE, BUFFERS)": true,
+		"(ANALYSE)": true, "(ANALYZE true, VERBOSE off)": true, "(ANALYZE on)": true, "(ANALYZE '')": true,
+	} {
+		st, err := Check("EXPLAIN "+options+" SELECT 1", p)
+		test.NoErr(t, err)
+		test.Equal(t, st, Statement{Kind: Explain, Analyze: analyze}, options)
+		test.Equal(t, st.Executes(), analyze, options) // a plain EXPLAIN evaluates no volatile function
+	}
+	st, err := Check("SHOW server_version", p)
+	test.NoErr(t, err)
+	test.Equal(t, st, Statement{Kind: Show})
+	test.Equal(t, st.Executes(), false)
+}
+
+func TestHasFuncCall(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"": false, "SELECT * FROM t": false, "SELECT a + b FROM t WHERE a > 1 ORDER BY b LIMIT 10": false, "SELECT a::text FROM t": false,
+		"SELECT f(x) FROM t": true, "SELECT count(*) FROM t": true, "SELECT * FROM generate_series(1, 5)": true, "SELECT (SELECT now())": true,
+		"SELECT f(": true, // unreadable: the cautious side
+	} {
+		test.Equal(t, HasFuncCall(sql), want, sql)
 	}
 }
 
-func TestCheckNilPolicy(t *testing.T) {
-	if _, err := Check("SELECT 1", nil); err == nil {
-		t.Fatal("nil policy accepted")
-	}
-}
-
+// Classify applies no rule: a denied call or a lock leaves a SELECT that a cursor can run.
 func TestClassify(t *testing.T) {
-	tests := []struct {
-		name, sql string
-		count     int
-		kind      Kind
-	}{
-		{"update", "UPDATE t SET x = 1", 1, Other},
-		{"select into", "SELECT * INTO t2 FROM t", 1, Other},
-		{"data-modifying cte", "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d", 1, Other},
-		{"nested data-modifying cte", "SELECT * FROM (WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d) s", 1, Other},
-		{"comment only", "-- nothing", 0, 0},
-		{"empty", "", 0, 0},
-		{"denied function still select", "SELECT pg_terminate_backend(1)", 1, Select},
-		{"locking select is cursor-able", "SELECT * FROM t FOR UPDATE", 1, Select},
-		{"explain", "EXPLAIN ANALYZE DELETE FROM t", 1, Explain},
-		{"show", "SHOW ALL", 1, Show},
-		{"values", "VALUES (1)", 1, Select},
-		{"two statements", "SELECT 1; SELECT 2", 2, 0},
-		{"transaction", "COMMIT", 1, Other},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			count, kind, err := Classify(tt.sql)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if count != tt.count || kind != tt.kind {
-				t.Fatalf("got (%d, %v), want (%d, %v)", count, kind, tt.count, tt.kind)
-			}
-		})
-	}
-}
-
-func TestSyntaxErrors(t *testing.T) {
-	tests := []struct {
-		name, sql string
-		contains  string
-	}{
-		{"typo", "SELEC 1", "(position 1)"},
-		{"end of input", "SELECT 1 +", "(position 11)"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			_, err := Check(tt.sql, defaultPolicy(t))
-			if err == nil || !strings.HasPrefix(err.Error(), "syntax error:") || !strings.Contains(err.Error(), tt.contains) {
-				t.Fatalf("error = %v", err)
-			}
-			if _, _, err2 := Classify(tt.sql); err2 == nil || err2.Error() != err.Error() {
-				t.Fatalf("Classify error = %v, want %v", err2, err)
-			}
-		})
-	}
-}
-
-func TestParseErrorFormat(t *testing.T) {
-	tests := []struct {
-		e    parseError
-		want string
-	}{
-		{parseError{Msg: "boom", Pos: 3}, "syntax error: boom (position 3)"},
-		{parseError{Msg: "boom"}, "syntax error: boom"},
-	}
-	for _, tt := range tests {
-		if got := tt.e.Error(); got != tt.want {
-			t.Errorf("got %q, want %q", got, tt.want)
+	for kind, sqls := range map[Kind][]string{
+		Select:  {"VALUES (1)", "SELECT pg_terminate_backend(1)", "SELECT * FROM t FOR UPDATE"},
+		Explain: {"EXPLAIN ANALYZE DELETE FROM t"},
+		Show:    {"SHOW ALL"},
+		Other: {"COMMIT", "UPDATE t SET x = 1", "SELECT * INTO t2 FROM t", "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+			"SELECT * FROM (WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d) s"},
+	} {
+		for _, sql := range sqls {
+			test.Equal(t, fmt.Sprint(Classify(sql)), fmt.Sprint(1, kind, nil), sql)
 		}
 	}
-}
-
-func TestParseStatements(t *testing.T) {
-	tree, err := parse("SELECT 1; SELECT 2;  SELECT 3")
-	if err != nil {
-		t.Fatal(err)
-	}
-	stmts := tree.(map[string]any)["stmts"].([]any)
-	if len(stmts) != 3 {
-		t.Fatalf("got %d statements, want 3", len(stmts))
-	}
-	for i, s := range stmts[1:] {
-		if loc, _ := s.(map[string]any)["stmt_location"].(float64); loc == 0 {
-			t.Errorf("statement %d has no stmt_location", i+1)
-		}
+	for sql, count := range map[string]int{"": 0, "-- nothing": 0, "SELECT 1; SELECT 2": 2} {
+		test.Equal(t, fmt.Sprint(Classify(sql)), fmt.Sprint(count, 0, nil), sql)
 	}
 }
