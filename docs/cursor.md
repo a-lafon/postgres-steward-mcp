@@ -11,7 +11,7 @@ These clients read their MCP servers from a JSON file. One command checks the da
 npx -y postgres-steward-mcp setup --print
 ```
 
-Give it [a role that can only read](../read-only-role/), not the user of your application.
+Give it [a role that can only read](../read-only-role/), not the user of your application. On Supabase, [the address and the role take a few more lines](../supabase-read-only/).
 
 ## Cursor
 

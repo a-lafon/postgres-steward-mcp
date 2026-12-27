@@ -9,6 +9,7 @@ PostgreSQL 14 to 18. Ten tools: list_schemas, list_objects, get_object_details, 
 - [Connect Claude Code to PostgreSQL, read-only](https://a-lafon.github.io/postgres-steward-mcp/claude-code/): one command, a plugin, or by hand
 - [Connect Codex to PostgreSQL, read-only](https://a-lafon.github.io/postgres-steward-mcp/codex/)
 - [Cursor, VS Code and Claude Desktop](https://a-lafon.github.io/postgres-steward-mcp/cursor/): the JSON entry and where it goes
+- [Connect Claude Code or Cursor to Supabase, read-only](https://a-lafon.github.io/postgres-steward-mcp/supabase-read-only/): a role that reads only the tables you choose, instead of a user that reads them all; the pooler address, the row-level security policy, tested on Supabase's Docker images
 - [Find slow PostgreSQL queries with Claude Code](https://a-lafon.github.io/postgres-steward-mcp/find-slow-queries/): step by step, from pg_stat_statements to the index
 - [Is this PostgreSQL migration safe to run in production?](https://a-lafon.github.io/postgres-steward-mcp/postgres-migration-locks/): which ALTER TABLE and CREATE INDEX statements stop reads or writes, measured on PostgreSQL 14 to 19, and the safe way to write each one
 - [PostgreSQL skills for Claude Code, Codex and Cursor](https://a-lafon.github.io/postgres-steward-mcp/postgres-skills/): slow query, index audit, live incident, migration review, with an agent's answer on a blocked database and on an index audit

@@ -18,7 +18,7 @@ psql -v ON_ERROR_STOP=1 -d app -f role.sql
 psql -d app -c '\password steward_observer'
 ```
 
-Without `--table`, the role reads no table at all, and still sees the schema, the slow queries, the locks and the health of the database. [Why the role matters](../read-only-role/).
+Without `--table`, the role reads no table at all, and still sees the schema, the slow queries, the locks and the health of the database. [Why the role matters](../read-only-role/). On Supabase, [a few lines differ](../supabase-read-only/).
 
 ## 1. One command
 
