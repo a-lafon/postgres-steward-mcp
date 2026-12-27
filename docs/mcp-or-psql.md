@@ -29,6 +29,6 @@ Create the role anyway. `psql` with a role that can only read is safer than any 
 
 ## And skills?
 
-A skill is a text that tells the agent how to work: what to look at first, what to conclude. It has no access to the database of its own. An MCP server gives the access. They go together: Postgres Steward comes with four skills, for a slow query, an index audit, an incident and the review of a migration.
+A skill is a text that tells the agent how to work: what to look at first, what to conclude. It has no access to the database of its own. An MCP server gives the access. They go together: Postgres Steward comes with [four skills](../postgres-skills/), for a slow query, an index audit, an incident and the review of a migration.
 
 [Connect Claude Code](../claude-code/) or [Codex](../codex/), or [compare the servers](../compare/).
