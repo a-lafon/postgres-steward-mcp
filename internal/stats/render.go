@@ -1,7 +1,7 @@
 package stats
 
 import (
-	"strconv"
+	"fmt"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
@@ -12,10 +12,10 @@ import (
 const queryCap = 500
 
 func renderTopQueries(res topQueries, cfg *config.Config) (string, error) {
-	caps := make([]int, len(res.Columns))
-	caps[len(caps)-1] = queryCap // the query text is the last column
+	res.Caps = make([]int, len(res.Columns))
+	res.Caps[len(res.Caps)-1] = queryCap // the query text is the last column
 	// Names go through CSVLine so that a newline in one cannot forge a line of the prefix.
-	prefix := "-- by " + res.SortBy + ", database " + format.Field(res.Database) + ", statistics since " + res.Since
+	res.Prefix = "-- by " + res.SortBy + ", database " + format.Field(res.Database) + ", statistics since " + res.Since
 	hidden := 0
 	for _, r := range res.Rows {
 		if string(r[len(r)-1]) == db.MaskedText {
@@ -26,18 +26,11 @@ func renderTopQueries(res topQueries, cfg *config.Config) (string, error) {
 	if hidden > 0 {
 		count := "query texts"
 		if hidden < len(res.Rows) {
-			count = strconv.Itoa(hidden) + " of " + strconv.Itoa(len(res.Rows)) + " query texts"
+			count = fmt.Sprintf("%d of %d query texts", hidden, len(res.Rows))
 		}
-		prefix += "\n-- " + count + " hidden: grant pg_read_all_stats to " + format.Field(res.User) + " to read them"
+		res.Prefix += "\n-- " + count + " hidden: grant pg_read_all_stats to " + format.Field(res.User) + " to read them"
 	}
-	t := format.Table{
-		Columns: res.Columns,
-		Rows:    res.Rows,
-		Caps:    caps,
-		Limit:   len(res.Rows),
-		More:    res.More,
-		Prefix:  prefix,
-		Refine:  "-- Change limit (at most " + strconv.Itoa(maxLimit) + ") or sort_by to see other queries.",
-	}
-	return format.Render(t, cfg.MaxBytes, cfg.MaxCell, res.Elapsed)
+	res.Limit = len(res.Rows)
+	res.Refine = fmt.Sprintf("-- Change limit (at most %d) or sort_by to see other queries.", maxLimit)
+	return format.Render(res.Table, cfg.MaxBytes, cfg.MaxCell, res.Elapsed)
 }

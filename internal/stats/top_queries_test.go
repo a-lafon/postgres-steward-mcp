@@ -27,13 +27,11 @@ func TestInvalidArguments(t *testing.T) {
 // other cells.
 func TestRender(t *testing.T) {
 	res := topQueries{
-		SortBy: "total_time", Database: "d\n-- forged", User: "a\n-- forged", Since: "unknown",
-		Columns: []string{"calls", "wal_pct", "query"},
-		Rows: [][]format.Cell{
+		SortBy: "total_time", Database: "d\n-- forged", User: "a\n-- forged", Since: "unknown", Elapsed: 4 * time.Millisecond,
+		Table: format.Table{Columns: []string{"calls", "wal_pct", "query"}, More: true, Rows: [][]format.Cell{
 			{format.Cell(strings.Repeat("9", 50)), nil, format.Cell(strings.Repeat("a", 600))},
 			{format.Cell("1"), format.Cell("0.1"), format.Cell(db.MaskedText)},
-		},
-		More: true, Elapsed: 4 * time.Millisecond,
+		}},
 	}
 	got, err := renderTopQueries(res, testmcp.Config(t, "--max-cell=16", testmcp.NoDB))
 	test.NoErr(t, err)

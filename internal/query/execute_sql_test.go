@@ -94,8 +94,7 @@ func TestTimeoutHint(t *testing.T) {
 		{"canceling statement due to user request", "", ""},
 	} {
 		sent := &pgconn.PgError{Code: "57014", Message: tt.message, Hint: tt.hint}
-		x := &executor{}
-		got, _ := errors.AsType[*pgconn.PgError](x.timeoutHint(fmt.Errorf("run: %w", &db.TimeoutError{Limit: "3s", Err: sent})))
+		got, _ := errors.AsType[*pgconn.PgError](timeoutHint(fmt.Errorf("run: %w", &db.TimeoutError{Limit: "3s", Err: sent})))
 		test.Equal(t, got.Hint, tt.want, tt.message)
 		test.Equal(t, sent.Hint, tt.hint, "the error of pgx")
 	}

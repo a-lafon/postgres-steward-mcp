@@ -17,12 +17,8 @@ const (
 	maxLogged = 200     // header bytes kept in a refusal log line
 )
 
-// guard holds the allowlists of one listener, all lower-case.
-type guard struct {
-	hosts   map[string]bool // host:port
-	anyPort map[string]bool // host, any port
-	origins map[string]bool
-}
+// guard holds the allowlists of one listener, all lower-case: hosts with their port, hosts on any port, and origins.
+type guard struct{ hosts, anyPort, origins map[string]bool }
 
 // newGuard builds the guard for a listener bound to bindHost:port.
 func newGuard(bindHost, port string, extraHosts, extraOrigins []string) *guard {
@@ -52,14 +48,11 @@ func newGuard(bindHost, port string, extraHosts, extraOrigins []string) *guard {
 
 func (g *guard) hostAllowed(host string) bool {
 	host = strings.ToLower(host)
-	if g.hosts[host] {
-		return true
+	name, _, err := net.SplitHostPort(host)
+	if err != nil {
+		name = host
 	}
-	name := host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		name = h
-	}
-	return g.anyPort[strings.Trim(name, "[]")]
+	return g.hosts[host] || g.anyPort[strings.Trim(name, "[]")]
 }
 
 // wrap returns next behind the Host check, the Origin check and the body cap.
@@ -69,36 +62,28 @@ func (g *guard) wrap(next http.Handler) http.Handler {
 			g.refuse(w, "Host", r.Host)
 			return
 		}
-		if vals, ok := r.Header["Origin"]; ok {
-			for _, o := range vals {
-				if !g.origins[strings.ToLower(o)] {
-					g.refuse(w, "Origin", o)
-					return
-				}
+		for _, o := range r.Header["Origin"] {
+			if !g.origins[strings.ToLower(o)] {
+				g.refuse(w, "Origin", o)
+				return
 			}
 		}
-		if r.Body != nil && r.Body != http.NoBody {
-			// Read the capped body here so an oversized one gets 413 before the MCP handler sees it.
-			body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
-			var tooBig *http.MaxBytesError
-			if errors.As(err, &tooBig) {
-				http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-				return
-			}
-			if err != nil {
-				http.Error(w, "cannot read request body", http.StatusBadRequest)
-				return
-			}
+		// Read the capped body here so an oversized one gets 413 before the MCP handler sees it.
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+		switch _, tooBig := errors.AsType[*http.MaxBytesError](err); {
+		case tooBig:
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		case err != nil:
+			http.Error(w, "cannot read request body", http.StatusBadRequest)
+		default:
 			r.Body = io.NopCloser(bytes.NewReader(body))
+			next.ServeHTTP(w, r)
 		}
-		next.ServeHTTP(w, r)
 	})
 }
 
 func (g *guard) refuse(w http.ResponseWriter, header, value string) {
-	if len(value) > maxLogged {
-		value = value[:maxLogged]
-	}
+	value = value[:min(len(value), maxLogged)]
 	log.Printf("refused request: %s %q is not allowed", header, value) //nolint:gosec // G706: %q escapes the line breaks
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
