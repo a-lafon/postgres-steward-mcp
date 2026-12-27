@@ -34,7 +34,7 @@ env = { DATABASE_URI = "postgres://steward_observer@localhost:5432/app" }
 
 The URI holds no password: the server reads it from `~/.pgpass`, as `psql` does.
 
-Neither brings the four skills. To add them: `npx skills add a-lafon/postgres-steward-mcp`.
+Neither brings [the four skills](../postgres-skills/). To add them: `npx skills add a-lafon/postgres-steward-mcp`.
 
 ## The time limit
 
