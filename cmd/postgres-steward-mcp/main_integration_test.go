@@ -198,6 +198,23 @@ func TestNoConnectionBeforeFirstCall(t *testing.T) {
 	test.Equal(t, connected(), true, "after the first call")
 }
 
+// The fixture is a primary: a function found before the one of PostgreSQL says that it is a replica.
+func TestReplicaNote(t *testing.T) {
+	const note = "-- this server is a replica: the scans, statements, dead rows and locks of the primary are not counted here\n"
+	admin := testpg.Conn(t, testpg.Admin(t))
+	testpg.Exec(t, admin, "CREATE SCHEMA replica_it", "GRANT USAGE ON SCHEMA replica_it TO pgdba_ro",
+		"CREATE FUNCTION replica_it.pg_is_in_recovery() RETURNS boolean LANGUAGE sql AS 'SELECT true'")
+	t.Cleanup(func() { testpg.Exec(t, admin, "DROP SCHEMA replica_it CASCADE") })
+	primary := testpg.RO(t)
+	replica := primary + "&search_path=replica_it,pg_catalog,public"
+	for _, tool := range []string{"get_top_queries", "analyze_db_health", "analyze_workload_indexes", "analyze_locks"} {
+		test.Lacks(t, start(t, primary).OK(t, tool, nil), "replica:")
+		text := start(t, "--max-bytes=1024", replica).OK(t, tool, nil)
+		test.Match(t, text, `\A`+note)
+		test.Equal(t, len(text) <= 1024, true, tool, " keeps to --max-bytes")
+	}
+}
+
 // A refused statement never reaches PostgreSQL, so the call log is the only trace of it: it names the rule, whether
 // the text of the statement or the catalog decided, and not the statement.
 func TestRefusalInCallLog(t *testing.T) {

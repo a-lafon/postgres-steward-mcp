@@ -245,7 +245,7 @@ func TestBufferCulprits(t *testing.T) {
 // A cancelled call ends with an error, not with a report of failed checks.
 func TestCancelledCall(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	_, err := runChecks(ctx, testmcp.New(t, Register, testpg.RO(t)).Reg.DB(), []check{{"connection", func(ctx context.Context, tx pgx.Tx) (result, error) {
+	_, _, err := runChecks(ctx, testmcp.New(t, Register, testpg.RO(t)).Reg.DB(), []check{{"connection", func(ctx context.Context, tx pgx.Tx) (result, error) {
 		cancel()
 		return checkConnection(ctx, tx)
 	}}})
