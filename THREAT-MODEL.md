@@ -22,7 +22,7 @@ It writes a bad query, repeats it in a loop, or runs a `DROP` that it believes u
 
 **What remains possible:** heavy but legal queries, up to 5 at a time, as often as the agent asks. Nothing limits the number of calls.
 
-**Evidence:** [143 attack statements](testdata/safesql/attacks.sql), each refused with no side effect, on PostgreSQL 14 to 18.
+**Evidence:** [155 attack statements](testdata/safesql/attacks.sql), each refused with no side effect, on PostgreSQL 14 to 18.
 
 ## 2. The agent is manipulated
 

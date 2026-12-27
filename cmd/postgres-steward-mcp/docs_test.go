@@ -62,6 +62,16 @@ func TestDocsJSONSnippetsParse(t *testing.T) {
 	}
 }
 
+// The documents give the number of attack statements CI plays.
+func TestDocsCountTheAttackStatements(t *testing.T) {
+	want := strconv.Itoa(strings.Count(readDoc(t, "testdata/safesql/attacks.sql"), "-- case: ")) + " attack statements"
+	for _, name := range []string{"README.md", "THREAT-MODEL.md"} {
+		if !strings.Contains(readDoc(t, name), want) {
+			t.Errorf("%s does not say %q", name, want)
+		}
+	}
+}
+
 // registeredFlags returns the names of the flags declared on the flag set of config.Parse. The flag set is
 // local to Parse, so the declarations are read from its source: fs.XxxVar(&dst, "name", ...).
 func registeredFlags(t *testing.T) []string {
