@@ -82,7 +82,12 @@ func TestRoleObserver(t *testing.T) {
 	if !isErr || text != want {
 		t.Errorf("execute_sql = %v %q", isErr, text)
 	}
-	if isErr, text = p.callTool("explain_query", map[string]any{"sql": "SELECT * FROM app.orders"}); !isErr || !strings.Contains(text, "SQLSTATE 42501") {
+	// Outside public, PostgreSQL refuses the schema before the table: the hint names the schema.
+	isErr, text = p.callTool("explain_query", map[string]any{"sql": "SELECT * FROM app.orders"})
+	want = "HINT: role role_observer may not use schema app. A DBA can open one of its tables with " +
+		`postgres-steward-mcp role --table app.<table>, which grants USAGE ON SCHEMA "app" and SELECT on that table. ` +
+		"The rows of that table will then be sent to the model provider with the tool results."
+	if !isErr || !strings.HasPrefix(text, "ERROR: permission denied for schema app (SQLSTATE 42501)") || !strings.Contains(text, want) {
 		t.Errorf("explain_query = %v %q", isErr, text)
 	}
 	// What the observer level keeps: the schema, the sequences (through their own grant), the health checks.
