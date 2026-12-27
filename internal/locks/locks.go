@@ -3,15 +3,17 @@
 package locks
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
 	"fmt"
-	"sort"
+	"math"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
+	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
@@ -28,208 +30,133 @@ const toolDescription = "Reports the lock waits in progress: which sessions are 
 	"erased from their queries. Read-only diagnosis of a single snapshot: it " +
 	"never cancels or terminates anything."
 
-const inputSchema = `{"type":"object","properties":{}}`
-
-// readOnlyRunner is the only database capability the tool needs: it never writes, whatever the access mode.
-type readOnlyRunner interface {
-	ReadOnly(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error
-}
-
-// row is one pair of a session waiting on a lock and a session directly blocking it. A nil pointer is a
-// detail of pg_stat_activity the role may not read; rootPID is resolved in Go, not by the statement.
-type row struct {
-	blockedPID           int32
-	waiting              *string
-	lock                 string
-	blockingPID, rootPID int32
-	blockingState, txAge *string
-	blockingQuery        *string
-	txSeconds            *float64 // age of the blocker's transaction, for ordering only
-}
-
-// chain is one blocking chain, named by the session at its head.
-type chain struct {
-	root      int32
-	state     *string
-	txAge     *string
-	txSeconds *float64
-	waiting   int // distinct sessions waiting behind the root
-}
-
-// session is a session of the current database with an open transaction. A nil pointer is a NULL column.
-type session struct {
-	pid                                                             int32
-	user, application, state, txStart, txAge, queryAge, wait, query *string
-}
-
-// snapshot is the computed result of one call.
-type snapshot struct {
-	rows           []row
-	chains         []chain
-	sessions       []session // open transactions, oldest first
-	hiddenSessions int       // sessions of other roles whose transaction the role may not read
-	hasStats       bool
-	role           string
-	elapsed        time.Duration
-}
-
-// read runs the snapshot statement and resolves the chains. Rows come back ordered by wait duration, longest
-// first, falling back to blocked_pid ascending when no duration is readable.
-func read(ctx context.Context, run readOnlyRunner) (snapshot, error) {
-	var s snapshot
-	start := time.Now()
-	err := run.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		s.rows = nil
-		rs, err := tx.Query(ctx, locksSQL)
-		if err != nil {
-			return err
-		}
-		defer rs.Close()
-		for rs.Next() {
-			var r row
-			if err := rs.Scan(&r.blockedPID, &r.waiting, &r.lock, &r.blockingPID, &r.blockingState,
-				&r.txAge, &r.blockingQuery, &s.hasStats, &s.role, &r.txSeconds); err != nil {
-				return err
-			}
-			if r.blockingQuery != nil {
-				q := safesql.EraseLiterals(*r.blockingQuery)
-				r.blockingQuery = &q
-			}
-			s.rows = append(s.rows, r)
-		}
-		if err := rs.Err(); err != nil {
-			return err
-		}
-		rs.Close()
-		return readSessions(ctx, tx, &s)
-	})
-	if err != nil {
-		return snapshot{}, fmt.Errorf("analyze locks: %w", err)
-	}
-	resolveRoots(s.rows)
-	s.chains = buildChains(s.rows)
-	s.elapsed = time.Since(start)
-	return s, nil
-}
-
-// readSessions reads the open transactions of the current database into s, in the transaction of the lock
-// snapshot: pg_stat_activity is read once per transaction, so both parts show the same moment.
-func readSessions(ctx context.Context, tx pgx.Tx, s *snapshot) error {
-	s.sessions, s.hiddenSessions = nil, 0
-	rs, err := tx.Query(ctx, transactionsSQL)
-	if err != nil {
-		return err
-	}
-	defer rs.Close()
-	for rs.Next() {
-		var x session
-		var hidden bool
-		if err := rs.Scan(&x.pid, &x.user, &x.application, &x.state, &x.txStart, &x.txAge, &x.queryAge, &x.wait, &x.query,
-			&hidden, &s.role); err != nil {
-			return err
-		}
-		if hidden {
-			s.hiddenSessions++
-			continue
-		}
-		if x.query != nil {
-			q := safesql.EraseLiterals(*x.query)
-			x.query = &q
-		}
-		s.sessions = append(s.sessions, x)
-	}
-	return rs.Err()
-}
-
-// resolveRoots fills each row's rootPID by following the blocking chain to a session that is not itself
-// waiting. The visited set stops a cycle at the last distinct blocker found, so the row is still reported.
-func resolveRoots(rows []row) {
-	blockers := map[int32][]int32{}
-	for _, r := range rows {
-		blockers[r.blockedPID] = append(blockers[r.blockedPID], r.blockingPID)
-	}
-	for i := range rows {
-		r := &rows[i]
-		cur := r.blockingPID
-		visited := map[int32]bool{r.blockedPID: true, cur: true}
-		for {
-			next := blockers[cur]
-			if len(next) == 0 || visited[next[0]] {
-				break
-			}
-			cur = next[0]
-			visited[cur] = true
-		}
-		r.rootPID = cur
-	}
-}
-
-// buildChains groups the resolved rows by root, longest-held transaction first. A root's own details are
-// read from any row naming it as a direct blocker, wherever that row sits: inside a cycle the root of a
-// group is blocked itself, so its details live in another group's row.
-func buildChains(rows []row) []chain {
-	details := map[int32]*row{}
-	for i := range rows {
-		r := &rows[i]
-		if _, ok := details[r.blockingPID]; !ok {
-			details[r.blockingPID] = r
-		}
-	}
-	byRoot := map[int32]*chain{}
-	seen := map[[2]int32]bool{} // (root, blocked pid), so two blockers of one session count once
-	var order []int32
-	for _, r := range rows {
-		c, ok := byRoot[r.rootPID]
-		if !ok {
-			c = &chain{root: r.rootPID}
-			if d, found := details[r.rootPID]; found {
-				c.state, c.txAge, c.txSeconds = d.blockingState, d.txAge, d.txSeconds
-			}
-			byRoot[r.rootPID] = c
-			order = append(order, r.rootPID)
-		}
-		if key := [2]int32{r.rootPID, r.blockedPID}; !seen[key] {
-			seen[key] = true
-			c.waiting++
-		}
-	}
-	out := make([]chain, 0, len(order))
-	for _, pid := range order {
-		out = append(out, *byRoot[pid])
-	}
-	// Longest-held first; a root whose transaction age is hidden sorts last, then by pid for a stable report.
-	sort.SliceStable(out, func(i, j int) bool {
-		a, b := out[i].txSeconds, out[j].txSeconds
-		switch {
-		case a != nil && b != nil && *a != *b:
-			return *a > *b
-		case (a == nil) != (b == nil):
-			return a != nil
-		default:
-			return out[i].root < out[j].root
-		}
-	})
-	return out
-}
-
-func tool(cfg *config.Config, run readOnlyRunner) server.Tool {
-	return server.Tool{
+// Register adds the tool analyze_locks to r.
+func Register(r *server.Registry) {
+	r.Add(server.Tool{
 		Group:       "locks",
 		Name:        "analyze_locks",
 		Title:       "Lock waits",
 		Description: toolDescription,
-		Schema:      inputSchema,
+		Schema:      `{"type":"object","properties":{}}`,
 		Handler: server.Handle(func(ctx context.Context, _ struct{}) (string, error) {
-			s, err := read(ctx, run)
+			s, err := read(ctx, r.DB())
 			if err != nil {
 				return "", err
 			}
-			return renderSnapshot(s, cfg)
+			return renderSnapshot(s, r.Config())
 		}),
+	})
+}
+
+// row is a row of locks.sql: a session waiting on a lock and a session directly blocking it. A nil pointer is a
+// detail of pg_stat_activity the role may not read.
+type row struct {
+	Blocked             int32
+	Waiting             *string
+	Lock                string
+	Blocking            int32
+	State, TxAge, Query *string // of the blocking session
+	HasStats            bool
+	Role                string
+	TxSeconds           *float64 // TxAge, for ordering only
+	Root                int32    `db:"-"` // the head of the chain, resolved in Go
+}
+
+// session is a row of transactions.sql: a session of the current database with an open transaction, or, when Hidden,
+// a session of another role whose transaction the role may not read.
+type session struct {
+	PID                                                             int32
+	User, Application, State, TxStart, TxAge, QueryAge, Wait, Query *string
+	Hidden                                                          bool
+	Role                                                            string
+}
+
+// chain is one blocking chain: a row that names its root as the blocker, and the distinct sessions waiting behind it.
+type chain struct {
+	row
+	waiting int
+}
+
+// snapshot is the computed result of one call.
+type snapshot struct {
+	rows     []row // longest wait first
+	chains   []chain
+	sessions []session // oldest transaction first
+	elapsed  time.Duration
+}
+
+func read(ctx context.Context, d *db.DB) (s snapshot, err error) {
+	start := time.Now()
+	err = d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		if s.rows, err = db.Select[row](ctx, tx, locksSQL); err != nil {
+			return err
+		}
+		// pg_stat_activity is read once per transaction, so both parts show the same moment.
+		s.sessions, err = db.Select[session](ctx, tx, transactionsSQL)
+		return err
+	})
+	if err != nil {
+		return s, fmt.Errorf("analyze locks: %w", err)
+	}
+	for _, r := range s.rows {
+		eraseLiterals(r.Query)
+	}
+	for _, x := range s.sessions {
+		eraseLiterals(x.Query)
+	}
+	s.chains = chains(s.rows)
+	s.elapsed = time.Since(start)
+	return s, nil
+}
+
+func eraseLiterals(query *string) {
+	if query != nil {
+		*query = safesql.EraseLiterals(*query)
 	}
 }
 
-// Register adds the tool analyze_locks to r.
-func Register(r *server.Registry) {
-	r.Add(tool(r.Config(), r.DB()))
+// chains fills the Root of each row, the first session up the chain that is not itself waiting, and groups the rows by
+// root, longest-held transaction first.
+func chains(rows []row) []chain {
+	blocker := map[int32]int32{} // the first blocker of each waiting session
+	details := map[int32]row{}   // a row with the details of each blocker: in a cycle, it is in another group
+	for _, r := range rows {
+		if _, ok := blocker[r.Blocked]; !ok {
+			blocker[r.Blocked] = r.Blocking
+		}
+		if _, ok := details[r.Blocking]; !ok {
+			details[r.Blocking] = r
+		}
+	}
+	waiting := map[int32]map[int32]bool{} // the sessions behind each root: one with two blockers counts once
+	for i := range rows {
+		r := &rows[i]
+		r.Root = r.Blocking
+		// visited stops a cycle at the last distinct blocker, so that the row is still reported.
+		visited := map[int32]bool{r.Blocked: true, r.Root: true}
+		for next, ok := blocker[r.Root]; ok && !visited[next]; next, ok = blocker[r.Root] {
+			visited[next] = true
+			r.Root = next
+		}
+		if waiting[r.Root] == nil {
+			waiting[r.Root] = map[int32]bool{}
+		}
+		waiting[r.Root][r.Blocked] = true
+	}
+	var out []chain
+	for root, sessions := range waiting {
+		out = append(out, chain{details[root], len(sessions)})
+	}
+	slices.SortFunc(out, func(a, b chain) int {
+		return cmp.Or(cmp.Compare(b.age(), a.age()), cmp.Compare(a.Blocking, b.Blocking))
+	})
+	return out
+}
+
+// age sorts a chain whose age is hidden last.
+func (c chain) age() float64 {
+	if c.TxSeconds == nil {
+		return math.Inf(-1)
+	}
+	return *c.TxSeconds
 }

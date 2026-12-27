@@ -13,17 +13,16 @@ const updateOrders = "UPDATE orders SET status = $1 WHERE id = $2"
 
 // wait is a row of the snapshot: blocked waits for blocking, whose transaction is seconds old, 0 for a hidden age.
 func wait(blocked, blocking int32, seconds int) row {
-	r := row{blockedPID: blocked, blockingPID: blocking, lock: "transactionid ShareLock", waiting: new("00:01:00"), blockingQuery: new(updateOrders)}
+	r := row{Blocked: blocked, Blocking: blocking, Lock: "transactionid ShareLock", Waiting: new("00:01:00"), Query: new(updateOrders), HasStats: true, Role: "pgdba_ro"}
 	if seconds > 0 {
-		r.blockingState, r.txAge, r.txSeconds = new("active"), new(fmt.Sprint(seconds, "s")), new(float64(seconds))
+		r.State, r.TxAge, r.TxSeconds = new("active"), new(fmt.Sprint(seconds, "s")), new(float64(seconds))
 	}
 	return r
 }
 
 // snap is what read returns for these rows.
 func snap(rows ...row) snapshot {
-	resolveRoots(rows)
-	return snapshot{rows: rows, chains: buildChains(rows), hasStats: true, role: "pgdba_ro", elapsed: 12 * time.Millisecond}
+	return snapshot{rows: rows, chains: chains(rows), elapsed: 12 * time.Millisecond}
 }
 
 func TestChains(t *testing.T) {
@@ -50,7 +49,7 @@ func TestChains(t *testing.T) {
 			s := snap(tt.rows...)
 			var roots []int32
 			for _, r := range s.rows {
-				roots = append(roots, r.rootPID)
+				roots = append(roots, r.Root)
 			}
 			test.Equal(t, roots, tt.roots)
 			test.Equal(t, chainNote(s.chains), "-- "+tt.note)
@@ -72,36 +71,37 @@ const (
 
 func TestRender(t *testing.T) {
 	second := wait(4835, 4790, 303)
-	second.lock = "relation AccessExclusiveLock on public.orders"
+	second.Lock = "relation AccessExclusiveLock on public.orders"
 	s := snap(wait(4821, 4790, 303), second)
-	s.sessions = []session{{pid: 4790, user: new("app"), application: new("api"), state: new("idle in transaction"), txStart: new("2026-03-02 10:09:00.123456+00"),
-		txAge: new("00:05:03"), queryAge: new("00:05:02"), wait: new("Client: ClientRead"), query: new(updateOrders)}}
+	s.sessions = []session{{PID: 4790, User: new("app"), Application: new("api"), State: new("idle in transaction"), TxStart: new("2026-03-02 10:09:00.123456+00"),
+		TxAge: new("00:05:03"), QueryAge: new("00:05:02"), Wait: new("Client: ClientRead"), Query: new(updateOrders)}}
 	const (
-		note     = "-- 1 chain, root pid 4790, active for 303s, 2 sessions waiting\n"
+		chain    = "-- 1 chain, root pid 4790, active for 303s, 2 sessions waiting\n"
 		first    = "4821,00:01:00,transactionid ShareLock,4790,4790,active,303s," + updateOrders + "\n"
 		sessions = "-- open transactions, oldest first\n" + sessionHeader +
 			"4790,app,api,idle in transaction,2026-03-02 10:09:00.123456+00,00:05:03,00:05:02,Client: ClientRead," + updateOrders + "\n-- 1 row, 12 ms\n"
-		full = note + lockHeader + first + "4835,00:01:00,relation AccessExclusiveLock on public.orders,4790,4790,active,303s," + updateOrders + "\n-- 2 rows, 12 ms\n" + sessions
+		full = chain + lockHeader + first + "4835,00:01:00,relation AccessExclusiveLock on public.orders,4790,4790,active,303s," + updateOrders + "\n-- 2 rows, 12 ms\n" + sessions
 	)
 	test.Equal(t, render(t, s), full)
-	test.Equal(t, render(t, s, "--max-rows=1"), note+lockHeader+first+
+	test.Equal(t, render(t, s, "--max-rows=1"), chain+lockHeader+first+
 		"-- 1 row, truncated (more than 1), 12 ms\n-- Refine with WHERE, LIMIT or an aggregate to see the rest.\n"+sessions)
 	test.Contains(t, render(t, s, "--max-cell=16"), "UPDATE orders SE…[+27 chars]")
 
 	// Lacking the role is not the same as losing data: a role that owns every session reads them whole.
-	s.hasStats = false
+	s.rows[0].HasStats = false
 	test.Equal(t, render(t, s), full)
-	const hidden = "-- session details hidden: grant pg_read_all_stats to pgdba_ro to read waits, states and query texts\n"
+	const note = "-- session details hidden: grant pg_read_all_stats to pgdba_ro to read waits, states and query texts\n"
 	for _, hide := range []func(*row){
-		func(r *row) { r.waiting = nil }, func(r *row) { r.blockingState = nil }, func(r *row) { r.txAge = nil }, func(r *row) { r.blockingQuery = nil },
+		func(r *row) { r.Waiting = nil }, func(r *row) { r.State = nil }, func(r *row) { r.TxAge = nil }, func(r *row) { r.Query = nil },
 	} {
 		one := snap(wait(1, 2, 3))
-		one.hasStats = false
+		one.rows[0].HasStats = false
 		hide(&one.rows[0])
-		test.Contains(t, render(t, one), "\n"+hidden+lockHeader)
+		test.Contains(t, render(t, one), "\n"+note+lockHeader)
 	}
 
-	test.Equal(t, render(t, snapshot{hiddenSessions: 3, role: "pgdba_ro"}), "-- no lock wait in progress\n-- open transactions, oldest first\n"+
+	hidden := session{PID: 1, Hidden: true, Role: "pgdba_ro"}
+	test.Equal(t, render(t, snapshot{sessions: []session{hidden, hidden, hidden}}), "-- no lock wait in progress\n-- open transactions, oldest first\n"+
 		"-- 3 sessions of other roles not listed: grant pg_read_all_stats to pgdba_ro to read their transactions\n"+sessionHeader+"-- 0 rows, 0.0 ms\n")
 }
 
@@ -114,7 +114,7 @@ func TestRenderWithinMaxBytes(t *testing.T) {
 		storm = append(storm, wait(10001+2*i, 10000+2*i, 303))
 	}
 	s := snap(behindOne...)
-	s.sessions = append(make([]session, 0, 50), session{pid: 4790})
+	s.sessions = append(make([]session, 0, 50), session{PID: 4790})
 	s.sessions = s.sessions[:50]
 	got := render(t, s, "--max-bytes=1024")
 	test.Contains(t, got, "truncated (1024-byte limit)", "\n4790,")
