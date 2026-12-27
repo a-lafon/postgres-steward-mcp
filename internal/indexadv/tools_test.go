@@ -1,13 +1,10 @@
 package indexadv
 
 import (
-	"errors"
 	"math"
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
@@ -94,8 +91,6 @@ func TestPrecheck(t *testing.T) {
 		{"pg_stat_statements 1.8", statements("1.8"), true, "analyze_workload_indexes needs pg_stat_statements 1.9 or later (installed: 1.8): run ALTER EXTENSION pg_stat_statements UPDATE"},
 		{"pg_stat_statements 1.8 not needed for queries", statements("1.8"), false, ""},
 		{"pg_stat_statements 1.9", statements("1.9"), true, ""},
-		{"pg_stat_statements 1.10 is above 1.9", statements("1.10"), true, ""},
-		{"pg_stat_statements 2.0", statements("2.0"), true, ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -105,31 +100,6 @@ func TestPrecheck(t *testing.T) {
 				t.Errorf("got %v, want %q", err, tc.err)
 			}
 		})
-	}
-}
-
-func TestStatsError(t *testing.T) {
-	other := errors.New("connection reset")
-	tests := []struct {
-		name string
-		err  error
-		want string
-	}{
-		{"not preloaded", &pgconn.PgError{Code: "55000", Message: "pg_stat_statements must be loaded via shared_preload_libraries"},
-			"pg_stat_statements is installed but not loaded: add it to shared_preload_libraries and restart PostgreSQL"},
-		{"other SQLSTATE", &pgconn.PgError{Severity: "ERROR", Code: "42501", Message: "permission denied for view pg_stat_statements"},
-			"read pg_stat_statements: ERROR: permission denied for view pg_stat_statements (SQLSTATE 42501)"},
-		{"not a PgError", other, "read pg_stat_statements: connection reset"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := statsError(tt.err); got.Error() != tt.want {
-				t.Errorf("got %q, want %q", got, tt.want)
-			}
-		})
-	}
-	if !errors.Is(statsError(other), other) {
-		t.Error("statsError does not wrap the cause")
 	}
 }
 

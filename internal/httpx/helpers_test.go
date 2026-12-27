@@ -1,15 +1,11 @@
 package httpx
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"net"
-	"sync"
 	"testing"
 	"time"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
@@ -51,32 +47,11 @@ func start(t *testing.T, cfg *config.Config, reg *server.Registry) string {
 	return port
 }
 
-// syncBuf is a bytes.Buffer safe for concurrent writers.
-type syncBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *syncBuf) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *syncBuf) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
 // sleepTool registers a tool that sleeps for d and answers "slept".
 func sleepTool(reg *server.Registry, d time.Duration) {
-	reg.Add(server.Tool{
-		Group: "schema", Title: "Sleep",
-		Def: &mcp.Tool{Name: "sleep", Description: "test tool", InputSchema: map[string]any{"type": "object"}},
+	reg.Add(server.Tool{Group: "schema", Name: "sleep", Schema: `{"type":"object"}`,
 		Handler: func(context.Context, json.RawMessage) (string, error) {
 			time.Sleep(d)
 			return "slept", nil
-		},
-	})
+		}})
 }

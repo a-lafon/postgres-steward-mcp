@@ -3,58 +3,24 @@
 package explain
 
 import (
-	"context"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
-
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
-	"github.com/a-lafon/postgres-steward-mcp/internal/db"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
-// call runs explain_query through an in-memory MCP client against the fixture and returns the text and isError.
+// call runs explain_query against the fixture and returns the text and isError.
 func call(t *testing.T, mode string, args map[string]any, extra ...string) (string, bool) {
 	t.Helper()
 	dsn := testpg.RO(t)
 	if mode == config.Unrestricted {
 		dsn = testpg.Admin(t) // pgdba_rw has no DELETE privilege on the fixture tables
 	}
-	flags := append([]string{"--access-mode", mode}, extra...)
-	cfg, err := config.Parse(append(flags, dsn), func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	reg := server.New(cfg, d, "test")
-	Register(reg)
-
-	ctx := context.Background()
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "explain_query", Arguments: args})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res.Content[0].(*mcp.TextContent).Text, res.IsError
+	return testmcp.New(t, Register, append(extra, "--access-mode", mode, dsn)...).Call(t, "explain_query", args)
 }
 
 func ok(t *testing.T, mode string, args map[string]any) string {
@@ -71,17 +37,7 @@ const slow = "SELECT * FROM events WHERE account_id = 42 ORDER BY created_at DES
 // count runs a scalar query on the admin DSN (the fixture's committed state).
 func count(t *testing.T, sql string) int {
 	t.Helper()
-	ctx := context.Background()
-	c, err := pgx.Connect(ctx, testpg.Admin(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close(ctx) }()
-	var n int
-	if err := c.QueryRow(ctx, sql).Scan(&n); err != nil {
-		t.Fatal(err)
-	}
-	return n
+	return testpg.Get[int](t, testpg.Conn(t, testpg.Admin(t)), sql)
 }
 
 // S12
@@ -267,31 +223,11 @@ func TestTypedLiteralParameter(t *testing.T) {
 
 func TestToolList(t *testing.T) {
 	// The schema is part of the contract: required sql, no outputSchema.
-	cfg, _ := config.Parse([]string{testpg.RO(t)}, func(string) string { return "" })
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
+	tools := testmcp.New(t, Register, testpg.RO(t)).Tools(t)
+	if len(tools) != 1 {
+		t.Fatalf("tools: %v", tools)
 	}
-	t.Cleanup(d.Close)
-	reg := server.New(cfg, d, "test")
-	Register(reg)
-	ctx := context.Background()
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	list, err := cs.ListTools(ctx, nil)
-	if err != nil || len(list.Tools) != 1 {
-		t.Fatalf("tools: %v %v", list, err)
-	}
-	tool := list.Tools[0]
+	tool := tools[0]
 	schema := tool.InputSchema.(map[string]any)
 	props := schema["properties"].(map[string]any)
 	for _, p := range []string{"sql", "analyze", "hypothetical_indexes", "verbose"} {

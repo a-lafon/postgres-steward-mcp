@@ -7,65 +7,21 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
-// callLocks runs analyze_locks through an in-memory MCP client against dsn.
 func callLocks(t *testing.T, dsn string, args ...string) (text string, isErr bool) {
 	t.Helper()
-	cfg, d := newDB(t, dsn, args...)
-	return callWith(t, cfg, d)
-}
-
-func newDB(t *testing.T, dsn string, args ...string) (*config.Config, *db.DB) {
-	t.Helper()
-	cfg, err := config.Parse(append(args, dsn), func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	return cfg, d
-}
-
-// callWith runs analyze_locks through an in-memory MCP client on the pool d.
-func callWith(t *testing.T, cfg *config.Config, d *db.DB) (text string, isErr bool) {
-	t.Helper()
-	reg := server.New(cfg, d, "test")
-	Register(reg)
-
-	ctx := context.Background()
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "analyze_locks"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res.Content[0].(*mcp.TextContent).Text, res.IsError
+	return testmcp.New(t, Register, append(args, dsn)...).Call(t, "analyze_locks", nil)
 }
 
 func suffix(t *testing.T) string {
@@ -79,21 +35,12 @@ func suffix(t *testing.T) string {
 
 func conn(t *testing.T, dsn string) *pgx.Conn {
 	t.Helper()
-	c, err := pgx.Connect(context.Background(), dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Close(context.Background()) })
-	return c
+	return testpg.Conn(t, dsn)
 }
 
 func pid(t *testing.T, c *pgx.Conn) int32 {
 	t.Helper()
-	var p int32
-	if err := c.QueryRow(context.Background(), "SELECT pg_backend_pid()").Scan(&p); err != nil {
-		t.Fatal(err)
-	}
-	return p
+	return testpg.Get[int32](t, c, "SELECT pg_backend_pid()")
 }
 
 // contend holds a throwaway table read in one open transaction and makes a second session wait for
@@ -249,41 +196,8 @@ func TestLocksWithoutReadAllStats(t *testing.T) {
 // noStatsRole creates a login role that is not a member of pg_read_all_stats and returns its DSN and name.
 func noStatsRole(t *testing.T) (dsn, role string) {
 	t.Helper()
-	ctx := context.Background()
-	admin := testpg.Admin(t)
-	c := conn(t, admin)
 	role = "locks_it_" + suffix(t)
-	q := pgx.Identifier{role}.Sanitize()
-	var dbname string
-	if err := c.QueryRow(ctx, "SELECT current_database()").Scan(&dbname); err != nil {
-		t.Fatal(err)
-	}
-	dbq := pgx.Identifier{dbname}.Sanitize()
-	if _, err := c.Exec(ctx, "CREATE ROLE "+q+" LOGIN PASSWORD 'pgdba'"); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		cc, err := pgx.Connect(context.Background(), admin)
-		if err != nil {
-			t.Errorf("drop role %s: connect: %v", role, err)
-			return
-		}
-		defer func() { _ = cc.Close(context.Background()) }()
-		for _, stmt := range []string{"REVOKE ALL ON DATABASE " + dbq + " FROM " + q, "DROP ROLE " + q} {
-			if _, err := cc.Exec(context.Background(), stmt); err != nil {
-				t.Errorf("%s: %v", stmt, err)
-			}
-		}
-	})
-	if _, err := c.Exec(ctx, "GRANT CONNECT ON DATABASE "+dbq+" TO "+q); err != nil {
-		t.Fatal(err)
-	}
-	u, err := url.Parse(admin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.User = url.UserPassword(role, "pgdba")
-	return u.String(), role
+	return testpg.Role(t, testpg.RO(t), role), role
 }
 
 // rowConflict makes two sessions update the same row. The waiter then blocks on the holder's transaction id,
@@ -486,7 +400,8 @@ func TestLocksLeavesOutTheServersOwnSessions(t *testing.T) {
 
 func leavesOutOwnSessions(t *testing.T, dsn string) {
 	ctx := context.Background()
-	cfg, d := newDB(t, dsn)
+	c := testmcp.New(t, Register, dsn)
+	d := c.Reg.DB()
 	held, release, done := make(chan int32, 1), make(chan struct{}), make(chan error, 1)
 	go func() {
 		done <- d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
@@ -516,7 +431,7 @@ func leavesOutOwnSessions(t *testing.T, dsn string) {
 		t.Fatal(err)
 	}
 
-	text, isErr := callWith(t, cfg, d)
+	text, isErr := c.Call(t, "analyze_locks", nil)
 	close(release)
 	if err := <-done; err != nil {
 		t.Fatal(err)

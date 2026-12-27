@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"go/ast"
 	"go/parser"
@@ -17,9 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
-	"github.com/a-lafon/postgres-steward-mcp/internal/db"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 )
 
 const repoRoot = "../.."
@@ -115,43 +112,11 @@ func TestREADMEDocumentsEveryFlag(t *testing.T) {
 // listedTools returns the tools the binary lists with every group enabled.
 func listedTools(t *testing.T) []*mcp.Tool {
 	t.Helper()
-	cfg, err := config.Parse([]string{"--tools=all"}, func(k string) string {
-		if k == "DATABASE_URI" {
-			return "postgres://u@localhost:1/d" // never connected to: the pool is lazy
-		}
-		return ""
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	reg := server.New(cfg, d, "test")
-	registerTools(reg)
-
-	ctx := context.Background()
-	serverT, clientT := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, serverT, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "docs-test", Version: "0"}, nil).Connect(ctx, clientT, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	res, err := cs.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(res.Tools) == 0 {
+	tools := testmcp.New(t, registerTools, "--tools=all", testmcp.NoDB).Tools(t)
+	if len(tools) == 0 {
 		t.Fatal("no tool registered")
 	}
-	return res.Tools
+	return tools
 }
 
 func TestREADMEDocumentsEveryTool(t *testing.T) {

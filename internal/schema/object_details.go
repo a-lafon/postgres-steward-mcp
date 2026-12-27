@@ -3,15 +3,14 @@ package schema
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
+	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
 
@@ -109,24 +108,18 @@ type objectDetails struct {
 
 func objectDetailsTool(cfg *config.Config, run readOnlyRunner) server.Tool {
 	return server.Tool{
-		Group: "schema",
-		Title: "Object details",
-		Def: &mcp.Tool{
-			Name:        "get_object_details",
-			Description: "Describes one table, view, sequence or extension. A table: estimated rows and size, its columns (type, key, NOT NULL, default, foreign key, comment), indexes, checks, partitions, the foreign keys that reference it, and triggers. A view: its columns and definition. A sequence or an extension: its settings.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"schema_name":{"type":"string","description":"Schema name"},` +
-				`"object_name":{"type":"string","description":"Object name"},"object_type":` + objectTypeSchema +
-				`},"required":["schema_name","object_name"]}`),
-		},
-		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
-			var in struct {
-				SchemaName string `json:"schema_name"`
-				ObjectName string `json:"object_name"`
-				ObjectType string `json:"object_type"`
-			}
-			if err := server.Decode(args, &in); err != nil {
-				return "", err
-			}
+		Group:       "schema",
+		Name:        "get_object_details",
+		Title:       "Object details",
+		Description: "Describes one table, view, sequence or extension. A table: estimated rows and size, its columns (type, key, NOT NULL, default, foreign key, comment), indexes, checks, partitions, the foreign keys that reference it, and triggers. A view: its columns and definition. A sequence or an extension: its settings.",
+		Schema: `{"type":"object","properties":{"schema_name":{"type":"string","description":"Schema name"},` +
+			`"object_name":{"type":"string","description":"Object name"},"object_type":` + objectTypeSchema +
+			`},"required":["schema_name","object_name"]}`,
+		Handler: server.Handle(func(ctx context.Context, in struct {
+			SchemaName string `json:"schema_name"`
+			ObjectName string `json:"object_name"`
+			ObjectType string `json:"object_type"`
+		}) (string, error) {
 			if in.ObjectType == "" {
 				in.ObjectType = "table"
 			}
@@ -141,7 +134,7 @@ func objectDetailsTool(cfg *config.Config, run readOnlyRunner) server.Tool {
 				return "", err
 			}
 			return renderDetails(d, cfg), nil
-		},
+		}),
 	}
 }
 
@@ -159,7 +152,7 @@ func objectDetail(ctx context.Context, run readOnlyRunner, schemaName, name, obj
 	d := objectDetails{Type: objectType, Schema: schemaName, Name: name}
 	err := run.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if objectType == "extension" {
-			rows, err := queryRows[extensionInfo](ctx, tx, detailsExtensionSQL, name)
+			rows, err := db.Select[extensionInfo](ctx, tx, detailsExtensionSQL, name)
 			if err != nil {
 				return err
 			}
@@ -172,7 +165,7 @@ func objectDetail(ctx context.Context, run readOnlyRunner, schemaName, name, obj
 		if err := requireSchema(ctx, tx, schemaName); err != nil {
 			return err
 		}
-		rels, err := queryRows[relation](ctx, tx, detailsRelationSQL, schemaName, name)
+		rels, err := db.Select[relation](ctx, tx, detailsRelationSQL, schemaName, name)
 		if err != nil {
 			return err
 		}
@@ -211,7 +204,7 @@ func readParts(ctx context.Context, tx pgx.Tx, d *objectDetails) error {
 	var err error
 	if d.Type == "sequence" {
 		var seqs []sequenceInfo
-		if seqs, err = queryRows[sequenceInfo](ctx, tx, detailsSequenceSQL, d.Schema, d.Name, oid); err != nil {
+		if seqs, err = db.Select[sequenceInfo](ctx, tx, detailsSequenceSQL, d.Schema, d.Name, oid); err != nil {
 			return err
 		}
 		if len(seqs) == 0 {
@@ -220,24 +213,24 @@ func readParts(ctx context.Context, tx pgx.Tx, d *objectDetails) error {
 		d.Sequence = seqs[0]
 		return nil
 	}
-	if d.Columns, err = queryRows[column](ctx, tx, detailsColumnsSQL, oid); err != nil {
+	if d.Columns, err = db.Select[column](ctx, tx, detailsColumnsSQL, oid); err != nil {
 		return err
 	}
 	if d.Type == "view" {
 		return nil
 	}
-	if d.Constraints, err = queryRows[constraint](ctx, tx, detailsConstraintsSQL, oid); err != nil {
+	if d.Constraints, err = db.Select[constraint](ctx, tx, detailsConstraintsSQL, oid); err != nil {
 		return err
 	}
-	if d.Indexes, err = queryRows[index](ctx, tx, detailsIndexesSQL, oid); err != nil {
+	if d.Indexes, err = db.Select[index](ctx, tx, detailsIndexesSQL, oid); err != nil {
 		return err
 	}
-	if d.ReferencedBy, err = queryRows[reference](ctx, tx, detailsReferencedBySQL, oid); err != nil {
+	if d.ReferencedBy, err = db.Select[reference](ctx, tx, detailsReferencedBySQL, oid); err != nil {
 		return err
 	}
-	if d.Triggers, err = queryRows[trigger](ctx, tx, detailsTriggersSQL, oid); err != nil {
+	if d.Triggers, err = db.Select[trigger](ctx, tx, detailsTriggersSQL, oid); err != nil {
 		return err
 	}
-	d.Partitions, err = queryRows[partition](ctx, tx, detailsPartitionsSQL, oid)
+	d.Partitions, err = db.Select[partition](ctx, tx, detailsPartitionsSQL, oid)
 	return err
 }

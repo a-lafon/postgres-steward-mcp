@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -21,12 +22,11 @@ type guard struct {
 	hosts   map[string]bool // host:port
 	anyPort map[string]bool // host, any port
 	origins map[string]bool
-	logf    func(format string, args ...any)
 }
 
 // newGuard builds the guard for a listener bound to bindHost:port.
-func newGuard(bindHost, port string, extraHosts, extraOrigins []string, logf func(string, ...any)) *guard {
-	g := &guard{hosts: map[string]bool{}, anyPort: map[string]bool{}, origins: map[string]bool{}, logf: logf}
+func newGuard(bindHost, port string, extraHosts, extraOrigins []string) *guard {
+	g := &guard{hosts: map[string]bool{}, anyPort: map[string]bool{}, origins: map[string]bool{}}
 	hosts := []string{"localhost", "127.0.0.1", "::1"}
 	if ip := net.ParseIP(bindHost); bindHost != "" && (ip == nil || !ip.IsUnspecified()) {
 		hosts = append(hosts, bindHost)
@@ -99,7 +99,7 @@ func (g *guard) refuse(w http.ResponseWriter, header, value string) {
 	if len(value) > maxLogged {
 		value = value[:maxLogged]
 	}
-	g.logf("refused request: %s %q is not allowed", header, value)
+	log.Printf("refused request: %s %q is not allowed", header, value) //nolint:gosec // G706: %q escapes the line breaks
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusForbidden)

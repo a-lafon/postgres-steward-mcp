@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/signal"
 	"runtime/debug"
@@ -46,6 +47,7 @@ func effectiveVersion(v string, read func() (*debug.BuildInfo, bool)) string {
 }
 
 func main() {
+	log.SetFlags(0)
 	if len(os.Args) > 1 && os.Args[1] == "setup" {
 		// setup handles Ctrl-C itself: it reads the terminal, which a canceled context does not interrupt.
 		os.Exit(setup.Run(context.Background(), os.Args[2:], effectiveVersion(version, debug.ReadBuildInfo), os.Getenv, os.Stdin, os.Stdout, os.Stderr))

@@ -12,13 +12,10 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
-	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/format"
 	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
@@ -28,15 +25,9 @@ const (
 	dbidFilter = "dbid = (SELECT oid FROM pg_database WHERE datname = current_database())"
 )
 
-// connect opens a connection for the test and closes it at cleanup.
 func connect(t *testing.T, dsn string) *pgx.Conn {
 	t.Helper()
-	c, err := pgx.Connect(context.Background(), dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Close(context.Background()) })
-	return c
+	return testpg.Conn(t, dsn)
 }
 
 // exec runs each statement on dsn count times.
@@ -69,38 +60,10 @@ func workload(t *testing.T) {
 	exec(t, ro, 5, "SELECT pg_sleep(0.05)")
 }
 
-// callTool runs get_top_queries through an in-memory MCP client on the database of dsn.
+// callTool runs get_top_queries on the database of dsn.
 func callTool(t *testing.T, dsn string, args map[string]any) (text string, isError bool) {
 	t.Helper()
-	cfg, err := config.Parse([]string{dsn}, func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	reg := server.New(cfg, d, "test")
-	Register(reg)
-
-	ctx := context.Background()
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "get_top_queries", Arguments: args})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res.Content[0].(*mcp.TextContent).Text, res.IsError
+	return testmcp.New(t, Register, dsn).Call(t, "get_top_queries", args)
 }
 
 // table is a parsed tool output.

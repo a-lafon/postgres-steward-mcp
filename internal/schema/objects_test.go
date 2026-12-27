@@ -6,27 +6,6 @@ import (
 	"testing"
 )
 
-func TestObjectToolDefinitions(t *testing.T) {
-	cfg := parse(t)
-	list, det := listObjectsTool(cfg, nil), objectDetailsTool(cfg, nil)
-	for _, c := range []struct {
-		name, tool, title, desc string
-		got                     [3]string
-	}{
-		{"list", "list_objects", "List objects", "Lists the tables of a schema with their kind, estimated rows and size. Pass object_type for its views or sequences, or for the extensions of the database. Then call get_object_details on one object.", [3]string{list.Def.Name, list.Title, list.Def.Description}},
-		{"details", "get_object_details", "Object details", "Describes one table, view, sequence or extension. A table: estimated rows and size, its columns (type, key, NOT NULL, default, foreign key, comment), indexes, checks, partitions, the foreign keys that reference it, and triggers. A view: its columns and definition. A sequence or an extension: its settings.", [3]string{det.Def.Name, det.Title, det.Def.Description}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			if c.got != [3]string{c.tool, c.title, c.desc} {
-				t.Errorf("got %v", c.got)
-			}
-		})
-	}
-	if list.Group != "schema" || det.Group != "schema" {
-		t.Errorf("groups = %q, %q", list.Group, det.Group)
-	}
-}
-
 func TestObjectArgumentErrors(t *testing.T) {
 	cfg := parse(t)
 	list, det := listObjectsTool(cfg, nil), objectDetailsTool(cfg, nil)

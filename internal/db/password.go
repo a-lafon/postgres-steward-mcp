@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"strings"
@@ -61,7 +62,7 @@ func runPasswordCommand(ctx context.Context, command string) (string, error) {
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if msg := strings.TrimSpace(stderr.String()); msg != "" {
-		logf("password command: %s", msg)
+		log.Printf("password command: %s", msg)
 	}
 	password := strings.TrimRight(string(out), "\r\n")
 	switch {

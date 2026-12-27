@@ -1,7 +1,6 @@
 package db
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,7 +11,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -21,36 +19,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
-
-// captureLog replaces the log writer for the test and returns what was written.
-func captureLog(t *testing.T) func() string {
-	t.Helper()
-	var mu sync.Mutex
-	var buf bytes.Buffer
-	logMu.Lock()
-	old := logWriter
-	logWriter = writerFunc(func(p []byte) (int, error) {
-		mu.Lock()
-		defer mu.Unlock()
-		return buf.Write(p)
-	})
-	logMu.Unlock()
-	t.Cleanup(func() {
-		logMu.Lock()
-		logWriter = old
-		logMu.Unlock()
-	})
-	return func() string {
-		mu.Lock()
-		defer mu.Unlock()
-		return buf.String()
-	}
-}
-
-type writerFunc func([]byte) (int, error)
-
-func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 func testCfg(t testing.TB, dsn string, flags ...string) *config.Config {
 	t.Helper()
@@ -259,12 +229,12 @@ func TestPoolConfigRefusesAMisspelledTLSOption(t *testing.T) {
 // A server setting cannot travel in the connection, but dropping it without a word leaves the user
 // thinking it applied.
 func TestPoolConfigWarnsAboutADroppedSetting(t *testing.T) {
-	logged := captureLog(t)
+	logged := test.Log(t)
 	if _, _, err := poolConfig(testCfg(t, "postgres://u@h/db?timezone=UTC")); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(logged(), `"timezone" is ignored`) {
-		t.Errorf("the dropped setting was not reported: %q", logged())
+	if !strings.Contains(logged.String(), `"timezone" is ignored`) {
+		t.Errorf("the dropped setting was not reported: %q", logged.String())
 	}
 }
 

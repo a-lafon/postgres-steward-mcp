@@ -25,8 +25,6 @@ var (
 	minMeanMs float64 = 5
 )
 
-var errNoStatements = errors.New("pg_stat_statements is not installed in this database: run CREATE EXTENSION pg_stat_statements; it also requires shared_preload_libraries = 'pg_stat_statements'")
-
 // query is one statement of the analyzed workload.
 type query struct {
 	Label  string  // Q1, Q2, ...
@@ -64,17 +62,7 @@ func precheck(info db.Info, workload bool) error {
 	if !workload {
 		return nil
 	}
-	v, ok := info.Extensions["pg_stat_statements"]
-	if !ok {
-		return errNoStatements
-	}
-	// The workload query filters on toplevel, a column of extension 1.9 (PostgreSQL 14); a server upgraded with
-	// pg_upgrade keeps the old extension version until ALTER EXTENSION ... UPDATE. A version that cannot be read is
-	// refused like an old one.
-	if !db.AtLeast(v, 1, 9) {
-		return fmt.Errorf("analyze_workload_indexes needs pg_stat_statements 1.9 or later (installed: %s): run ALTER EXTENSION pg_stat_statements UPDATE", v)
-	}
-	return nil
+	return info.RequireStatements("analyze_workload_indexes", 9) // the workload query filters on toplevel
 }
 
 // emptyWorkload is the text returned when no statement reaches the thresholds.
@@ -87,7 +75,7 @@ func emptyWorkload() string {
 func loadWorkload(ctx context.Context, tx pgx.Tx) ([]*query, error) {
 	rows, err := tx.Query(ctx, workloadSQL, minCalls, minMeanMs)
 	if err != nil {
-		return nil, statsError(err)
+		return nil, db.StatementsError("read pg_stat_statements", err)
 	}
 	defer rows.Close()
 	var qs []*query
@@ -102,18 +90,15 @@ func loadWorkload(ctx context.Context, tx pgx.Tx) ([]*query, error) {
 		qs = append(qs, q)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, statsError(err)
+		return nil, db.StatementsError("read pg_stat_statements", err)
 	}
 	return qs, nil
 }
 
-// maskedText is the query text pg_stat_statements returns, instead of the text, to a role lacking pg_read_all_stats.
-const maskedText = "<insufficient privilege>"
-
 // withoutMasked sets aside the statements whose text is masked, which no planner can read, and counts them.
 func withoutMasked(qs []*query) (kept []*query, masked int) {
 	for _, q := range qs {
-		if q.SQL == maskedText {
+		if q.SQL == db.MaskedText {
 			masked++
 			continue
 		}
@@ -190,13 +175,4 @@ func reason(err error) string {
 		return pe.Message
 	}
 	return err.Error()
-}
-
-// statsError explains a failed read of pg_stat_statements.
-func statsError(err error) error {
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) && pe.Code == "55000" {
-		return errors.New("pg_stat_statements is installed but not loaded: add it to shared_preload_libraries and restart PostgreSQL")
-	}
-	return fmt.Errorf("read pg_stat_statements: %w", err)
 }

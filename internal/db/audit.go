@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"slices"
 	"strconv"
 	"strings"
@@ -200,13 +201,13 @@ func (d *DB) runAudit() {
 		closed := errors.Is(err, puddle.ErrClosedPool) || errors.Is(err, context.Canceled) && ctx.Err() == nil
 		if !d.auditFailed && !closed {
 			d.auditFailed = true
-			logf("WARNING: role audit failed: %v", err)
+			log.Printf("WARNING: role audit failed: %v", err)
 		}
 		d.audit = auditIdle
 		return
 	}
 	for _, l := range lines {
-		logf("%s", l)
+		log.Print(l)
 	}
 	d.audit = auditComplete
 	close(d.auditDone)

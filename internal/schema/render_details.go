@@ -27,24 +27,7 @@ func renderDetails(d objectDetails, cfg *config.Config) string {
 	default:
 		lines = []string{extensionLine(d, cfg.MaxCell)}
 	}
-	return fitLines(lines, cfg.MaxBytes)
-}
-
-// fitLines joins lines with newlines. Over the budget, it keeps the whole lines that fit and ends with the truncation line.
-func fitLines(lines []string, maxBytes int) string {
-	if full := strings.Join(lines, "\n"); len(full) <= maxBytes {
-		return full
-	}
-	trailer := fmt.Sprintf("-- truncated (%d-byte limit)", maxBytes)
-	size, kept := len(trailer), 0
-	for _, l := range lines {
-		if size+len(l)+1 > maxBytes {
-			break
-		}
-		size += len(l) + 1
-		kept++
-	}
-	return strings.Join(append(lines[:kept:kept], trailer), "\n")
+	return format.Fit(lines, cfg.MaxBytes, 0)
 }
 
 // oneLine keeps a comment on its line.

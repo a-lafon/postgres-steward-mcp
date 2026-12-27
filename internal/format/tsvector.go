@@ -32,7 +32,7 @@ func SummarizeTSVector(s string) (summary string, ok bool) {
 			return "", false
 		}
 	}
-	return "[tsvector: " + plural(n, "lexeme") + "]", true
+	return "[tsvector: " + Count(n, "lexeme", "lexemes") + "]", true
 }
 
 // lexemeEnd returns the index after the closing quote of the lexeme whose text starts at i.

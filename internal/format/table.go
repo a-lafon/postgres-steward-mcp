@@ -76,15 +76,18 @@ func cellText(c Cell, maxCell int) (text string, shortened bool) {
 		return `\N`, false
 	}
 	s, shortened := shorten(string(c), maxCell)
-	return csvField(escape(s)), shortened
+	return Field(s), shortened
 }
+
+// Field escapes and quotes s like a cell, so that a name written inside a line of text cannot forge another line.
+func Field(s string) string { return csvField(escape(s)) }
 
 // CSVLine renders fields as one CSV line with the escaping and quoting of Render, ending with a newline.
 // Callers that build a small table of their own use it instead of a second CSV writer.
 func CSVLine(fields ...string) string {
 	out := make([]string, len(fields))
 	for i, f := range fields {
-		out[i] = csvField(escape(f))
+		out[i] = Field(f)
 	}
 	return strings.Join(out, ",") + "\n"
 }
@@ -99,13 +102,13 @@ func (t Table) cap(j, maxCell int) int {
 
 // footer builds the footer lines. trunc is "" when the result is complete.
 func footer(rows int, trunc string, shortened int, hit []string, cellLimit int, d time.Duration, refine string) string {
-	parts := []string{plural(rows, "row")}
+	parts := []string{Count(rows, "row", "rows")}
 	if trunc != "" {
 		parts = append(parts, trunc)
 	}
 	hint := shortened > 0 && cellLimit > 0 // the hint line counts the shortened cells instead of the first line
 	if shortened > 0 && !hint {
-		parts = append(parts, plural(shortened, "cell")+" shortened")
+		parts = append(parts, Count(shortened, "cell", "cells")+" shortened")
 	}
 	parts = append(parts, Duration(d))
 	s := "-- " + strings.Join(parts, ", ") + "\n"
@@ -114,7 +117,7 @@ func footer(rows int, trunc string, shortened int, hit []string, cellLimit int, 
 		for i, h := range hit {
 			names[i] = escape(h) // a newline in a column alias must not forge a footer line
 		}
-		s += fmt.Sprintf("-- %s shortened (%s); pass max_cell (up to %d) to read more\n", plural(shortened, "cell"), strings.Join(names, ", "), cellLimit)
+		s += fmt.Sprintf("-- %s shortened (%s); pass max_cell (up to %d) to read more\n", Count(shortened, "cell", "cells"), strings.Join(names, ", "), cellLimit)
 	}
 	if trunc != "" {
 		s += refine + "\n"
@@ -122,11 +125,12 @@ func footer(rows int, trunc string, shortened int, hit []string, cellLimit int, 
 	return s
 }
 
-func plural(n int, word string) string {
+// Count writes n with its unit: "1 index", "3 indexes".
+func Count(n int, one, many string) string {
 	if n == 1 {
-		return "1 " + word
+		return "1 " + one
 	}
-	return strconv.Itoa(n) + " " + word + "s"
+	return strconv.Itoa(n) + " " + many
 }
 
 // Render writes the table as CSV followed by its footer. The whole text, prefix and footer included, stays
@@ -227,6 +231,23 @@ func Render(t Table, maxBytes, maxCell int, d time.Duration) (string, error) {
 		b.WriteString(footer(written, "", shortened, hit, cellLimit, d, refine))
 	}
 	return b.String(), nil
+}
+
+// Fit joins lines into a text of at most maxBytes-reserve bytes, reserve being what the caller adds to it. When they
+// do not all fit, it keeps the first ones that do and ends with a line that names maxBytes.
+func Fit(lines []string, maxBytes, reserve int) string {
+	if s := strings.Join(lines, "\n"); len(s) <= maxBytes-reserve {
+		return s
+	}
+	last := fmt.Sprintf("-- truncated (%d-byte limit)", maxBytes)
+	size, kept := len(last), 0
+	for _, l := range lines {
+		if size += len(l) + 1; size > maxBytes-reserve {
+			break
+		}
+		kept++
+	}
+	return strings.Join(append(lines[:kept:kept], last), "\n")
 }
 
 // RenderTag renders the footer of a statement that returns no rows: "-- UPDATE 3, 3 ms".

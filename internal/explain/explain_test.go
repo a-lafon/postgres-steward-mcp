@@ -149,20 +149,6 @@ func TestRenderSummary(t *testing.T) {
 	}
 }
 
-func TestFit(t *testing.T) {
-	lines := []string{"aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd"}
-	if got := fit(lines, 140); got != strings.Join(lines, "\n") {
-		t.Fatalf("got %q", got)
-	}
-	marker := "-- truncated (80-byte limit)" // the limit shown is the configured one, not the budget
-	if got := fit(lines, 80); got != "aaaaaaaaaa\n"+marker || len(got) > 80-footerReserve {
-		t.Fatalf("got %q", got)
-	}
-	if got := fit([]string{strings.Repeat("z", 500)}, 80); got != marker {
-		t.Fatalf("got %q", got)
-	}
-}
-
 func TestValidate(t *testing.T) {
 	cfg := func(mode string) *config.Config { return &config.Config{AccessMode: mode} }
 	policy, err := safesql.NewPolicy(nil, nil)

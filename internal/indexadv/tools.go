@@ -5,12 +5,9 @@ package indexadv
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
@@ -28,36 +25,15 @@ const (
 		"extensions. For queries you choose, use analyze_query_indexes."
 )
 
-var (
-	sizeProperty   = map[string]any{"type": "integer", "default": defaultMaxMB, "description": "Max index size in MB"}
-	methodProperty = map[string]any{"type": "string", "enum": []string{"dta"}, "default": "dta", "description": "Analysis method: dta, the only one supported"}
+// The properties both tools take, then the schema of each.
+const (
+	sizeProperty   = `"max_index_size_mb":{"default":10000,"description":"Max index size in MB","type":"integer"}`
+	methodProperty = `"method":{"default":"dta","description":"Analysis method: dta, the only one supported","enum":["dta"],"type":"string"}`
 
-	querySchema = mustJSON(map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"queries": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
-				"description": "List of Query strings to analyze"},
-			"max_index_size_mb": sizeProperty,
-			"method":            methodProperty,
-		},
-		"required": []string{"queries"},
-	})
-	workloadSchema = mustJSON(map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"max_index_size_mb": sizeProperty,
-			"method":            methodProperty,
-		},
-	})
+	querySchema = `{"properties":{` + sizeProperty + `,` + methodProperty +
+		`,"queries":{"description":"List of Query strings to analyze","items":{"type":"string"},"type":"array"}},"required":["queries"],"type":"object"}`
+	workloadSchema = `{"properties":{` + sizeProperty + `,` + methodProperty + `},"type":"object"}`
 )
-
-func mustJSON(v any) json.RawMessage {
-	b, err := json.Marshal(v)
-	if err != nil {
-		panic(fmt.Sprintf("indexadv: marshal input schema: %v", err))
-	}
-	return b
-}
 
 // args is the decoded input of both tools; Queries is absent from the workload tool's schema.
 type args struct {
@@ -77,15 +53,12 @@ func Register(r *server.Registry) {
 	cfg := r.Config()
 	a := &advisor{cfg: cfg, policy: r.Policy(), db: r.DB()}
 	r.Add(server.Tool{
-		Group: "index",
-		Title: "Index advice for queries",
-		Def: &mcp.Tool{Name: "analyze_query_indexes", Description: queryToolDescription,
-			InputSchema: querySchema},
-		Handler: func(ctx context.Context, raw json.RawMessage) (string, error) {
-			var in args
-			if err := server.Decode(raw, &in); err != nil {
-				return "", err
-			}
+		Group:       "index",
+		Name:        "analyze_query_indexes",
+		Title:       "Index advice for queries",
+		Description: queryToolDescription,
+		Schema:      querySchema,
+		Handler: server.Handle(func(ctx context.Context, in args) (string, error) {
 			if err := checkQueries(in.Queries); err != nil {
 				return "", err
 			}
@@ -94,24 +67,21 @@ func Register(r *server.Registry) {
 				return "", err
 			}
 			return a.run(ctx, request{queries: in.Queries, maxBytes: maxMB * mebibyte})
-		},
+		}),
 	})
 	r.Add(server.Tool{
-		Group: "index",
-		Title: "Index advice for workload",
-		Def: &mcp.Tool{Name: "analyze_workload_indexes", Description: workloadToolDescription,
-			InputSchema: workloadSchema},
-		Handler: func(ctx context.Context, raw json.RawMessage) (string, error) {
-			var in workloadArgs
-			if err := server.Decode(raw, &in); err != nil {
-				return "", err
-			}
+		Group:       "index",
+		Name:        "analyze_workload_indexes",
+		Title:       "Index advice for workload",
+		Description: workloadToolDescription,
+		Schema:      workloadSchema,
+		Handler: server.Handle(func(ctx context.Context, in workloadArgs) (string, error) {
 			maxMB, err := validate(in.MaxIndexSizeMB, in.Method)
 			if err != nil {
 				return "", err
 			}
 			return a.run(ctx, request{workload: true, maxBytes: maxMB * mebibyte})
-		},
+		}),
 	})
 }
 

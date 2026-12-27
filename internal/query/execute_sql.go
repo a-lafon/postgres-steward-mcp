@@ -4,13 +4,11 @@ package query
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
@@ -40,15 +38,13 @@ func executeSQLTool(cfg *config.Config, run *db.DB, policy *safesql.Policy) serv
 		`"required":["sql"]}`, cfg.MaxRows, cfg.MaxRowsLimit, cfg.MaxCell, cfg.MaxCellLimit)
 	x := &executor{cfg: cfg, run: run, policy: policy}
 	return server.Tool{
-		Group:  "query",
-		Title:  "Execute SQL",
-		Writes: !restricted,
-		Def: &mcp.Tool{
-			Name:        "execute_sql",
-			Description: desc,
-			InputSchema: json.RawMessage(schema),
-		},
-		Handler: x.handle,
+		Group:       "query",
+		Name:        "execute_sql",
+		Title:       "Execute SQL",
+		Description: desc,
+		Schema:      schema,
+		Writes:      !restricted,
+		Handler:     server.Handle(x.handle),
 	}
 }
 
@@ -58,15 +54,14 @@ type executor struct {
 	policy *safesql.Policy
 }
 
-func (x *executor) handle(ctx context.Context, args json.RawMessage) (string, error) {
-	var in struct {
-		SQL     string `json:"sql"`
-		MaxRows *int   `json:"max_rows"`
-		MaxCell *int   `json:"max_cell"`
-	}
-	if err := server.Decode(args, &in); err != nil {
-		return "", err
-	}
+// args is the decoded input. An alias, so that a decoding error names the field without a Go type.
+type args = struct {
+	SQL     string `json:"sql"`
+	MaxRows *int   `json:"max_rows"`
+	MaxCell *int   `json:"max_cell"`
+}
+
+func (x *executor) handle(ctx context.Context, in args) (string, error) {
 	if strings.TrimSpace(in.SQL) == "" {
 		return "", errors.New("invalid arguments: sql is required")
 	}

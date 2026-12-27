@@ -29,13 +29,13 @@ func renderSummary(s summary, maxBytes int) string {
 			lines = append(lines, "   WARNING: "+w)
 		}
 	}
-	return fit(lines, maxBytes)
+	return format.Fit(lines, maxBytes, footerReserve)
 }
 
 // renderVerbose writes the TEXT plan, after the hypothetical comparison lines when there are indexes.
 func renderVerbose(plan string, h *hypoSummary, maxBytes int) string {
 	lines := append(hypoLines(h), strings.Split(plan, "\n")...)
-	return fit(lines, maxBytes)
+	return format.Fit(lines, maxBytes, footerReserve)
 }
 
 func deref(f *float64) float64 {
@@ -108,25 +108,4 @@ func nodeLine(s shown, analyze bool) string {
 		}
 	}
 	return b.String()
-}
-
-// fit joins lines, or cuts them after the last whole line that fits with the truncation line.
-// maxBytes is the configured limit; footerReserve of it is left to the footer the caller appends.
-func fit(lines []string, maxBytes int) string {
-	budget := maxBytes - footerReserve
-	out := strings.Join(lines, "\n")
-	if len(out) <= budget {
-		return out
-	}
-	marker := fmt.Sprintf("-- truncated (%d-byte limit)", maxBytes)
-	size := len(marker)
-	kept := 0
-	for _, l := range lines {
-		if size+len(l)+1 > budget {
-			break
-		}
-		size += len(l) + 1
-		kept++
-	}
-	return strings.Join(append(lines[:kept:kept], marker), "\n")
 }

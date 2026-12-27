@@ -1,5 +1,5 @@
 // Package server owns the MCP plumbing shared by every tool: the registry, argument decoding, result and
-// error conversion, annotations, the per-call log line and the warnings logged once.
+// error conversion, annotations, the function policy and the per-call log line.
 package server
 
 import (
@@ -9,7 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,25 +24,32 @@ import (
 	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
 )
 
-// logWriter receives the log lines of this package; tests replace it.
-var (
-	logMu     sync.Mutex
-	logWriter io.Writer = os.Stderr
-)
-
-func logLine(line string) {
-	logMu.Lock()
-	defer logMu.Unlock()
-	_, _ = fmt.Fprintln(logWriter, line)
-}
-
 // Tool is one MCP tool, registered with Registry.Add.
 type Tool struct {
-	Group   string    // schema|query|explain|stats|health|index|locks
-	Def     *mcp.Tool // Name, Description, InputSchema; Annotations are set by Add
-	Title   string    // required; the annotation title
-	Writes  bool      // true only for execute_sql in unrestricted mode
-	Handler func(ctx context.Context, args json.RawMessage) (string, error)
+	Group       string // schema|query|explain|stats|health|index|locks
+	Name        string
+	Title       string // the annotation title
+	Description string
+	Schema      string // the input schema, as JSON; an array declares its items, or some clients refuse the tool
+	Writes      bool   // true only for execute_sql in unrestricted mode
+	Handler     Handler
+}
+
+// Handler answers a call with the text of the result, or with an error that becomes the text of a failed call.
+type Handler func(ctx context.Context, args json.RawMessage) (string, error)
+
+// Handle returns the Handler that decodes the arguments into an In, refusing unknown fields, and calls h. Missing or
+// null arguments read as {}.
+func Handle[In any](h func(ctx context.Context, in In) (string, error)) Handler {
+	return func(ctx context.Context, args json.RawMessage) (string, error) {
+		var in In
+		dec := json.NewDecoder(bytes.NewReader(args))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&in); err != nil && !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("invalid arguments: %s", strings.TrimPrefix(err.Error(), "json: "))
+		}
+		return h(ctx, in)
+	}
 }
 
 // Registry holds the MCP server and the tools that the enabled groups let through.
@@ -52,10 +59,6 @@ type Registry struct {
 	d   *db.DB
 	// role is the login role of the connection, named in the hint of a privilege error.
 	role string
-
-	mu     sync.Mutex
-	names  map[string]bool
-	warned map[string]bool
 
 	policyOnce sync.Once
 	policy     *safesql.Policy
@@ -69,7 +72,7 @@ func New(cfg *config.Config, d *db.DB, version string) *Registry {
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "postgres-steward-mcp", Version: version},
 		&mcp.ServerOptions{Instructions: instructions(mode)})
-	return &Registry{srv: srv, cfg: cfg, d: d, role: cfg.User(), names: map[string]bool{}, warned: map[string]bool{}}
+	return &Registry{srv: srv, cfg: cfg, d: d, role: cfg.User()}
 }
 
 func instructions(mode string) string {
@@ -102,8 +105,12 @@ func (r *Registry) Policy() *safesql.Policy {
 			panic(fmt.Sprintf("server: build function policy: %v", err))
 		}
 		if r.cfg.AccessMode == config.Restricted {
+			seen := map[string]bool{} // a pattern given twice warns once
 			for _, w := range p.Warnings() {
-				r.Warn(w)
+				if !seen[w] {
+					log.Print(w)
+				}
+				seen[w] = true
 			}
 		}
 		safesql.Warm()
@@ -112,67 +119,32 @@ func (r *Registry) Policy() *safesql.Policy {
 	return r.policy
 }
 
-// Warn writes line to stderr, once per distinct text for the process lifetime.
-func (r *Registry) Warn(line string) {
-	r.mu.Lock()
-	seen := r.warned[line]
-	r.warned[line] = true
-	r.mu.Unlock()
-	if !seen {
-		logLine(line)
-	}
-}
-
-// Add registers t unless its group is disabled by --tools. It panics on a programming error: empty title,
-// duplicate name, or an array in the input schema without items.
+// Add registers t unless its group is disabled by --tools.
 func (r *Registry) Add(t Tool) {
-	if t.Def == nil || t.Def.Name == "" {
-		panic("server: tool without a definition or a name")
-	}
-	name := t.Def.Name
-	if t.Title == "" {
-		panic(fmt.Sprintf("server: tool %q has no Title", name))
-	}
-	if t.Handler == nil {
-		panic(fmt.Sprintf("server: tool %q has no Handler", name))
-	}
-	if err := checkArrayItems(t.Def.InputSchema); err != nil {
-		panic(fmt.Sprintf("server: tool %q: %v", name, err))
-	}
-	r.mu.Lock()
-	dup := r.names[name]
-	r.names[name] = true
-	r.mu.Unlock()
-	if dup {
-		panic(fmt.Sprintf("server: tool %q registered twice", name))
-	}
 	if !r.cfg.ToolEnabled(t.Group) {
 		return
 	}
-
-	f := false
-	writes := t.Writes
-	t.Def.Annotations = &mcp.ToolAnnotations{
-		Title:           t.Title,
-		ReadOnlyHint:    !writes,
-		DestructiveHint: &writes,
-		OpenWorldHint:   &f,
-	}
-	r.srv.AddTool(t.Def, r.handler(name, t.Handler))
+	r.srv.AddTool(&mcp.Tool{
+		Name:        t.Name,
+		Description: t.Description,
+		InputSchema: json.RawMessage(t.Schema),
+		Annotations: &mcp.ToolAnnotations{Title: t.Title, ReadOnlyHint: !t.Writes, DestructiveHint: &t.Writes, OpenWorldHint: new(false)},
+	}, r.handler(t.Name, t.Handler))
 }
 
 // handler converts the text-or-error handler into an MCP handler and logs the call.
-func (r *Registry) handler(name string, h func(context.Context, json.RawMessage) (string, error)) mcp.ToolHandler {
+func (r *Registry) handler(name string, h Handler) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		start := time.Now()
 		text, err := h(ctx, req.Params.Arguments)
 		ms := time.Since(start).Milliseconds()
 		if err != nil {
-			logLine(fmt.Sprintf("call tool=%s ms=%d status=%s", name, ms, failure(err)))
-			return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: format.Error(err, r.role)}}}, nil
+			log.Printf("call tool=%s ms=%d status=%s", name, ms, failure(err))
+			text = format.Error(err, r.role)
+		} else {
+			log.Printf("call tool=%s ms=%d status=ok bytes=%d", name, ms, len(text))
 		}
-		logLine(fmt.Sprintf("call tool=%s ms=%d status=ok bytes=%d", name, ms, len(text)))
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil
+		return &mcp.CallToolResult{IsError: err != nil, Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil
 	}
 }
 
@@ -182,8 +154,7 @@ const maxRule = 150
 // failure is the status of a failed call in the log: "refused rule=<rule>" when restricted mode refused the
 // statement, "error" otherwise, with the SQLSTATE of a PostgreSQL error.
 func failure(err error) string {
-	var refusal safesql.Refusal
-	if errors.As(err, &refusal) {
+	if refusal, ok := errors.AsType[safesql.Refusal](err); ok {
 		// The client may have written the end of the rule: quoted, a line break in it cannot forge a log line.
 		rule := format.Shorten(refusal.Rule(), maxRule)
 		if strings.ContainsFunc(rule, func(r rune) bool { return r <= ' ' || r == '"' || r == '=' || r > '~' }) {
@@ -191,84 +162,8 @@ func failure(err error) string {
 		}
 		return "refused rule=" + rule
 	}
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) {
+	if pe, ok := errors.AsType[*pgconn.PgError](err); ok {
 		return "error sqlstate=" + pe.Code
 	}
 	return "error"
-}
-
-// Decode reads tool arguments into v, refusing unknown fields. Missing or null arguments read as {}.
-func Decode(args json.RawMessage, v any) error {
-	if t := bytes.TrimSpace(args); len(t) == 0 || string(t) == "null" {
-		args = json.RawMessage("{}")
-	}
-	dec := json.NewDecoder(bytes.NewReader(args))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		return fmt.Errorf("invalid arguments: %s", strings.TrimPrefix(err.Error(), "json: "))
-	}
-	return nil
-}
-
-// checkArrayItems returns an error naming the property path of the first array without items.
-func checkArrayItems(schema any) error {
-	raw, err := json.Marshal(schema)
-	if err != nil {
-		return fmt.Errorf("marshal input schema: %w", err)
-	}
-	var node any
-	if err := json.Unmarshal(raw, &node); err != nil {
-		return fmt.Errorf("unmarshal input schema: %w", err)
-	}
-	return walkSchema(node, "")
-}
-
-func walkSchema(node any, path string) error {
-	switch n := node.(type) {
-	case []any:
-		for _, e := range n {
-			if err := walkSchema(e, path); err != nil {
-				return err
-			}
-		}
-	case map[string]any:
-		if isArrayType(n["type"]) && n["items"] == nil {
-			return fmt.Errorf("array property %q has no items", strings.TrimPrefix(path, "."))
-		}
-		for k, v := range n {
-			var err error
-			switch k {
-			case "properties":
-				props, _ := v.(map[string]any)
-				for pk, pv := range props {
-					if err = walkSchema(pv, path+"."+pk); err != nil {
-						return err
-					}
-				}
-			case "items":
-				err = walkSchema(v, path+"[]")
-			default:
-				err = walkSchema(v, path)
-			}
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func isArrayType(t any) bool {
-	switch v := t.(type) {
-	case string:
-		return v == "array"
-	case []any:
-		for _, e := range v {
-			if e == "array" {
-				return true
-			}
-		}
-	}
-	return false
 }

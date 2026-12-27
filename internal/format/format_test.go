@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
 func cells(vals ...any) []Cell {
@@ -479,5 +480,20 @@ func TestRenderCellLimitHint(t *testing.T) {
 				t.Fatalf("%d lines start with --, want %d in\n%s", footers, wantLines, out)
 			}
 		})
+	}
+}
+
+func TestFit(t *testing.T) {
+	lines := []string{"aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd"} // 43 bytes once joined
+	last := "\n-- truncated (50-byte limit)"                                  // 29 bytes, naming the limit without the reserve
+	for reserve, want := range map[int]string{
+		0:  strings.Join(lines, "\n"),
+		7:  strings.Join(lines, "\n"),
+		8:  "aaaaaaaaaa" + last,
+		11: "aaaaaaaaaa" + last,
+		12: last[1:],
+		50: last[1:],
+	} {
+		test.Equal(t, Fit(lines, 50, reserve), want, "reserve ", reserve)
 	}
 }

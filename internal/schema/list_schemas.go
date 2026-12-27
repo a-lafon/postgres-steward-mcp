@@ -4,12 +4,10 @@ package schema
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
@@ -40,24 +38,18 @@ type schemaList struct {
 
 func listSchemasTool(cfg *config.Config, run readOnlyRunner) server.Tool {
 	return server.Tool{
-		Group: "schema",
-		Title: "List schemas",
-		Def: &mcp.Tool{
-			Name:        "list_schemas",
-			Description: "Lists the schemas of the database with their owner, type (user or system) and number of tables, user schemas first. Then call list_objects on a schema.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
-		},
-		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
-			var in struct{}
-			if err := server.Decode(args, &in); err != nil {
-				return "", err
-			}
+		Group:       "schema",
+		Name:        "list_schemas",
+		Title:       "List schemas",
+		Description: "Lists the schemas of the database with their owner, type (user or system) and number of tables, user schemas first. Then call list_objects on a schema.",
+		Schema:      `{"type":"object","properties":{}}`,
+		Handler: server.Handle(func(ctx context.Context, _ struct{}) (string, error) {
 			res, err := listSchemas(ctx, run, cfg.MaxRows)
 			if err != nil {
 				return "", err
 			}
 			return renderSchemas(res, cfg)
-		},
+		}),
 	}
 }
 

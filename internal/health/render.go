@@ -75,27 +75,13 @@ func capItems(items []item) []item {
 	return out
 }
 
-// renderReport joins the sections. When maxBytes would be exceeded it stops at a section boundary and ends
-// with a truncation line.
+// renderReport joins the sections, and cuts the report between two of them when it would exceed maxBytes.
 func renderReport(sections []section, maxBytes int) string {
 	texts := make([]string, len(sections))
-	total := 0
 	for i, s := range sections {
-		texts[i] = s.text()
-		total += len(texts[i])
+		texts[i] = strings.TrimSuffix(s.text(), "\n")
 	}
-	if total <= maxBytes {
-		return strings.Join(texts, "")
-	}
-	trunc := fmt.Sprintf("-- truncated (%d-byte limit)\n", maxBytes)
-	var b strings.Builder
-	for _, t := range texts {
-		if b.Len()+len(t)+len(trunc) > maxBytes {
-			break
-		}
-		b.WriteString(t)
-	}
-	return b.String() + trunc
+	return format.Fit(texts, maxBytes, 1) + "\n"
 }
 
 func (r indexResult) render() section {
@@ -114,7 +100,7 @@ func (r indexResult) render() section {
 	}
 	if r.Unreadable > 0 {
 		s.items = append(s.items, item{"bloat not estimated", fmt.Sprintf("bloat not estimated for %s of %s or more: statistics not readable by %s (estimating bloat needs SELECT on the indexed columns)",
-			plural(r.Unreadable, "index", "indexes"), format.Size(bloatMinBytes), line(r.Role))})
+			plural(r.Unreadable, "index", "indexes"), format.Size(bloatMinBytes), format.Field(r.Role))})
 	}
 	if r.Unanalysed > 0 {
 		s.items = append(s.items, item{"bloat not estimated", fmt.Sprintf("bloat not estimated for %s of %s or more: no statistics on their columns, run ANALYZE on their tables",
@@ -160,7 +146,7 @@ func (r connectionResult) render() section {
 	}
 	if r.Hidden > 0 {
 		s.items = append(s.items, item{"hidden sessions", fmt.Sprintf("%s of %s sessions hidden, idle in transaction not counted for them: grant pg_read_all_stats to %s to read their state",
-			format.Approx(r.Hidden), format.Approx(r.Total), line(r.Role))})
+			format.Approx(r.Hidden), format.Approx(r.Total), format.Field(r.Role))})
 	}
 	s.facts = fmt.Sprintf("cluster: %s total, %s idle in transaction", format.Approx(r.Total), format.Approx(r.IdleInTx))
 	return s
@@ -197,7 +183,7 @@ func (r sequenceResult) render() section {
 	}
 	if r.Unreadable > 0 {
 		s.items = append(s.items, item{"unreadable sequences", fmt.Sprintf("%s not checked: grant SELECT on the unreadable sequences to %s",
-			plural(r.Unreadable, "sequence", "sequences"), line(r.Role))})
+			plural(r.Unreadable, "sequence", "sequences"), format.Field(r.Role))})
 	}
 	if r.Readable == 0 {
 		s.facts = "no sequences"
@@ -306,9 +292,6 @@ func (r constraintResult) render() section {
 	}
 	return s
 }
-
-// line escapes a role name like a CSV field, without the trailing newline, so that it cannot forge a report line.
-func line(s string) string { return strings.TrimSuffix(format.CSVLine(s), "\n") }
 
 func plural(n int64, one, many string) string {
 	if n == 1 {

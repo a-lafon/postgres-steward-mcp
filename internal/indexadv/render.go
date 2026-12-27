@@ -57,14 +57,14 @@ func compose(res result, withHints, withQueries bool, rows int) string {
 			line("No index recommendation: no candidate lowers the workload cost by at least 10%.")
 		}
 		line(fmt.Sprintf("Workload cost %s (%s, %s evaluated), %s", cost(res.Base),
-			plural(len(res.Queries), "query", "queries"), plural(res.Candidates, "candidate", "candidates"), format.Duration(res.Elapsed)))
+			format.Count(len(res.Queries), "query", "queries"), format.Count(res.Candidates, "candidate", "candidates"), format.Duration(res.Elapsed)))
 	default:
 		var size int64
 		for _, p := range res.Picks {
 			size += p.size
 		}
 		line(fmt.Sprintf("Workload cost %s → %s (%s), %s, +%s, %s", cost(res.Base), cost(res.Final),
-			format.PercentChange(change(res.Base, res.Final)), plural(len(res.Picks), "index", "indexes"),
+			format.PercentChange(change(res.Base, res.Final)), format.Count(len(res.Picks), "index", "indexes"),
 			format.Size(size), format.Duration(res.Elapsed)))
 		b.WriteString(indexTable(res, rows))
 		parts := make([]string, len(res.Queries))
@@ -99,8 +99,8 @@ func compose(res result, withHints, withQueries bool, rows int) string {
 		line("Skipped: " + strings.Join(parts, "; "))
 	}
 	if res.Hidden > 0 {
-		line(plural(res.Hidden, "query text", "query texts") + " hidden: grant pg_read_all_stats to " +
-			strings.TrimSuffix(format.CSVLine(res.Role), "\n") + " to analyze them")
+		line(format.Count(res.Hidden, "query text", "query texts") + " hidden: grant pg_read_all_stats to " +
+			format.Field(res.Role) + " to analyze them")
 	}
 	if res.Partial {
 		line(budgetLine)
@@ -157,11 +157,4 @@ func queryChange(base, final float64) string {
 		return format.PercentChange(c)
 	}
 	return format.Percent(0) + " (unchanged)"
-}
-
-func plural(n int, one, many string) string {
-	if n == 1 {
-		return "1 " + one
-	}
-	return strconv.Itoa(n) + " " + many
 }

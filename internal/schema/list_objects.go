@@ -3,15 +3,14 @@ package schema
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
+	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
 
@@ -66,22 +65,16 @@ type objectList struct {
 
 func listObjectsTool(cfg *config.Config, run readOnlyRunner) server.Tool {
 	return server.Tool{
-		Group: "schema",
-		Title: "List objects",
-		Def: &mcp.Tool{
-			Name:        "list_objects",
-			Description: "Lists the tables of a schema with their kind, estimated rows and size. Pass object_type for its views or sequences, or for the extensions of the database. Then call get_object_details on one object.",
-			InputSchema: json.RawMessage(`{"type":"object","properties":{"schema_name":{"type":"string","description":"Schema name"},"object_type":` +
-				objectTypeSchema + `},"required":["schema_name"]}`),
-		},
-		Handler: func(ctx context.Context, args json.RawMessage) (string, error) {
-			var in struct {
-				SchemaName string `json:"schema_name"`
-				ObjectType string `json:"object_type"`
-			}
-			if err := server.Decode(args, &in); err != nil {
-				return "", err
-			}
+		Group:       "schema",
+		Name:        "list_objects",
+		Title:       "List objects",
+		Description: "Lists the tables of a schema with their kind, estimated rows and size. Pass object_type for its views or sequences, or for the extensions of the database. Then call get_object_details on one object.",
+		Schema: `{"type":"object","properties":{"schema_name":{"type":"string","description":"Schema name"},"object_type":` +
+			objectTypeSchema + `},"required":["schema_name"]}`,
+		Handler: server.Handle(func(ctx context.Context, in struct {
+			SchemaName string `json:"schema_name"`
+			ObjectType string `json:"object_type"`
+		}) (string, error) {
 			if in.ObjectType == "" {
 				in.ObjectType = "table"
 			}
@@ -96,7 +89,7 @@ func listObjectsTool(cfg *config.Config, run readOnlyRunner) server.Tool {
 				return "", err
 			}
 			return renderObjects(res, cfg)
-		},
+		}),
 	}
 }
 
@@ -136,7 +129,7 @@ func listObjects(ctx context.Context, run readOnlyRunner, schemaName, objectType
 
 // fetch runs sql with maxRows+1 appended to args as its row limit, and reports whether the extra row came back.
 func fetch[T any](ctx context.Context, tx pgx.Tx, maxRows int, sql string, args ...any) (rows []T, more bool, err error) {
-	rows, err = queryRows[T](ctx, tx, sql, append(args, maxRows+1)...)
+	rows, err = db.Select[T](ctx, tx, sql, append(args, maxRows+1)...)
 	if len(rows) > maxRows {
 		rows, more = rows[:maxRows], true
 	}
