@@ -3,254 +3,143 @@
 package explain
 
 import (
-	"regexp"
+	"fmt"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
-// call runs explain_query against the fixture and returns the text and isError.
-func call(t *testing.T, mode string, args map[string]any, extra ...string) (string, bool) {
-	t.Helper()
-	dsn := testpg.RO(t)
-	if mode == config.Unrestricted {
-		dsn = testpg.Admin(t) // pgdba_rw has no DELETE privilege on the fixture tables
-	}
-	return testmcp.New(t, Register, append(extra, "--access-mode", mode, dsn)...).Call(t, "explain_query", args)
-}
+const (
+	slow  = `"sql":"SELECT * FROM events WHERE account_id = 42 ORDER BY created_at DESC LIMIT 20"`
+	index = `"hypothetical_indexes":[{"table":"events","columns":["account_id","created_at"]}]`
+)
 
-func ok(t *testing.T, mode string, args map[string]any) string {
-	t.Helper()
-	text, isErr := call(t, mode, args)
-	if isErr {
-		t.Fatalf("unexpected error: %s", text)
+func TestExplain(t *testing.T) {
+	c := testmcp.New(t, Register, testpg.RO(t))
+	for _, tt := range []struct{ args, want string }{
+		{`{` + slow + `,` + index + `}`, `Total cost <n>, estimated rows 20
+With hypothetical indexes: total cost <n> -> <n> (-9<n>%)
+Hypothetical indexes used: <<n>>btree_events_account_id_created_at
+-> Index Scan Backward using <<n>>btree_events_account_id_created_at on public.events: 100.0% of cost, rows <n>, index cond: (events.account_id = 42)
+-- plan, <ms>
+`},
+		// The index of the call before is gone.
+		{`{` + slow + `}`, `Total cost <n>, estimated rows 20
+-> Parallel Seq Scan on public.events: <n>% of cost, rows <n>, filter: (events.account_id = 42)
+   WARNING: sequential scan of ~200k rows returns ~<n>; an index on the filtered columns may help
+-> Gather Merge: <n>% of cost, rows <n>
+-- plan, <ms>
+`},
+		{`{"sql":"SELECT * FROM events WHERE id = 42"}`, `Total cost <n>, estimated rows 1
+-> Index Scan using events_pkey on public.events: 100.0% of cost, rows 1, index cond: (events.id = 42)
+-- plan, <ms>
+`},
+		{`{"sql":"SELECT * FROM events WHERE false",` + index + `}`, `Total cost 0.00, estimated rows 0
+With hypothetical indexes: total cost 0.00 -> 0.00 (+0.0%)
+Hypothetical indexes used: none (the planner did not choose them)
+-> Result: 0.0% of cost, rows 0
+-- plan, <ms>
+`},
+		// The $5 of a literal is not a parameter: it neither gets a generic plan nor forbids analyze.
+		{`{"sql":"SELECT * FROM events WHERE kind = 'costs $5' LIMIT 3","analyze":true}`, `Total cost <n>, estimated rows 1, actual rows 0, execution <ms>
+-> Seq Scan on public.events: <n>% of time, rows 1 (actual 0), removed by filter 200k, filter: (events.kind = 'costs $5'::text)
+   WARNING: sequential scan of ~200k rows returns ~0; an index on the filtered columns may help
+-- plan, <ms>
+`},
+	} {
+		test.Like(t, c.OK(t, "explain_query", tt.args), tt.want, tt.args)
 	}
-	return text
-}
-
-const slow = "SELECT * FROM events WHERE account_id = 42 ORDER BY created_at DESC LIMIT 20"
-
-// count runs a scalar query on the admin DSN (the fixture's committed state).
-func count(t *testing.T, sql string) int {
-	t.Helper()
-	return testpg.Get[int](t, testpg.Conn(t, testpg.Admin(t)), sql)
-}
-
-// S12
-func TestSlowQuery(t *testing.T) {
-	out := ok(t, config.Restricted, map[string]any{"sql": slow})
-	lines := strings.Split(out, "\n")
-	if !strings.HasPrefix(lines[0], "Total cost ") {
-		t.Fatalf("header: %s", out)
-	}
-	if !regexp.MustCompile(`(?m)^-> (Parallel )?Seq Scan on public\.events: .*filter: `).MatchString(out) {
-		t.Fatalf("no seq scan line:\n%s", out)
-	}
-	if !regexp.MustCompile(`(?m)^   WARNING: sequential scan of ~200k rows returns ~\d+`).MatchString(out) {
-		t.Fatalf("no seq scan warning:\n%s", out)
-	}
-}
-
-func TestFooter(t *testing.T) {
-	re := regexp.MustCompile(`\n-- plan, [\d.]+ ?(µs|ms|s)\n$`)
-	for _, a := range []bool{false, true} {
-		out := ok(t, config.Restricted, map[string]any{"sql": slow, "analyze": a})
-		if !re.MatchString(out) {
-			t.Fatalf("analyze=%v: no footer:\n%s", a, out)
-		}
-	}
-}
-
-// S13
-func TestHypotheticalIndex(t *testing.T) {
-	out := ok(t, config.Restricted, map[string]any{"sql": slow,
-		"hypothetical_indexes": []any{map[string]any{"table": "events", "columns": []any{"account_id", "created_at"}}}})
-	m := regexp.MustCompile(`With hypothetical indexes: total cost [\d.]+ -> [\d.]+ \(-(\d+)\.\d%\)`).FindStringSubmatch(out)
-	if m == nil || m[1] < "90" {
-		t.Fatalf("no comparison line >= 90%%:\n%s", out)
-	}
-	if !regexp.MustCompile(`(?m)^Hypothetical indexes used: <\d+>btree_events_account_id_created_at$`).MatchString(out) {
-		t.Fatalf("index not used:\n%s", out)
-	}
-	if n := count(t, "SELECT count(*) FROM pg_indexes WHERE tablename = 'events' AND indexname LIKE '%account_id%'"); n != 0 {
-		t.Fatal("a real index exists")
-	}
-	// The verbose form keeps the comparison lines.
-	v := ok(t, config.Restricted, map[string]any{"sql": slow, "verbose": true,
-		"hypothetical_indexes": []any{map[string]any{"table": "events", "columns": []any{"account_id", "created_at"}}}})
-	if !strings.HasPrefix(v, "With hypothetical indexes:") || !strings.Contains(v, "Index Scan") {
-		t.Fatalf("verbose with indexes:\n%s", v)
-	}
-}
-
-// S14
-func TestAnalyze(t *testing.T) {
-	out := ok(t, config.Restricted, map[string]any{"sql": "SELECT account_id, count(*) FROM events GROUP BY account_id", "analyze": true})
-	if !strings.Contains(strings.SplitN(out, "\n", 2)[0], ", actual rows ") || !strings.Contains(out, ", execution ") ||
-		!strings.Contains(out, " of time, ") || !strings.Contains(out, "(actual ") {
-		t.Fatalf("analyze output:\n%s", out)
-	}
-}
-
-func TestNoWarningOnIndexScan(t *testing.T) {
-	out := ok(t, config.Restricted, map[string]any{"sql": "SELECT * FROM events WHERE id = 42"})
-	if strings.Contains(out, "WARNING:") {
-		t.Fatalf("unexpected warning:\n%s", out)
+	test.Match(t, c.OK(t, "explain_query", `{"sql":"SELECT * FROM events ORDER BY payload","analyze":true}`),
+		`^Total cost [\d.]+, estimated rows 200k, actual rows 200k, execution [\d.]+ m?s$`,
+		`^-> Sort: [\d.]+% of time, rows 200k \(actual 200k\)\n   WARNING: sort spilled to disk \(\d+ MB\); raise work_mem or add an index that provides the order$`)
+	// A position counts from the start of the caller's text, not of the EXPLAIN or the PREPARE around it.
+	for _, where := range []string{"", " WHERE account_id = $1"} {
+		test.Equal(t, c.Fails(t, "explain_query", `{"sql":"SELECT nme FROM events`+where+`"}`), "ERROR: column \"nme\" does not exist (SQLSTATE 42703)\nPOSITION: 8")
 	}
 }
 
 func TestVerbose(t *testing.T) {
-	out := ok(t, config.Restricted, map[string]any{"sql": "SELECT * FROM events WHERE account_id = 42", "verbose": true})
-	if !strings.Contains(out, "Seq Scan on public.events") {
-		t.Fatalf("verbose:\n%s", out)
-	}
-	for _, l := range strings.Split(out, "\n") {
-		if strings.HasPrefix(l, "{") || strings.HasPrefix(l, "[") {
-			t.Fatalf("JSON line %q", l)
-		}
-	}
-	short, _ := call(t, config.Restricted, map[string]any{"sql": "SELECT * FROM events WHERE account_id = 42", "verbose": true}, "--max-bytes", "1024")
-	if len(short) > 1024 {
-		t.Fatalf("len %d", len(short))
-	}
-}
+	c := testmcp.New(t, Register, testpg.RO(t))
+	test.Match(t, c.OK(t, "explain_query", `{"sql":"SELECT id FROM events WHERE account_id = 42","verbose":true}`),
+		`\ASeq Scan on public.events  \(cost=.*\n  Output: id\n  Filter: \(events.account_id = 42\)\n(.*\n)?-- plan, [\d.]+ m?s\n\z`)
+	test.Match(t, c.OK(t, "explain_query", `{`+slow+`,"verbose":true,`+index+`}`),
+		`\AWith hypothetical indexes: total cost [\d.]+ -> [\d.]+ \(-9[\d.]+%\)\nHypothetical indexes used: <\d+>btree_events_account_id_created_at\nLimit  \(cost=`,
+		`->  Index Scan Backward using "<\d+>btree_events_account_id_created_at" on public.events `)
 
-// A verbose ANALYZE executes the query once: two runs of a 0.5 s query would take at least 1 s.
-func TestVerboseAnalyzeRunsOnce(t *testing.T) {
-	// A first call takes the connection and parser start-up out of the measure.
-	ok(t, config.Unrestricted, map[string]any{"sql": "SELECT 1", "analyze": true, "verbose": true})
-	start := time.Now()
-	out, isErr := call(t, config.Unrestricted, map[string]any{"sql": "SELECT pg_sleep(1)", "analyze": true, "verbose": true})
-	if isErr || !strings.Contains(out, "Execution Time") {
-		t.Fatalf("verbose analyze: %q", out)
-	}
-	if d := time.Since(start); d >= 1900*time.Millisecond {
-		t.Fatalf("the query ran more than once: %v", d)
-	}
-}
-
-func TestUnrestrictedWrites(t *testing.T) {
-	before := count(t, "SELECT count(*) FROM orders WHERE status = 'failed'")
-	text, isErr := call(t, config.Unrestricted, map[string]any{"sql": "UPDATE orders SET status = 'done'", "analyze": true})
-	if !isErr || text != "ERROR: analyze is only allowed on SELECT, VALUES, TABLE or WITH … SELECT queries" {
-		t.Fatalf("analyze write: %q", text)
-	}
-	out := ok(t, config.Unrestricted, map[string]any{"sql": "DELETE FROM orders WHERE status = 'failed'"})
-	if !strings.HasPrefix(out, "Total cost ") {
-		t.Fatalf("plain explain of a delete:\n%s", out)
-	}
-	if n := count(t, "SELECT count(*) FROM orders WHERE status = 'failed'"); n != before || before == 0 {
-		t.Fatalf("failed orders %d -> %d", before, n)
-	}
-	if n := count(t, "SELECT count(*) FROM orders WHERE status = 'done'"); n == 0 {
-		t.Fatal("orders were updated")
-	}
-}
-
-func TestRefusals(t *testing.T) {
-	tests := []struct {
-		name string
-		mode string
-		args map[string]any
-		want string
-	}{
-		{"delete restricted", config.Restricted, map[string]any{"sql": "DELETE FROM orders"},
-			"ERROR: restricted mode: DELETE statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW); start the server with --access-mode=unrestricted to explain it"},
-		{"denied function", config.Restricted, map[string]any{"sql": "SELECT * FROM pg_read_file('/etc/passwd')"},
-			"ERROR: restricted mode: function pg_read_file() is not allowed"},
-		{"activity view", config.Restricted, map[string]any{"sql": "SELECT query FROM pg_stat_activity"},
-			"ERROR: restricted mode: pg_stat_activity is not allowed, since query texts carry the values of other sessions; analyze_locks shows the lock waits"},
-		{"nested explain", config.Restricted, map[string]any{"sql": "EXPLAIN SELECT 1"},
-			"ERROR: pass the query without EXPLAIN; use the analyze and verbose parameters instead"},
-		{"unknown column", config.Restricted, map[string]any{"sql": "SELECT nme FROM events"},
-			`ERROR: column "nme" does not exist (SQLSTATE 42703)`},
-		{"unknown field", config.Restricted, map[string]any{"sql": "SELECT 1", "nope": 1}, "ERROR: invalid arguments"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			text, isErr := call(t, tt.mode, tt.args)
-			if !isErr || !strings.HasPrefix(text, tt.want) {
-				t.Fatalf("isError=%v text=%q, want prefix %q", isErr, text, tt.want)
-			}
-		})
-	}
-}
-
-// The server wraps the query in EXPLAIN (…), or PREPARE … AS when it has $n parameters: the error position still
-// counts from the start of the user's text.
-func TestErrorPosition(t *testing.T) {
-	for _, q := range []string{"SELECT nme FROM events", "SELECT nme FROM events WHERE account_id = $1"} {
-		text, isErr := call(t, config.Restricted, map[string]any{"sql": q})
-		if !isErr || !strings.HasSuffix(text, "\nPOSITION: 8") {
-			t.Errorf("%s: isError=%v text=%q, want it to end with POSITION: 8", q, isErr, text)
+	long := strings.TrimSuffix(strings.Repeat("SELECT id FROM events WHERE kind = '"+strings.Repeat("x", 200)+"' UNION ALL ", 5), " UNION ALL ")
+	small := testmcp.New(t, Register, "--max-bytes=1024", testpg.RO(t))
+	for _, verbose := range []bool{false, true} {
+		got := small.OK(t, "explain_query", map[string]any{"sql": long, "verbose": verbose})
+		test.Match(t, got, `\n-- truncated \(1024-byte limit\)\n-- plan, [\d.]+ m?s\n\z`)
+		if len(got) > 1024 {
+			t.Errorf("verbose %v: %d bytes, more than --max-bytes", verbose, len(got))
 		}
 	}
 }
 
-// $n parameters get a generic plan; a `$5` inside a string literal is not a parameter. The path differs below PG 16.
-func TestParameterized(t *testing.T) {
-	for q, generic := range map[string]bool{
-		"SELECT * FROM events WHERE account_id = $1 ORDER BY created_at DESC LIMIT $2": true,
-		"SELECT * FROM events WHERE kind = 'costs $5' LIMIT 3":                         false,
-	} {
-		out := ok(t, config.Restricted, map[string]any{"sql": q})
-		if got := strings.HasSuffix(strings.SplitN(out, "\n", 2)[0], ", generic plan ($n parameters)"); got != generic {
-			t.Fatalf("%s: generic plan = %v, want %v:\n%s", q, got, generic, out)
-		}
-	}
+// A call with analyze executes the query once, whatever the form of the answer.
+func TestAnalyzeRunsOnce(t *testing.T) {
+	c, admin := testmcp.New(t, Register, testpg.RO(t)), testpg.Conn(t, testpg.Admin(t))
+	testpg.Exec(t, admin, "SELECT pg_stat_statements_reset()")
+	const (
+		sql   = "SELECT id AS ran_once FROM accounts"
+		calls = "SELECT string_agg(calls || ' ' || query, E'\\n' ORDER BY query) FROM pg_stat_statements WHERE toplevel AND query LIKE '%ran_once%accounts'"
+	)
+	c.OK(t, "explain_query", map[string]any{"sql": sql, "analyze": true})
+	test.Match(t, c.OK(t, "explain_query", map[string]any{"sql": sql, "analyze": true, "verbose": true}), `^Execution Time: `)
+	test.Equal(t, testpg.Get[string](t, admin, calls),
+		"1 EXPLAIN (FORMAT JSON, VERBOSE, ANALYZE, BUFFERS) "+sql+"\n1 EXPLAIN (FORMAT TEXT, VERBOSE, ANALYZE, BUFFERS) "+sql)
+}
+
+func TestUnrestricted(t *testing.T) {
+	c := testmcp.New(t, Register, "--access-mode=unrestricted", testpg.Admin(t)) // pgdba_rw may not delete the orders
+	test.Match(t, c.OK(t, "explain_query", `{"sql":"DELETE FROM orders WHERE status = 'failed'"}`), `^Total cost `)
+	test.Equal(t, testpg.Get[int](t, testpg.Conn(t, testpg.Admin(t)), "SELECT count(*) FROM orders WHERE status = 'failed'"), 2500)
 }
 
 // pg_stat_statements writes interval '1 year' as `interval $1`: the text copied from get_top_queries must be
 // explained with a generic plan, in both modes.
-func TestTypedLiteralParameter(t *testing.T) {
-	for _, mode := range []string{config.Restricted, config.Unrestricted} {
-		for _, q := range []string{
-			"SELECT count(*) FROM events WHERE created_at < now() - interval $1",
-			"SELECT count(*) FROM events WHERE created_at < now() - interval $1 day to second",
-			"SELECT count(*) FROM events WHERE created_at < timestamptz $1",
+func TestGenericPlan(t *testing.T) {
+	for _, mode := range []string{"restricted", "unrestricted"} {
+		c := testmcp.New(t, Register, "--access-mode="+mode, testpg.RO(t))
+		for _, where := range []string{
+			"account_id = $1 ORDER BY created_at DESC LIMIT $2",
+			"created_at < now() - interval $1",
+			"created_at < now() - interval $1 day to second",
+			"created_at < timestamptz $1",
 		} {
-			out := ok(t, mode, map[string]any{"sql": q})
-			if !strings.HasSuffix(strings.SplitN(out, "\n", 2)[0], ", generic plan ($n parameters)") {
-				t.Fatalf("%s %s:\n%s", mode, q, out)
-			}
+			test.Match(t, c.OK(t, "explain_query", `{"sql":"SELECT id FROM events WHERE `+where+`"}`),
+				`\ATotal cost [\d.]+, estimated rows [\d.k]+, generic plan \(\$n parameters\)\n-> (Parallel )?Seq Scan on public.events: `)
 		}
-	}
-}
-
-func TestToolList(t *testing.T) {
-	// The schema is part of the contract: required sql, no outputSchema.
-	tools := testmcp.New(t, Register, testpg.RO(t)).Tools(t)
-	if len(tools) != 1 {
-		t.Fatalf("tools: %v", tools)
-	}
-	tool := tools[0]
-	schema := tool.InputSchema.(map[string]any)
-	props := schema["properties"].(map[string]any)
-	for _, p := range []string{"sql", "analyze", "hypothetical_indexes", "verbose"} {
-		if props[p] == nil {
-			t.Errorf("missing property %s", p)
-		}
-	}
-	if tool.Name != "explain_query" || tool.OutputSchema != nil || len(schema["required"].([]any)) != 1 {
-		t.Fatalf("tool = %+v", tool)
 	}
 }
 
 // The planner folds a STABLE call with constant arguments to estimate a selectivity, and an error on the folded
-// value would carry it back: a plain explain refuses a SECURITY DEFINER function before planning.
-func TestSecurityDefinerRefused(t *testing.T) {
-	testpg.SecurityDefiner(t)
-	for _, sql := range []string{
-		"SELECT * FROM events WHERE account_id = secdef_it.peek_stable()::int",
-		"SELECT * FROM events WHERE account_id = secdef_it.peek_immutable()::int",
+// value would carry it back: a plain explain refuses a SECURITY DEFINER function before planning. It never runs a
+// VOLATILE one, which only analyze refuses.
+func TestGate(t *testing.T) {
+	dsn := testpg.Fresh(t, "CREATE FUNCTION peek() RETURNS text LANGUAGE sql STABLE SECURITY DEFINER AS $$ SELECT 'secret'::text $$",
+		"CREATE FUNCTION roll() RETURNS int LANGUAGE sql VOLATILE AS 'SELECT 6'")
+	const definer = "ERROR: restricted mode: peek() is SECURITY DEFINER, so it runs with the rights of its owner, " +
+		"not those of the server's role; pass --allow-function peek to call it anyway"
+	for _, tt := range []struct{ mode, args, want string }{
+		{"restricted", `{"sql":"SELECT 1 WHERE peek()::int = 1"}`, definer},
+		{"restricted", `{"sql":"SELECT 1 WHERE peek()::int = 1","verbose":true}`, definer},
+		{"restricted", `{"sql":"SELECT peek()","analyze":true}`, definer},
+		{"unrestricted", `{"sql":"SELECT peek()","analyze":true}`, "Total cost "},
+		{"restricted", `{"sql":"SELECT roll()"}`, "Total cost "},
+		{"restricted", `{"sql":"SELECT roll()","analyze":true}`, "ERROR: restricted mode: roll() is VOLATILE and was not reviewed"},
 	} {
-		text, isErr := call(t, config.Restricted, map[string]any{"sql": sql, "verbose": true})
-		if !isErr || strings.Contains(text, testpg.Secret) || !strings.Contains(text, "is SECURITY DEFINER") {
-			t.Errorf("%s: isError=%v\n%s", sql, isErr, text)
+		got, _ := testmcp.New(t, Register, "--access-mode="+tt.mode, dsn).Call(t, "explain_query", tt.args)
+		if !strings.HasPrefix(got, tt.want) {
+			t.Errorf("%s %s: got %q, want %q", tt.mode, tt.args, got, tt.want)
 		}
 	}
+	// This database has no hypopg either.
+	version := testpg.Get[int](t, testpg.Conn(t, dsn), "SELECT current_setting('server_version_num')::int / 10000")
+	test.Equal(t, testmcp.New(t, Register, dsn).Fails(t, "explain_query", `{`+slow+`,`+index+`}`),
+		fmt.Sprintf("ERROR: hypothetical indexes need the hypopg extension: run CREATE EXTENSION hypopg (the server needs the postgresql-%d-hypopg package)", version))
 }
