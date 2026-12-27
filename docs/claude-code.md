@@ -62,7 +62,7 @@ For a team, put the server in the `.mcp.json` of the repository. Each person set
 
 `claude mcp list` says whether the server starts.
 
-This entry does not bring the four skills. To add them:
+This entry does not bring [the four skills](../postgres-skills/). To add them:
 
 ```sh
 npx skills add a-lafon/postgres-steward-mcp
