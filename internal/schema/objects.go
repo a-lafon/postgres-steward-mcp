@@ -19,6 +19,8 @@ const objectTypeSchema = `{"type":"string","description":"Object type","default"
 
 // Register adds the tools of group schema to r.
 func Register(r *server.Registry) {
+	var run readOnlyRunner = r.DB()
+	cfg := r.Config()
 	r.Add(server.Tool{
 		Group:       "schema",
 		Name:        "list_schemas",
@@ -26,7 +28,7 @@ func Register(r *server.Registry) {
 		Description: "Lists the schemas of the database with their owner, type (user or system) and number of tables, user schemas first. Then call list_objects on a schema.",
 		Schema:      `{"type":"object","properties":{}}`,
 		Handler: server.Handle(func(ctx context.Context, _ struct{}) (string, error) {
-			return list[schemaRow](ctx, r, "schema", "", listSchemasSQL, "schema_name", "owner", "type", "tables")
+			return list[schemaRow](ctx, run, cfg, "schema", "", listSchemasSQL, "schema_name", "owner", "type", "tables")
 		}),
 	})
 	r.Add(server.Tool{
@@ -45,15 +47,15 @@ func Register(r *server.Registry) {
 			case err != nil:
 				return "", err
 			case t == "extension":
-				return list[extensionRow](ctx, r, t, "", listExtensionsSQL, "name", "version", "schema", "relocatable")
+				return list[extensionRow](ctx, run, cfg, t, "", listExtensionsSQL, "name", "version", "schema", "relocatable")
 			case in.SchemaName == "":
 				return "", inputErrorf("schema_name is required")
 			case t == "view":
-				return list[viewRow](ctx, r, t, in.SchemaName, listViewsSQL, "name", "kind")
+				return list[viewRow](ctx, run, cfg, t, in.SchemaName, listViewsSQL, "name", "kind")
 			case t == "sequence":
-				return list[sequenceRow](ctx, r, t, in.SchemaName, listSequencesSQL, "name", "data_type", "last_value", "max_value", "used")
+				return list[sequenceRow](ctx, run, cfg, t, in.SchemaName, listSequencesSQL, "name", "data_type", "last_value", "max_value", "used")
 			}
-			return list[tableRow](ctx, r, t, in.SchemaName, listTablesSQL, "name", "kind", "rows", "size")
+			return list[tableRow](ctx, run, cfg, t, in.SchemaName, listTablesSQL, "name", "kind", "rows", "size")
 		}),
 	})
 	r.Add(server.Tool{
@@ -76,11 +78,11 @@ func Register(r *server.Registry) {
 			if in.ObjectName == "" || in.SchemaName == "" && t != "extension" {
 				return "", inputErrorf("schema_name and object_name are required")
 			}
-			d, err := readDetails(ctx, r.DB(), in.SchemaName, in.ObjectName, t)
+			d, err := readDetails(ctx, run, in.SchemaName, in.ObjectName, t)
 			if err != nil {
 				return "", err
 			}
-			return renderDetails(d, r.Config()), nil
+			return renderDetails(d, cfg), nil
 		}),
 	})
 }
@@ -103,9 +105,14 @@ func (e *inputError) Error() string { return e.msg }
 
 func inputErrorf(f string, a ...any) error { return &inputError{fmt.Sprintf(f, a...)} }
 
+// readOnlyRunner is the only database capability the schema tools need: they never write, whatever the access mode.
+type readOnlyRunner interface {
+	ReadOnly(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error
+}
+
 // readOnly runs fn in a read-only transaction. Its error starts with what, unless it is an inputError.
-func readOnly(ctx context.Context, d *db.DB, what string, fn func(ctx context.Context, tx pgx.Tx) error) error {
-	err := d.ReadOnly(ctx, fn)
+func readOnly(ctx context.Context, run readOnlyRunner, what string, fn func(ctx context.Context, tx pgx.Tx) error) error {
+	err := run.ReadOnly(ctx, fn)
 	if _, ok := errors.AsType[*inputError](err); ok || err == nil {
 		return err
 	}

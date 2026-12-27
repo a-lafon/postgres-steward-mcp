@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
 
@@ -43,6 +42,11 @@ const toolDescription = `Analyzes database health. health_type is one check, a c
 
 const inputSchema = `{"type":"object","properties":{"health_type":{"type":"string","default":"all",` +
 	`"description":"` + validTypes + `, or several separated by commas."}}}`
+
+// readOnlyRunner is the only database capability the checks need: they never write, whatever the access mode.
+type readOnlyRunner interface {
+	ReadOnly(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error
+}
 
 // result is what one check found; render writes it into the section of the check.
 type result interface{ render(s *section) }
@@ -85,9 +89,9 @@ func parseTypes(raw string) ([]check, error) {
 
 // runChecks runs the checks in one read-only transaction, each under its own savepoint, so that a failing check
 // is reported in its own section and does not hide the others.
-func runChecks(ctx context.Context, d *db.DB, checks []check) ([]section, error) {
+func runChecks(ctx context.Context, run readOnlyRunner, checks []check) ([]section, error) {
 	var sections []section
-	err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err := run.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		for _, c := range checks {
 			s := section{name: c.name}
 			var found result

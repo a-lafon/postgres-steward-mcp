@@ -119,9 +119,9 @@ var relkinds = map[string]struct{ name, objectType string }{
 }
 
 // readDetails resolves the object by exact name and reads everything its details need. objectType is already validated.
-func readDetails(ctx context.Context, conn *db.DB, schemaName, name, objectType string) (objectDetails, error) {
+func readDetails(ctx context.Context, run readOnlyRunner, schemaName, name, objectType string) (objectDetails, error) {
 	d := objectDetails{Type: objectType, Schema: schemaName, Name: name}
-	err := readOnly(ctx, conn, "object details", func(ctx context.Context, tx pgx.Tx) (err error) {
+	err := readOnly(ctx, run, "object details", func(ctx context.Context, tx pgx.Tx) (err error) {
 		if objectType == "extension" {
 			d.Extension, err = one[extensionInfo](ctx, tx, inputErrorf("extension %q not installed", name), detailsExtensionSQL, name)
 			return err

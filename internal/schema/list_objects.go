@@ -7,8 +7,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
 
 var (
@@ -61,11 +61,10 @@ type extensionRow struct {
 
 // list writes the rows of sql as a table. noun names one of them. The arguments of sql are schemaName, unless it is "",
 // and a row limit.
-func list[T row](ctx context.Context, reg *server.Registry, noun, schemaName, sql string, columns ...string) (string, error) {
-	cfg := reg.Config()
+func list[T row](ctx context.Context, run readOnlyRunner, cfg *config.Config, noun, schemaName, sql string, columns ...string) (string, error) {
 	var rows []T
 	start := time.Now()
-	err := readOnly(ctx, reg.DB(), "list "+noun+"s", func(ctx context.Context, tx pgx.Tx) (err error) {
+	err := readOnly(ctx, run, "list "+noun+"s", func(ctx context.Context, tx pgx.Tx) (err error) {
 		args := []any{cfg.MaxRows + 1} // the extra row says that more exist
 		if schemaName != "" {
 			if err := requireSchema(ctx, tx, schemaName); err != nil {
