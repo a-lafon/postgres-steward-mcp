@@ -8,48 +8,29 @@ import "strings"
 // well-formed tsvector, so that the caller can keep the original text.
 func SummarizeTSVector(s string) (summary string, ok bool) {
 	n := 0
-	for i := 0; i < len(s); {
-		switch s[i] {
-		case ' ':
-			i++
-		case '\'':
-			end, closed := lexemeEnd(s, i+1)
-			if !closed {
-				return "", false
-			}
-			n++
-			i = end
-			if i < len(s) && s[i] == ':' { // positions: up to the next space
-				if j := strings.IndexByte(s[i:], ' '); j < 0 {
-					i = len(s)
-				} else {
-					i += j
-				}
-			} else if i < len(s) && s[i] != ' ' {
-				return "", false
-			}
-		default:
+	for s = strings.TrimLeft(s, " "); s != ""; s = strings.TrimLeft(s, " ") {
+		end := lexemeEnd(s)
+		if end < 0 || end < len(s) && s[end] != ':' && s[end] != ' ' {
 			return "", false
 		}
+		n++
+		_, s, _ = strings.Cut(s[end:], " ")
 	}
 	return "[tsvector: " + Count(n, "lexeme", "lexemes") + "]", true
 }
 
-// lexemeEnd returns the index after the closing quote of the lexeme whose text starts at i.
-func lexemeEnd(s string, i int) (end int, closed bool) {
-	for i < len(s) {
-		switch s[i] {
-		case '\\':
-			i += 2
-		case '\'':
-			if i+1 < len(s) && s[i+1] == '\'' {
-				i += 2
-				continue
-			}
-			return i + 1, true
-		default:
-			i++
+// lexemeEnd returns the index after the closing quote of the lexeme that s starts with, or -1.
+func lexemeEnd(s string) int {
+	if s[0] != '\'' {
+		return -1
+	}
+	for i := 1; i < len(s); i++ {
+		switch {
+		case s[i] == '\\', s[i] == '\'' && i+1 < len(s) && s[i+1] == '\'':
+			i++ // the next character belongs to the lexeme
+		case s[i] == '\'':
+			return i + 1
 		}
 	}
-	return 0, false
+	return -1
 }

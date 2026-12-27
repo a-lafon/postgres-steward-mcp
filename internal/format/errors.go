@@ -1,6 +1,7 @@
 package format
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"regexp"
@@ -20,26 +21,24 @@ const maxErrorBytes = 2000
 
 // sqlError ties a failure to the statement that caused it, so that Error can point at the error position.
 type sqlError struct {
+	error
 	sql string
-	err error
 }
 
-func (e *sqlError) Error() string { return e.err.Error() }
-func (e *sqlError) Unwrap() error { return e.err }
+func (e *sqlError) Unwrap() error { return e.error }
 
 // WithSQL attaches the statement text to err; Error then shows the line holding a Postgres error position.
 func WithSQL(err error, sql string) error {
 	if err == nil {
 		return nil
 	}
-	return &sqlError{sql: sql, err: err}
+	return &sqlError{err, sql}
 }
 
 // ShiftPosition makes the POSITION of a Postgres error relative to the user's statement, when the server sent it
 // after a prefix of n characters (DECLARE … FOR, EXPLAIN (…), PREPARE … AS).
 func ShiftPosition(err error, n int) error {
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) && int(pe.Position) > n {
+	if pe, ok := errors.AsType[*pgconn.PgError](err); ok && int(pe.Position) > n {
 		c := *pe
 		c.Position -= int32(n) //nolint:gosec // G115: n < Position, an int32
 		return &c
@@ -54,59 +53,48 @@ const ctxRadius = 40
 // A long line is cut around the position. It returns "" when the position is outside sql.
 func sqlContext(sql string, pos int) string {
 	r := []rune(sql)
-	i := pos - 1
-	if i < 0 || i > len(r) {
+	if pos < 1 || pos > len(r)+1 {
 		return ""
 	}
-	start, line := 0, 1
-	for k := 0; k < i; k++ {
-		if r[k] == '\n' {
-			start, line = k+1, line+1
-		}
+	before, after := string(r[:pos-1]), string(r[pos-1:])
+	label := fmt.Sprintf("LINE %d: ", strings.Count(before, "\n")+1)
+	left := []rune(before[strings.LastIndexByte(before, '\n')+1:])
+	if len(left) > ctxRadius {
+		left = append([]rune("..."), left[len(left)-ctxRadius:]...)
 	}
-	end := i
-	for end < len(r) && r[end] != '\n' {
-		end++
+	after, _, _ = strings.Cut(after, "\n")
+	right := []rune(after)
+	if len(right) > ctxRadius {
+		right = append(right[:ctxRadius], []rune("...")...)
 	}
-	lo, hi, head, tail := start, end, "", ""
-	if i-lo > ctxRadius {
-		lo, head = i-ctxRadius, "..."
-	}
-	if hi-i > ctxRadius {
-		hi, tail = i+ctxRadius, "..."
-	}
-	text := strings.NewReplacer("\r", " ", "\t", " ").Replace(string(r[lo:hi]))
-	label := "LINE " + strconv.Itoa(line) + ": "
-	return label + head + text + tail + "\n" + strings.Repeat(" ", len(label)+len(head)+i-lo) + "^"
+	line := strings.NewReplacer("\r", " ", "\t", " ").Replace(string(left) + string(right))
+	return label + line + "\n" + strings.Repeat(" ", len(label)+len(left)) + "^"
 }
 
-// deniedRelation matches the message of SQLSTATE 42501 on a table, a view or a foreign table. PostgreSQL names the
-// relation without its schema.
-var deniedRelation = regexp.MustCompile(`^permission denied for (?:table|view|materialized view|foreign table) (.+)$`)
-
-// deniedSchema matches the message of SQLSTATE 42501 on a schema. PostgreSQL checks USAGE on the schema before SELECT
-// on the table, so the observer gets this one for every table outside public.
-var deniedSchema = regexp.MustCompile(`^permission denied for schema (.+)$`)
+// denied matches the message of SQLSTATE 42501 on a table, a view, a foreign table or a schema. PostgreSQL names the
+// relation without its schema. It checks USAGE on the schema before SELECT on the table, so the observer gets the one on
+// a schema for every table outside public.
+var denied = regexp.MustCompile(`^permission denied for (table|view|materialized view|foreign table|schema) (.+)$`)
 
 // accessHint returns what to do about a privilege error of role, or "": the GRANT that opens a table or a schema it
 // may not read, the role a DBA may not have created yet, or the CONNECTION LIMIT of the role it has reached.
 func accessHint(pe *pgconn.PgError, role string) string {
 	switch {
 	case pe.Code == "42501":
-		if m := deniedSchema.FindStringSubmatch(pe.Message); m != nil {
-			return fmt.Sprintf("role %s may not use schema %s. A DBA can open one of its tables with "+
-				"postgres-steward-mcp role --table %s.<table>, which grants USAGE ON SCHEMA %s and SELECT on that table. "+
-				"The rows of that table will then be sent to the model provider with the tool results.",
-				role, m[1], m[1], pgx.Identifier{m[1]}.Sanitize())
-		}
-		m := deniedRelation.FindStringSubmatch(pe.Message)
+		m := denied.FindStringSubmatch(pe.Message)
 		if m == nil {
 			return ""
 		}
+		const sent = "The rows of that table will then be sent to the model provider with the tool results."
+		kind, name, quoted := m[1], m[2], pgx.Identifier{m[2]}.Sanitize()
+		if kind == "schema" {
+			return fmt.Sprintf("role %s may not use schema %s. A DBA can open one of its tables with "+
+				"postgres-steward-mcp role --table %s.<table>, which grants USAGE ON SCHEMA %s and SELECT on that table. "+sent,
+				role, name, name, quoted)
+		}
 		return fmt.Sprintf("role %s may not read %s. A DBA can open the whole table with GRANT SELECT ON %s TO %s "+
-			"(schema-qualified, with USAGE on its schema; postgres-steward-mcp role --table prints both). "+
-			"The rows of that table will then be sent to the model provider with the tool results.",
-			role, m[1], pgx.Identifier{m[1]}.Sanitize(), pgx.Identifier{role}.Sanitize())
+			"(schema-qualified, with USAGE on its schema; postgres-steward-mcp role --table prints both). "+sent,
+			role, name, quoted, pgx.Identifier{role}.Sanitize())
 	case pe.Code == "28P01": // only at connection time; PostgreSQL also says it for a role that does not exist
 		return fmt.Sprintf("if this password comes from postgres-steward-mcp setup --request, the DBA may not have created role %s yet", role)
 	case pe.Code == "53300" && strings.Contains(pe.Message, "for role"):
@@ -121,52 +109,39 @@ func accessHint(pe *pgconn.PgError, role string) string {
 // rendered as such even when it wraps a Postgres error. role is the role of the connection, named in the hint of a
 // privilege error.
 func Error(err error, role string) string {
-	var out string
-	var ce *db.ConnectError
-	var pe *pgconn.PgError
-	var se *sqlError
-	var big *pgproto3.ExceededMaxBodyLenErr
-	switch {
-	case errors.As(err, &big):
+	out := "ERROR: " + err.Error()
+	line := func(label, text string) {
+		if text != "" {
+			out += "\n" + label + text
+		}
+	}
+	pe, isPostgres := errors.AsType[*pgconn.PgError](err)
+	if _, ok := errors.AsType[*pgproto3.ExceededMaxBodyLenErr](err); ok {
 		out = fmt.Sprintf("ERROR: a row of the result is larger than %d MiB, more than the server reads in one piece "+
 			"(the cells are cut much shorter anyway); select a shorter expression, such as left(col, 10000)", db.MaxRowBytes>>20)
-	case errors.As(err, &ce):
+	} else if ce, ok := errors.AsType[*db.ConnectError](err); ok {
 		out = "ERROR: " + ce.Error()
-		if errors.As(err, &pe) {
-			h := accessHint(pe, role)
+		if isPostgres {
+			hint := accessHint(pe, role)
 			// Amazon RDS checks a token through PAM, whose refusal is a 28000, as is a missing line in pg_hba.conf.
 			if ce.PasswordCommand && (pe.Code == "28P01" || pe.Code == "28000" && strings.Contains(pe.Message, "authentication failed")) {
-				h = fmt.Sprintf("the password came from --password-command: check that the command prints a valid one for role %s "+
+				hint = fmt.Sprintf("the password came from --password-command: check that the command prints a valid one for role %s "+
 					"(on Amazon RDS, a token for this host, port, role and region, and GRANT rds_iam TO %s)", role, pgx.Identifier{role}.Sanitize())
 			}
-			if h != "" {
-				out += "\nHINT: " + h
-			}
+			line("HINT: ", hint)
 		}
-	case errors.As(err, &pe):
-		var b strings.Builder
-		b.WriteString("ERROR: " + pe.Message + " (SQLSTATE " + pe.Code + ")")
-		if errors.As(err, &se) && pe.Position > 0 {
-			if c := sqlContext(se.sql, int(pe.Position)); c != "" {
-				b.WriteString("\n" + c)
-			}
-		}
-		if pe.Detail != "" {
-			b.WriteString("\nDETAIL: " + pe.Detail)
-		}
-		hint := pe.Hint
-		if hint == "" {
-			hint = accessHint(pe, role)
-		}
-		if hint != "" {
-			b.WriteString("\nHINT: " + hint)
-		}
+	} else if isPostgres {
+		out = "ERROR: " + pe.Message + " (SQLSTATE " + pe.Code + ")"
+		position := ""
 		if pe.Position > 0 {
-			b.WriteString("\nPOSITION: " + strconv.Itoa(int(pe.Position)))
+			position = strconv.Itoa(int(pe.Position))
+			if se, ok := errors.AsType[*sqlError](err); ok {
+				line("", sqlContext(se.sql, int(pe.Position)))
+			}
 		}
-		out = b.String()
-	default:
-		out = "ERROR: " + err.Error()
+		line("DETAIL: ", pe.Detail)
+		line("HINT: ", cmp.Or(pe.Hint, accessHint(pe, role)))
+		line("POSITION: ", position)
 	}
 	if len(out) > maxErrorBytes {
 		out = out[:maxErrorBytes]

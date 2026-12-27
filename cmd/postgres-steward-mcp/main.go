@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"slices"
 	"syscall"
 
 	"github.com/jackc/pgx/v5"
@@ -30,27 +32,21 @@ var version = "dev"
 // effectiveVersion returns v, or the module version from the build info when v is the default "dev" and the
 // binary was installed from a module version (go install ...@v0.1.0). A build in a VCS checkout records
 // vcs.revision and a pseudo-version: that is a local build and reports "dev".
-func effectiveVersion(v string, read func() (*debug.BuildInfo, bool)) string {
-	if v != "dev" {
+func effectiveVersion(v string, info *debug.BuildInfo) string {
+	fromVCS := func(s debug.BuildSetting) bool { return s.Key == "vcs.revision" }
+	if v != "dev" || info == nil || info.Main.Version == "(devel)" || slices.ContainsFunc(info.Settings, fromVCS) {
 		return v
 	}
-	info, ok := read()
-	if !ok || info.Main.Version == "" || info.Main.Version == "(devel)" {
-		return v
-	}
-	for _, s := range info.Settings {
-		if s.Key == "vcs.revision" {
-			return v
-		}
-	}
-	return info.Main.Version
+	return cmp.Or(info.Main.Version, v)
 }
 
 func main() {
 	log.SetFlags(0)
+	info, _ := debug.ReadBuildInfo() // nil when the binary holds none
+	version = effectiveVersion(version, info)
 	if len(os.Args) > 1 && os.Args[1] == "setup" {
 		// setup handles Ctrl-C itself: it reads the terminal, which a canceled context does not interrupt.
-		os.Exit(setup.Run(context.Background(), os.Args[2:], effectiveVersion(version, debug.ReadBuildInfo), os.Getenv, os.Stdin, os.Stdout, os.Stderr))
+		os.Exit(setup.Run(context.Background(), os.Args[2:], version, os.Getenv, os.Stdin, os.Stdout, os.Stderr))
 	}
 	if len(os.Args) > 1 && os.Args[1] == "role" {
 		os.Exit(role.Run(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
@@ -62,7 +58,6 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
-	version := effectiveVersion(version, debug.ReadBuildInfo)
 	cfg, err := config.Parse(args, getenv)
 	if errors.Is(err, flag.ErrHelp) {
 		_, _ = fmt.Fprint(stdout, usage)
@@ -109,18 +104,16 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 // table or view, or when that cannot be checked.
 func requireObserver(ctx context.Context, d *db.DB) error {
 	var a db.Access
-	err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		var err error
+	err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) (err error) {
 		a, err = db.ReadAccess(ctx, tx)
 		return err
 	})
-	if err != nil {
+	switch {
+	case err != nil:
 		return fmt.Errorf("cannot check the role: %w", err)
-	}
-	if a.ReadsAll {
+	case a.ReadsAll:
 		return fmt.Errorf("role %s reads every table, those created later too (superuser or pg_read_all_data); the observer level reads none (postgres-steward-mcp role --help)", a.Role)
-	}
-	if a.Readable > 0 {
+	case a.Readable > 0:
 		return fmt.Errorf("%s; the observer level reads none (postgres-steward-mcp role --help)", a)
 	}
 	return nil
