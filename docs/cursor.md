@@ -54,7 +54,7 @@ Put the same entry as Cursor in `claude_desktop_config.json`, in `~/Library/Appl
 
 ## The four skills
 
-Cursor and VS Code also read agent skills. [Ours](https://github.com/a-lafon/postgres-steward-mcp#skills) tell the agent how to work on a slow query, an index audit, an incident or the review of a migration:
+Cursor and VS Code also read agent skills. [Ours](../postgres-skills/) tell the agent how to work on a slow query, an index audit, an incident or the review of a migration:
 
 ```sh
 npx skills add a-lafon/postgres-steward-mcp
