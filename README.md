@@ -383,7 +383,7 @@ Features only, no measurements, read from each project's code or documentation a
 
 Postgres Steward is the choice for a team without a DBA that lets an AI agent work on one production PostgreSQL database: the DBA tools (plans, hypothetical indexes, slow queries, locks, health), a role that is granted no write privilege and only the tables you open, and a name on every session.
 
-Choose pgEdge Postgres MCP for user accounts and tokens held by the server over HTTP. Choose DBHub or MCP Toolbox to reach MySQL, SQL Server or other databases from one server. Choose Microsoft postgres-mcp (preview, closed source) if the agent must write or bulk-load CSV files. For single sign-on, data masking or approval of writes, look at an access gateway that sits in front of the database, such as Bytebase, Teleport or hoop.dev: Postgres Steward does none of the three. @modelcontextprotocol/server-postgres is deprecated, and its read-only transaction can be ended by a `COMMIT` in the SQL.
+Choose pgEdge Postgres MCP for user accounts and tokens held by the server over HTTP. Choose DBHub or MCP Toolbox to reach MySQL, SQL Server or other databases from one server. Choose Microsoft postgres-mcp (preview, closed source) if the agent must write or bulk-load CSV files. For single sign-on, data masking or approval of writes, look at an access gateway that sits in front of the database, such as Bytebase, Teleport or hoop.dev: Postgres Steward does none of the three. @modelcontextprotocol/server-postgres is deprecated, and its read-only transaction can be ended by a `COMMIT` in the SQL: [switching](#coming-from-modelcontextprotocolserver-postgres) is one line.
 
 | | Postgres Steward | [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) | [pgEdge Postgres MCP](https://github.com/pgEdge/pgedge-postgres-mcp) | [DBHub](https://github.com/bytebase/dbhub) | [MCP Toolbox](https://github.com/googleapis/mcp-toolbox) (`--prebuilt postgres`) |
 |---|---|---|---|---|---|
@@ -406,6 +406,34 @@ Choose pgEdge Postgres MCP for user accounts and tokens held by the server over 
 | Top queries (`pg_stat_statements`) | yes | yes | no | no | yes |
 | Lock analysis | yes | no | no | no | yes |
 | Tools by default | 10 | 9 | 7 | 2 | 29 |
+
+## Coming from @modelcontextprotocol/server-postgres
+
+The reference server is archived, and npm marks it "Archived and unmaintained; no security guarantees". It protects the database with a read-only transaction that the SQL can end. With its last version, 0.6.2, `DELETE FROM orders` is refused, but `COMMIT; DROP TABLE orders;` drops the table; Datadog Security Labs [described the flaw](https://securitylabs.datadoghq.com/articles/mcp-vulnerability-case-study-SQL-injection-in-the-postgresql-mcp-server/) in August 2025. Postgres Steward refuses both.
+
+To switch, change the package name in the configuration of your client. The URI can stay where it is:
+
+```json
+{
+  "mcpServers": {
+    "postgres": {
+      "command": "npx",
+      "args": ["-y", "postgres-steward-mcp", "postgresql://user:password@localhost:5432/mydb"]
+    }
+  }
+}
+```
+
+An argument shows the password in the list of processes: `"env": { "DATABASE_URI": "postgresql://..." }` does not.
+
+| server-postgres 0.6.2 | Postgres Steward |
+|---|---|
+| One tool, `query` | Ten [tools](#tools). `execute_sql` replaces `query`, with the same `sql` parameter: change the permissions that name `query` |
+| The columns of the tables of `public`, as MCP resources | `list_objects` and `get_object_details`, in every schema |
+| Every row, as JSON: 100,000 rows made 9 million characters | CSV, 100 rows by default, and a last line that says what was cut |
+| Several statements per call | One statement per call |
+
+The role matters more than the server: replace a superuser by [one that can only read](#read-only-role).
 
 ## What the model receives
 

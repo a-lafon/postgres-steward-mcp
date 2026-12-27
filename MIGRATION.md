@@ -1,6 +1,6 @@
 # Migrating to Postgres Steward
 
-From crystaldba/postgres-mcp 0.3.0, read on. From postgres-dba-mcp 0.4.x, which is Postgres Steward under its former name, go to [Coming from postgres-dba-mcp 0.4.x](#coming-from-postgres-dba-mcp-04x).
+From crystaldba/postgres-mcp 0.3.0, read on. From postgres-dba-mcp 0.4.x, which is Postgres Steward under its former name, go to [Coming from postgres-dba-mcp 0.4.x](#coming-from-postgres-dba-mcp-04x). From @modelcontextprotocol/server-postgres, everything is in the [README](README.md#coming-from-modelcontextprotocolserver-postgres).
 
 crystaldba/postgres-mcp's last release, 0.3.0, is from May 2025 and no longer installs from PyPI ([#237](https://github.com/crystaldba/postgres-mcp/issues/237)).
 
