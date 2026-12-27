@@ -77,6 +77,7 @@ func Register(r *server.Registry) {
 
 // getTopQueries reads limit+1 rows to learn whether more exist.
 func getTopQueries(ctx context.Context, d *db.DB, in input) (topQueries, error) {
+	// Or compares the pointers, not the values: an explicit "" or 0 is refused below, not replaced by the default.
 	sortBy, limit := *cmp.Or(in.SortBy, new("resources")), *cmp.Or(in.Limit, new(10))
 	query, ok := queries[sortBy]
 	if !ok {

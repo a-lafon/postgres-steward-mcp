@@ -60,6 +60,7 @@ func (x *executor) handle(ctx context.Context, in args) (string, error) {
 	if strings.TrimSpace(in.SQL) == "" {
 		return "", errors.New("invalid arguments: sql is required")
 	}
+	// Or compares the pointers, not the values: an explicit 0 is refused below, not replaced by the default.
 	lim := limits{rows: *cmp.Or(in.MaxRows, &x.cfg.MaxRows), cell: *cmp.Or(in.MaxCell, &x.cfg.MaxCell), bytes: x.cfg.MaxBytes}
 	for _, arg := range []struct {
 		name       string
