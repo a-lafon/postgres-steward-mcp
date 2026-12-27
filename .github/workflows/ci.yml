@@ -49,7 +49,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg_major: [14, 15, 16, 17, 18]
+        pg_major: [14, 15, 16, 17, 18, 19]
     env:
       PG_MAJOR: ${{ matrix.pg_major }}
     steps:
