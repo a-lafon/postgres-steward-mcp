@@ -24,5 +24,5 @@ func SummarizeVector(s string) (summary string, ok bool) {
 	if elem == 0 {
 		return "", false
 	}
-	return "[vector: " + plural(n, "dim") + "]", true
+	return "[vector: " + Count(n, "dim", "dims") + "]", true
 }

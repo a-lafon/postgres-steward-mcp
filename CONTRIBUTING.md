@@ -45,7 +45,7 @@ CI runs the same commands; `go.mod` pins the Go toolchain, so a stdlib fix means
 ## Adding a tool
 
 1. Create a package under `internal/` with a `// Package <name> ...` comment. One package per tool or per family of tools.
-2. Expose `Register(*server.Registry)`, which calls `r.Add(server.Tool{...})` for each tool: group, title, definition with an explicit input schema (arrays declare `items`), and a handler that returns text or an error. Tools return text only: no `structuredContent`, no `outputSchema`.
+2. Expose `Register(*server.Registry)`, which calls `r.Add(server.Tool{...})` for each tool: group, name, title, description, explicit input schema (arrays declare `items`), and a `server.Handle` of a function that takes the decoded arguments and returns text or an error. Tools return text only: no `structuredContent`, no `outputSchema`.
 3. Compute a Go struct in the handler and render it in a `render.go` that uses only `internal/format`. Output is English, numbers use a decimal point, and every result is bounded (`--max-rows`, `--max-bytes`, `--max-cell`) and ends with the footer.
 4. Put diagnostic SQL in embedded `.sql` files. For each file taken from crystaldba, add a line to `NOTICE`.
 5. Add one `Register` line to `registerTools` in `cmd/postgres-steward-mcp/tools.go`.
@@ -70,7 +70,7 @@ One line per package under `cmd/` and `internal/`. `cmd/postgres-steward-mcp/doc
 |---|---|
 | `cmd/postgres-steward-mcp` | The binary: `main`, version, the `setup` and `role` dispatch, the `--require-observer` check, the transport choice, and `tools.go`, the list of tool packages to register. |
 | `internal/config` | The command line and environment turned into a validated `Config`. |
-| `internal/db` | The only holder of a database connection: a lazy bounded pool, the read-only and read-write transaction runners, session settings, connection cleanup and the role audit, with the count of tables the role reads. |
+| `internal/db` | The only holder of a database connection: a lazy bounded pool, the read-only and read-write transaction runners, session settings, connection cleanup, the role audit with the count of tables the role reads, and the version check of pg_stat_statements with its messages. |
 | `internal/explain` | The `explain_query` tool: plan summary, verbose plan, hypothetical indexes, always in a rolled-back read-only transaction, through the function gate in restricted mode. |
 | `internal/format` | Compact bounded text output: CSV tables with a footer, unit helpers (size, count, duration, percent) and error text. |
 | `internal/health` | The `analyze_db_health` tool: seven independent checks plus dead rows, reported as problems only. |
@@ -85,7 +85,9 @@ One line per package under `cmd/` and `internal/`. `cmd/postgres-steward-mcp/doc
 | `internal/role` | The `role` subcommand: prints the SQL script of the server's role, observer or with whole tables opened. It never connects. |
 | `internal/server` | The MCP plumbing shared by every tool: the registry, argument decoding, error conversion, annotations and the per-call log line. |
 | `internal/stats` | The tools reading server statistics, such as `get_top_queries`. |
-| `internal/testpg` | Connection strings of the Docker fixture and throwaway databases for integration tests. |
+| `internal/test` | The checks and small tools every test shares: one-line assertions, polling, the captured log. |
+| `internal/testmcp` | An in-memory MCP client of a server that holds the tools of one package. |
+| `internal/testpg` | The Docker fixture for integration tests: connection strings, connections, throwaway databases and roles. |
 
 ## Releasing
 

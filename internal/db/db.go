@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
-	"os"
 	"os/user"
 	"strconv"
 	"strings"
@@ -106,18 +106,6 @@ FROM (SELECT max(reset_val::bigint) FILTER (WHERE name = 'statement_timeout') AS
   FROM pg_settings WHERE name IN ('statement_timeout', 'lock_timeout', 'idle_in_transaction_session_timeout')) AS r`
 }
 
-// logWriter receives the log lines of this package; tests replace it.
-var (
-	logMu     sync.Mutex
-	logWriter io.Writer = os.Stderr
-)
-
-func logf(format string, args ...any) {
-	logMu.Lock()
-	defer logMu.Unlock()
-	_, _ = fmt.Fprintf(logWriter, format+"\n", args...)
-}
-
 // ConnectError reports a failure to obtain a connection to the database.
 type ConnectError struct {
 	Err             error
@@ -200,7 +188,7 @@ func poolConfig(cfg *config.Config) (*pgxpool.Config, string, error) {
 		case strings.HasPrefix(k, "ssl"):
 			return nil, "", fmt.Errorf("database URI: %q is not a connection option; the TLS options are sslmode, sslrootcert, sslcert, sslkey and sslpassword, and a misspelled one would leave the server's certificate unchecked", k)
 		default:
-			logf("database URI: %q is ignored: a server setting cannot travel in the connection, because a transaction pooler refuses it there", k)
+			log.Printf("database URI: %q is ignored: a server setting cannot travel in the connection, because a transaction pooler refuses it there", k)
 		}
 	}
 	pc.ConnConfig.RuntimeParams = map[string]string{"application_name": ApplicationName(pc.ConnConfig.RuntimeParams)}
@@ -355,6 +343,15 @@ func (t tx) Begin(ctx context.Context) (pgx.Tx, error) {
 		return nil, err
 	}
 	return tx{sp}, nil
+}
+
+// Select runs sql in t and reads every row into a T, a struct, by the position of its exported fields.
+func Select[T any](ctx context.Context, t pgx.Tx, sql string, args ...any) ([]T, error) {
+	rows, err := t.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[T])
 }
 
 // ReadOnly runs fn in a READ ONLY transaction that is always rolled back.

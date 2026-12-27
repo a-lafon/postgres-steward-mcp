@@ -1,6 +1,7 @@
 package explain
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -149,17 +150,13 @@ func TestRenderSummary(t *testing.T) {
 	}
 }
 
-func TestFit(t *testing.T) {
-	lines := []string{"aaaaaaaaaa", "bbbbbbbbbb", "cccccccccc", "dddddddddd"}
-	if got := fit(lines, 140); got != strings.Join(lines, "\n") {
-		t.Fatalf("got %q", got)
-	}
-	marker := "-- truncated (80-byte limit)" // the limit shown is the configured one, not the budget
-	if got := fit(lines, 80); got != "aaaaaaaaaa\n"+marker || len(got) > 80-footerReserve {
-		t.Fatalf("got %q", got)
-	}
-	if got := fit([]string{strings.Repeat("z", 500)}, 80); got != marker {
-		t.Fatalf("got %q", got)
+// The line "-- plan, <duration>" is added after the cut: 40 bytes of the limit are left for it.
+func TestCutLeavesRoomForTheFooter(t *testing.T) {
+	nodes := slices.Repeat([]shown{{Node: &hypo.Node{NodeType: "Result"}}}, 20)
+	for _, got := range []string{renderSummary(summary{Nodes: nodes}, 200), renderVerbose(strings.Repeat("x\n", 200), nil, 200)} {
+		if !strings.HasSuffix(got, "\n-- truncated (200-byte limit)") || len(got) > 160 {
+			t.Errorf("%d bytes, want at most 160:\n%s", len(got), got)
+		}
 	}
 }
 

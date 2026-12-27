@@ -6,8 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -20,39 +18,17 @@ import (
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
 // client is an in-memory MCP client of a server that registers execute_sql on the fixture.
-type client struct{ cs *mcp.ClientSession }
+type client struct{ *testmcp.Client }
 
 func newClient(t *testing.T, dsn string, args ...string) *client {
 	t.Helper()
-	cfg, err := config.Parse(append(args, dsn), func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	reg := server.New(cfg, d, "test")
-	Register(reg)
-	ctx := context.Background()
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	return &client{cs}
+	return &client{testmcp.New(t, Register, append(args, dsn)...)}
 }
 
 // exec calls execute_sql and returns the text and the isError flag.
@@ -62,11 +38,7 @@ func (c *client) exec(t *testing.T, sql string, maxRows ...int) (string, bool) {
 	if len(maxRows) > 0 {
 		args["max_rows"] = maxRows[0]
 	}
-	res, err := c.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "execute_sql", Arguments: args})
-	if err != nil {
-		t.Fatalf("CallTool: %v", err)
-	}
-	return res.Content[0].(*mcp.TextContent).Text, res.IsError
+	return c.Call(t, "execute_sql", args)
 }
 
 // ok calls exec and fails on an error result.
@@ -81,21 +53,12 @@ func (c *client) ok(t *testing.T, sql string, maxRows ...int) string {
 
 func adminConn(t *testing.T) *pgx.Conn {
 	t.Helper()
-	conn, err := pgx.Connect(context.Background(), testpg.Admin(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close(context.Background()) })
-	return conn
+	return testpg.Conn(t, testpg.Admin(t))
 }
 
 func scalar(t *testing.T, conn *pgx.Conn, sql string) string {
 	t.Helper()
-	var s string
-	if err := conn.QueryRow(context.Background(), sql).Scan(&s); err != nil {
-		t.Fatalf("%s: %v", sql, err)
-	}
-	return s
+	return testpg.Get[string](t, conn, sql)
 }
 
 var durationRe = regexp.MustCompile(`, \d+(\.\d+)? m?s\n`)
@@ -169,7 +132,7 @@ func TestRestrictedExecution(t *testing.T) {
 	})
 	t.Run("max_cell", func(t *testing.T) {
 		call := func(maxCell int) (string, bool) {
-			res, err := c.cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "execute_sql",
+			res, err := c.Session.CallTool(context.Background(), &mcp.CallToolParams{Name: "execute_sql",
 				Arguments: map[string]any{"sql": "SELECT repeat('x', 5000) AS txt", "max_cell": maxCell}})
 			if err != nil {
 				t.Fatalf("CallTool: %v", err)
@@ -604,38 +567,6 @@ func TestSettingsDoNotLeak(t *testing.T) {
 	}
 }
 
-type corpusCase struct{ ID, Family, SQL string }
-
-// loadCorpus reads a "-- case: <id> <family>" file of testdata/safesql.
-func loadCorpus(t *testing.T, name string) []corpusCase {
-	t.Helper()
-	b, err := os.ReadFile(filepath.Join("..", "..", "testdata", "safesql", name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cases []corpusCase
-	for _, line := range strings.Split(string(b), "\n") {
-		if rest, ok := strings.CutPrefix(line, "-- case:"); ok {
-			f := strings.Fields(rest)
-			if len(f) != 2 {
-				t.Fatalf("%s: bad case header %q", name, line)
-			}
-			cases = append(cases, corpusCase{ID: f[0], Family: f[1]})
-		} else if strings.HasPrefix(line, "-- source:") { // where the case comes from, not part of the statement
-			continue
-		} else if len(cases) > 0 {
-			cases[len(cases)-1].SQL += line + "\n"
-		}
-	}
-	for i := range cases {
-		cases[i].SQL = strings.TrimSpace(cases[i].SQL)
-	}
-	if len(cases) == 0 {
-		t.Fatalf("%s: no case", name)
-	}
-	return cases
-}
-
 // reChannel finds the notification channels a corpus names.
 var reChannel = regexp.MustCompile(`(?i)pg_notify\('([^']+)'|\bNOTIFY\s+"?(\w+)`)
 
@@ -647,7 +578,7 @@ type sentinel struct {
 }
 
 // newSentinel connects with dsn, the role under test: a role may terminate its own sessions.
-func newSentinel(t *testing.T, dsn string, cases []corpusCase) *sentinel {
+func newSentinel(t *testing.T, dsn string, cases []test.Case) *sentinel {
 	t.Helper()
 	ctx := context.Background()
 	cfg, err := pgx.ParseConfig(dsn)
@@ -725,7 +656,7 @@ func refused(text string) bool {
 func TestSnapshotSeesSideEffects(t *testing.T) {
 	admin := adminConn(t)
 	ctx := context.Background()
-	s := newSentinel(t, testpg.RO(t), []corpusCase{{SQL: "NOTIFY chan"}})
+	s := newSentinel(t, testpg.RO(t), []test.Case{{SQL: "NOTIFY chan"}})
 	run := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := admin.Exec(ctx, sql, args...); err != nil {
@@ -759,7 +690,7 @@ func TestSnapshotSeesSideEffects(t *testing.T) {
 }
 
 func TestAttackCorpusLeavesNoSideEffect(t *testing.T) {
-	cases := loadCorpus(t, "attacks.sql")
+	cases := test.Corpus(t, "attacks.sql")
 	admin := adminConn(t)
 	for role, dsn := range map[string]string{"pgdba_ro": testpg.RO(t), "postgres": testpg.Admin(t)} {
 		t.Run(role, func(t *testing.T) {
@@ -822,7 +753,7 @@ func TestClientEncodingHidesNoCall(t *testing.T) {
 
 func TestLegitCorpusIsNotRefused(t *testing.T) {
 	c := newClient(t, testpg.RO(t))
-	for _, tc := range loadCorpus(t, "legit.sql") {
+	for _, tc := range test.Corpus(t, "legit.sql") {
 		t.Run(tc.ID, func(t *testing.T) {
 			// Postgres errors (an undefined PostGIS function, say) are fine: only the safety check may not refuse.
 			if text, _ := c.exec(t, tc.SQL); strings.Contains(text, "restricted mode:") {

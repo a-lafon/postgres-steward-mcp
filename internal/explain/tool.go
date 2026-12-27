@@ -4,13 +4,11 @@ package explain
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
@@ -24,47 +22,20 @@ const (
 	toolDescription = "Explains the execution plan for a SQL query, showing how the database will execute it and provides detailed cost estimates. " +
 		"Queries with $n parameters get a generic plan. The result summarizes the costliest nodes; verbose returns the full plan. " +
 		"For index recommendations, use analyze_query_indexes."
-	analyzeDescription = "Runs the query, in a read-only transaction that is rolled back, and reports its real statistics instead of estimates. Slower."
-	// The schema types the index itself; the description carries only what it cannot say.
-	hypoDescription = `Indexes to simulate without creating them, e.g. ` +
-		`[{"table":"orders","columns":["user_id","created_at"]}]. using is the index method, btree by default.`
-	verboseDescription = "When true, returns the full PostgreSQL text plan instead of the summary."
 )
 
 // footerReserve leaves room in the byte budget for the "-- plan, <duration>" footer line.
 const footerReserve = 40
 
-// inputSchema is the explicit input schema of explain_query.
-var inputSchema = mustJSON(map[string]any{
-	"type": "object",
-	"properties": map[string]any{
-		"sql":     map[string]any{"type": "string", "description": "SQL query to explain"},
-		"analyze": map[string]any{"type": "boolean", "default": false, "description": analyzeDescription},
-		"hypothetical_indexes": map[string]any{
-			"type": "array", "default": []any{}, "description": hypoDescription,
-			"items": map[string]any{
-				"type":                 "object",
-				"additionalProperties": false,
-				"required":             []string{"table", "columns"},
-				"properties": map[string]any{
-					"table":   map[string]any{"type": "string"},
-					"columns": map[string]any{"type": "array", "minItems": 1, "items": map[string]any{"type": "string"}},
-					"using":   map[string]any{"type": "string"},
-				},
-			},
-		},
-		"verbose": map[string]any{"type": "boolean", "default": false, "description": verboseDescription},
-	},
-	"required": []string{"sql"},
-})
-
-func mustJSON(v any) json.RawMessage {
-	b, err := json.Marshal(v)
-	if err != nil {
-		panic(fmt.Sprintf("explain: marshal input schema: %v", err))
-	}
-	return b
-}
+const inputSchema = `{"properties":{` +
+	`"analyze":{"default":false,"description":"Runs the query, in a read-only transaction that is rolled back, and reports its real statistics instead of estimates. Slower.","type":"boolean"},` +
+	`"hypothetical_indexes":{"default":[],"description":"Indexes to simulate without creating them, e.g. ` +
+	`[{\"table\":\"orders\",\"columns\":[\"user_id\",\"created_at\"]}]. using is the index method, btree by default.",` +
+	`"items":{"additionalProperties":false,"properties":{"columns":{"items":{"type":"string"},"minItems":1,"type":"array"},` +
+	`"table":{"type":"string"},"using":{"type":"string"}},"required":["table","columns"],"type":"object"},"type":"array"},` +
+	`"sql":{"description":"SQL query to explain","type":"string"},` +
+	`"verbose":{"default":false,"description":"When true, returns the full PostgreSQL text plan instead of the summary.","type":"boolean"}},` +
+	`"required":["sql"],"type":"object"}`
 
 // args is the decoded input of explain_query.
 type args struct {
@@ -82,20 +53,14 @@ type args struct {
 func Register(r *server.Registry) {
 	cfg, policy := r.Config(), r.Policy()
 	r.Add(server.Tool{
-		Group: "explain",
-		Title: "Explain query",
-		Def: &mcp.Tool{
-			Name:        "explain_query",
-			Description: toolDescription,
-			InputSchema: inputSchema,
-		},
-		Handler: func(ctx context.Context, raw json.RawMessage) (string, error) {
-			var in args
-			if err := server.Decode(raw, &in); err != nil {
-				return "", err
-			}
+		Group:       "explain",
+		Name:        "explain_query",
+		Title:       "Explain query",
+		Description: toolDescription,
+		Schema:      inputSchema,
+		Handler: server.Handle(func(ctx context.Context, in args) (string, error) {
 			return explain(ctx, cfg, policy, r.DB(), in)
-		},
+		}),
 	})
 }
 

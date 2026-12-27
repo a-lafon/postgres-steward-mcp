@@ -5,13 +5,11 @@ package locks
 import (
 	"context"
 	_ "embed"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
@@ -216,24 +214,18 @@ func buildChains(rows []row) []chain {
 
 func tool(cfg *config.Config, run readOnlyRunner) server.Tool {
 	return server.Tool{
-		Group: "locks",
-		Title: "Lock waits",
-		Def: &mcp.Tool{
-			Name:        "analyze_locks",
-			Description: toolDescription,
-			InputSchema: json.RawMessage(inputSchema),
-		},
-		Handler: func(ctx context.Context, raw json.RawMessage) (string, error) {
-			var in struct{}
-			if err := server.Decode(raw, &in); err != nil {
-				return "", err
-			}
+		Group:       "locks",
+		Name:        "analyze_locks",
+		Title:       "Lock waits",
+		Description: toolDescription,
+		Schema:      inputSchema,
+		Handler: server.Handle(func(ctx context.Context, _ struct{}) (string, error) {
 			s, err := read(ctx, run)
 			if err != nil {
 				return "", err
 			}
 			return renderSnapshot(s, cfg)
-		},
+		}),
 	}
 }
 

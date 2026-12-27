@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
 func ptr(s string) *string { return &s }
@@ -46,9 +48,9 @@ func TestGuard(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var logs syncBuf
+			logs := test.Log(t)
 			reached := false
-			g := newGuard(tt.bind, "8000", tt.hosts, tt.origins, func(f string, _ ...any) { _, _ = logs.Write([]byte(f)) })
+			g := newGuard(tt.bind, "8000", tt.hosts, tt.origins)
 			h := g.wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
 			req := httptest.NewRequest("POST", "/mcp", strings.NewReader(strings.Repeat("x", tt.size)))
 			req.Host = tt.host
@@ -77,14 +79,11 @@ func TestGuard(t *testing.T) {
 }
 
 func TestGuardTruncatesLoggedHeader(t *testing.T) {
-	var logged string
-	g := newGuard("", "8000", nil, nil, func(f string, a ...any) { logged = a[1].(string) })
+	logs := test.Log(t)
 	req := httptest.NewRequest("GET", "/mcp", nil)
 	req.Host = strings.Repeat("h", 500)
-	g.wrap(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), req)
-	if n := strings.Count(logged, "h"); n != 200 {
-		t.Errorf("logged %d bytes of the header, want 200", n)
-	}
+	newGuard("", "8000", nil, nil).wrap(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), req)
+	test.Equal(t, logs.String(), `refused request: Host "`+strings.Repeat("h", 200)+"\" is not allowed\n")
 }
 
 // TestBothTransportsGuarded checks that the guard wraps /mcp and /sse alike and that other paths are 404.

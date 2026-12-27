@@ -10,50 +10,15 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
-	"github.com/a-lafon/postgres-steward-mcp/internal/db"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
-// callListSchemas runs list_schemas through an in-memory MCP client against the fixture.
+// callListSchemas runs list_schemas against the fixture.
 func callListSchemas(t *testing.T, args ...string) string {
 	t.Helper()
-	cfg, err := config.Parse(append(args, testpg.RO(t)), func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	reg := server.New(cfg, d, "test")
-	Register(reg)
-
-	ctx := context.Background()
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "list_schemas"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := res.Content[0].(*mcp.TextContent).Text
-	if res.IsError {
-		t.Fatalf("list_schemas failed: %s", text)
-	}
-	return text
+	return testmcp.New(t, Register, append(args, testpg.RO(t))...).OK(t, "list_schemas", nil)
 }
 
 func TestListSchemasFixture(t *testing.T) {

@@ -39,20 +39,19 @@ func unreadableNote(noun, role string, names []string) string {
 		label = noun
 	}
 	// Names belong to other roles: escape them like a column name so none can add a line (a forged footer).
-	esc := func(s string) string { return strings.TrimSuffix(format.CSVLine(s), "\n") }
 	shown := names
 	if len(names) > maxUnreadableNames {
 		shown = names[:maxUnreadableNames]
 	}
 	list := make([]string, len(shown))
 	for i, n := range shown {
-		list[i] = esc(n)
+		list[i] = format.Field(n)
 	}
 	out := strings.Join(list, ", ")
 	if len(names) > maxUnreadableNames {
 		out += ", …"
 	}
-	return fmt.Sprintf("-- %d %s not readable by %s: %s", len(names), label, esc(role), out)
+	return fmt.Sprintf("-- %d %s not readable by %s: %s", len(names), label, format.Field(role), out)
 }
 
 func renderObjects(res objectList, cfg *config.Config) (string, error) {

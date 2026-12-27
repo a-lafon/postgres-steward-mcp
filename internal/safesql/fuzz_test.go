@@ -3,6 +3,8 @@ package safesql
 import (
 	"strings"
 	"testing"
+
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
 // FuzzSafeSQL runs the whole database-free surface on arbitrary text. Most of what reaches it was written by
@@ -12,10 +14,10 @@ import (
 // must be the single allowed statement Classify reads.
 func FuzzSafeSQL(f *testing.F) {
 	p := defaultPolicy(f)
-	for _, c := range loadCorpus(f, "attacks.sql", attackFamilies) {
+	for _, c := range test.Corpus(f, "attacks.sql") {
 		f.Add(c.SQL)
 	}
-	for _, c := range loadCorpus(f, "legit.sql", map[string]bool{"legit": true}) {
+	for _, c := range test.Corpus(f, "legit.sql") {
 		f.Add(c.SQL)
 	}
 	for _, sql := range []string{

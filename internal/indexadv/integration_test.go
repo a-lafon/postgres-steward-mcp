@@ -13,12 +13,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
-	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
@@ -27,38 +24,9 @@ const (
 	eventsIndex = "CREATE INDEX ON public.events (account_id, created_at);"
 )
 
-// call runs a tool through an in-memory MCP client on the database of dsn.
 func call(t *testing.T, dsn, tool string, args map[string]any) (string, bool) {
 	t.Helper()
-	cfg, err := config.Parse([]string{dsn}, func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	reg := server.New(cfg, d, "test")
-	Register(reg)
-
-	ctx := context.Background()
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: args})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res.Content[0].(*mcp.TextContent).Text, res.IsError
+	return testmcp.New(t, Register, dsn).Call(t, tool, args)
 }
 
 func queryTool(t *testing.T, queries ...string) string {
@@ -74,17 +42,7 @@ var duration = regexp.MustCompile(`, \d+(\.\d+)? m?s(\n|$)`)
 
 func exec(t *testing.T, dsn string, stmts ...string) {
 	t.Helper()
-	ctx := context.Background()
-	c, err := pgx.Connect(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = c.Close(ctx) }()
-	for _, s := range stmts {
-		if _, err := c.Exec(ctx, s); err != nil {
-			t.Fatalf("%s: %v", s, err)
-		}
-	}
+	testpg.Exec(t, testpg.Conn(t, dsn), stmts...)
 }
 
 // tempDB creates a database with hypopg and the tables of setup, readable by pgdba_ro, and returns its name.

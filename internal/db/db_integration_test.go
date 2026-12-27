@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
@@ -744,27 +745,27 @@ func waitAudit(t *testing.T, d *DB) {
 
 func TestRoleAudit(t *testing.T) {
 	t.Run("read-only role passes silently", func(t *testing.T) {
-		logs := captureLog(t)
+		logs := test.Log(t)
 		d := open(t, testpg.RO(t))
 		scalar[int](t, d, "SELECT 1")
 		waitAudit(t, d)
-		if strings.Contains(logs(), "WARNING: role") {
-			t.Errorf("log = %q", logs())
+		if strings.Contains(logs.String(), "WARNING: role") {
+			t.Errorf("log = %q", logs.String())
 		}
 	})
 
 	t.Run("superuser warned", func(t *testing.T) {
-		logs := captureLog(t)
+		logs := test.Log(t)
 		d := open(t, testpg.Admin(t))
 		scalar[int](t, d, "SELECT 1")
 		waitAudit(t, d)
-		if want := "WARNING: role postgres: is a superuser; use a dedicated read-only role\n"; !strings.Contains(logs(), want) {
-			t.Errorf("log = %q, want it to contain %q", logs(), want)
+		if want := "WARNING: role postgres: is a superuser; use a dedicated read-only role\n"; !strings.Contains(logs.String(), want) {
+			t.Errorf("log = %q, want it to contain %q", logs.String(), want)
 		}
 	})
 
 	t.Run("skipped in unrestricted mode", func(t *testing.T) {
-		logs := captureLog(t)
+		logs := test.Log(t)
 		d := open(t, testpg.Admin(t), "--access-mode=unrestricted")
 		scalar[int](t, d, "SELECT 1")
 		select {
@@ -772,20 +773,20 @@ func TestRoleAudit(t *testing.T) {
 			t.Error("audit ran in unrestricted mode")
 		case <-time.After(300 * time.Millisecond):
 		}
-		if logs() != "" {
-			t.Errorf("log = %q", logs())
+		if logs.String() != "" {
+			t.Errorf("log = %q", logs.String())
 		}
 	})
 
 	t.Run("runs once", func(t *testing.T) {
-		logs := captureLog(t)
+		logs := test.Log(t)
 		d := open(t, testpg.Admin(t))
 		for i := 0; i < 3; i++ {
 			scalar[int](t, d, "SELECT 1")
 		}
 		waitAudit(t, d)
 		time.Sleep(200 * time.Millisecond)
-		if n := strings.Count(logs(), "is a superuser"); n != 1 {
+		if n := strings.Count(logs.String(), "is a superuser"); n != 1 {
 			t.Errorf("superuser warning logged %d times, want 1", n)
 		}
 	})

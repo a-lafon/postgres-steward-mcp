@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
@@ -65,7 +66,7 @@ func TestRoleAuditRunsAgainAfterFailure(t *testing.T) {
 	// The first connection is the caller's; every connection the audit opens dies until heal.
 	var heal func()
 	u.Host, heal = flakyProxy(t, u.Host)
-	logs := captureLog(t)
+	logs := test.Log(t)
 	d := open(t, u.String())
 
 	// The call keeps the caller's connection busy until the audit has failed twice, so the audit has to open its own
@@ -95,18 +96,18 @@ func TestRoleAuditRunsAgainAfterFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := strings.Count(logs(), "WARNING: role audit failed: "); n != 1 {
-		t.Errorf("failed audits logged %d failure lines, want 1: %q", n, logs())
+	if n := strings.Count(logs.String(), "WARNING: role audit failed: "); n != 1 {
+		t.Errorf("failed audits logged %d failure lines, want 1: %q", n, logs.String())
 	}
-	if strings.Contains(logs(), "superuser") {
-		t.Fatalf("a failed audit logged its warnings: %q", logs())
+	if strings.Contains(logs.String(), "superuser") {
+		t.Fatalf("a failed audit logged its warnings: %q", logs.String())
 	}
 
 	heal()
 	scalar[int](t, d, "SELECT 1")
 	waitAudit(t, d)
-	if want := "WARNING: role postgres: is a superuser; use a dedicated read-only role\n"; !strings.Contains(logs(), want) {
-		t.Errorf("log = %q, want it to contain %q", logs(), want)
+	if want := "WARNING: role postgres: is a superuser; use a dedicated read-only role\n"; !strings.Contains(logs.String(), want) {
+		t.Errorf("log = %q, want it to contain %q", logs.String(), want)
 	}
 }
 
@@ -149,11 +150,11 @@ func TestRoleAuditReadAccess(t *testing.T) {
 	u.User = url.UserPassword("audit_reader", "pgdba")
 	audit := func() string {
 		t.Helper()
-		logs := captureLog(t)
+		logs := test.Log(t)
 		d := open(t, u.String())
 		scalar[int](t, d, "SELECT 1")
 		waitAudit(t, d)
-		return logs()
+		return logs.String()
 	}
 	run := func(stmts ...string) {
 		t.Helper()
@@ -231,11 +232,11 @@ func TestRoleAuditWritePrivileges(t *testing.T) {
 	u.User = url.UserPassword("audit_writer", "pgdba")
 	audit := func() string {
 		t.Helper()
-		logs := captureLog(t)
+		logs := test.Log(t)
 		d := open(t, u.String())
 		scalar[int](t, d, "SELECT 1")
 		waitAudit(t, d)
-		return logs()
+		return logs.String()
 	}
 	run := func(stmts ...string) {
 		t.Helper()
@@ -330,11 +331,11 @@ func TestRoleAuditBuiltinWriteRoles(t *testing.T) {
 	}
 	u.User = url.UserPassword("audit_builtin", "pgdba")
 
-	logs := captureLog(t)
+	logs := test.Log(t)
 	d := open(t, u.String())
 	scalar[int](t, d, "SELECT 1")
 	waitAudit(t, d)
-	if got := logs(); got != want {
+	if got := logs.String(); got != want {
 		t.Errorf("log:\n%s\nwant:\n%s", got, want)
 	}
 
@@ -497,7 +498,7 @@ func TestRoleAuditStoppedByClose(t *testing.T) {
 	}
 	// The caller holds the first connection, so the audit dials the second one, which waits.
 	u.Host = slowProxy(t, u.Host, 2*time.Second)
-	logs := captureLog(t)
+	logs := test.Log(t)
 	d := open(t, u.String())
 	scalar[int](t, d, "SELECT 1")
 	d.Close()
@@ -514,7 +515,7 @@ func TestRoleAuditStoppedByClose(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if strings.Contains(logs(), "role audit failed") {
-		t.Errorf("log = %q, want no audit failure", logs())
+	if strings.Contains(logs.String(), "role audit failed") {
+		t.Errorf("log = %q, want no audit failure", logs.String())
 	}
 }

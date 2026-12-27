@@ -8,6 +8,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
 const warmChildEnv = "SAFESQL_WARM_CHILD"
@@ -104,7 +106,7 @@ func TestWarmReleasesCompileGarbageChild(t *testing.T) {
 }
 
 func BenchmarkParse(b *testing.B) {
-	cases := loadCorpus(b, "legit.sql", map[string]bool{"legit": true})
+	cases := test.Corpus(b, "legit.sql")
 	Warm()
 	if _, err := parse("SELECT 1"); err != nil {
 		b.Fatal(err)

@@ -1,13 +1,9 @@
 package stats
 
 import (
-	"errors"
-	"fmt"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/format"
@@ -25,21 +21,19 @@ func parse(t *testing.T, flags ...string) *config.Config {
 func TestParseArgs(t *testing.T) {
 	tests := []struct {
 		name    string
-		in      string
+		in      input
 		want    args
 		wantErr string
 	}{
-		{"defaults", ``, args{"resources", 10}, ""},
-		{"empty object", `{}`, args{"resources", 10}, ""},
-		{"explicit", `{"sort_by":"mean_time","limit":100}`, args{"mean_time", 100}, ""},
-		{"invalid sort_by", `{"sort_by":"cpu"}`, args{}, `invalid sort_by "cpu": use resources, total_time or mean_time`},
-		{"limit zero", `{"limit":0}`, args{}, "invalid limit 0: must be between 1 and 100"},
-		{"limit too big", `{"limit":101}`, args{}, "invalid limit 101: must be between 1 and 100"},
-		{"unknown field", `{"foo":1}`, args{}, `invalid arguments: unknown field "foo"`},
+		{"defaults", input{}, args{"resources", 10}, ""},
+		{"explicit", input{new("mean_time"), new(100)}, args{"mean_time", 100}, ""},
+		{"invalid sort_by", input{SortBy: new("cpu")}, args{}, `invalid sort_by "cpu": use resources, total_time or mean_time`},
+		{"limit zero", input{Limit: new(0)}, args{}, "invalid limit 0: must be between 1 and 100"},
+		{"limit too big", input{Limit: new(101)}, args{}, "invalid limit 101: must be between 1 and 100"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := parseArgs([]byte(tt.in))
+			got, err := parseArgs(tt.in)
 			if tt.wantErr != "" {
 				if err == nil || err.Error() != tt.wantErr {
 					t.Fatalf("error = %v, want %q", err, tt.wantErr)
@@ -69,13 +63,6 @@ func TestQuerySQLOrderColumn(t *testing.T) {
 	}
 	if strings.Contains(querySQL("x; DROP TABLE t"), "DROP") {
 		t.Error("unvalidated sort_by reached the SQL")
-	}
-}
-
-func TestToolDefinition(t *testing.T) {
-	tool := topQueriesTool(parse(t), nil)
-	if tool.Group != "stats" || tool.Title != "Top queries" || tool.Def.Name != "get_top_queries" || tool.Writes {
-		t.Errorf("tool = %+v", tool)
 	}
 }
 
@@ -188,31 +175,6 @@ func TestContextFor(t *testing.T) {
 	}
 	if strings.Contains(contextLegacySQL, "pg_stat_statements_info") && strings.Contains(strings.ReplaceAll(contextLegacySQL, "-- ", ""), "FROM pg_stat_statements_info") {
 		t.Error("the legacy statement reads pg_stat_statements_info")
-	}
-}
-
-func TestMapReadError(t *testing.T) {
-	notLoaded := &pgconn.PgError{Code: "55000", Message: "pg_stat_statements must be loaded via \"shared_preload_libraries\""}
-	tests := []struct {
-		name string
-		err  error
-		is   error
-	}{
-		{"not preloaded", notLoaded, errNotLoaded},
-		{"not preloaded, wrapped", fmt.Errorf("query: %w", notLoaded), errNotLoaded},
-		{"55000 for another reason", &pgconn.PgError{Code: "55000", Message: "object not in prerequisite state"}, nil},
-		{"another code", &pgconn.PgError{Code: "42501", Message: "permission denied for shared_preload_libraries"}, nil},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := mapReadError(tt.err)
-			if tt.is != nil && !errors.Is(got, tt.is) {
-				t.Errorf("got %v, want %v", got, tt.is)
-			}
-			if tt.is == nil && (errors.Is(got, errNotLoaded) || !errors.Is(got, tt.err)) {
-				t.Errorf("got %v, want the original error wrapped", got)
-			}
-		})
 	}
 }
 

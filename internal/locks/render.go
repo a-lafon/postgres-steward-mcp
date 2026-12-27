@@ -42,8 +42,8 @@ func renderSessions(s snapshot, cfg *config.Config, maxBytes int) (string, error
 	}
 	prefix := "-- open transactions, oldest first"
 	if s.hiddenSessions > 0 {
-		prefix += "\n-- " + plural(s.hiddenSessions, "session") + " of other roles not listed: grant pg_read_all_stats to " +
-			line(s.role) + " to read their transactions"
+		prefix += "\n-- " + format.Count(s.hiddenSessions, "session", "sessions") + " of other roles not listed: grant pg_read_all_stats to " +
+			format.Field(s.role) + " to read their transactions"
 	}
 	t := format.Table{Columns: sessionColumns, Rows: rows, Limit: cfg.MaxRows, Prefix: prefix, ByteLimit: cfg.MaxBytes}
 	return format.Render(t, maxBytes, cfg.MaxCell, s.elapsed)
@@ -65,7 +65,7 @@ func renderLocks(s snapshot, cfg *config.Config, maxBytes int) (string, error) {
 	// The role alone does not mean anything is masked: a role reading only its own sessions sees them whole.
 	// The note is a reading of the report, so it goes out only when the report really has a hidden cell.
 	if !s.hasStats && anyHidden(s.rows) {
-		prefix += "\n-- session details hidden: grant pg_read_all_stats to " + line(s.role) +
+		prefix += "\n-- session details hidden: grant pg_read_all_stats to " + format.Field(s.role) +
 			" to read waits, states and query texts"
 	}
 	t := format.Table{
@@ -95,22 +95,15 @@ func chainNote(chains []chain) string {
 	for i, c := range named {
 		p := "root pid " + strconv.Itoa(int(c.root))
 		if c.state != nil && c.txAge != nil {
-			p += ", " + line(*c.state) + " for " + line(*c.txAge)
+			p += ", " + format.Field(*c.state) + " for " + format.Field(*c.txAge)
 		}
-		parts[i] = p + ", " + plural(c.waiting, "session") + " waiting"
+		parts[i] = p + ", " + format.Count(c.waiting, "session", "sessions") + " waiting"
 	}
-	note := "-- " + plural(len(chains), "chain") + ", " + strings.Join(parts, "; ")
+	note := "-- " + format.Count(len(chains), "chain", "chains") + ", " + strings.Join(parts, "; ")
 	if rest := len(chains) - len(named); rest > 0 {
 		note += "; +" + strconv.Itoa(rest) + " more"
 	}
 	return note
-}
-
-func plural(n int, word string) string {
-	if n == 1 {
-		return "1 " + word
-	}
-	return strconv.Itoa(n) + " " + word + "s"
 }
 
 // cell holds a value the statement always returns; opt leaves a hidden detail NULL rather than inventing one.
@@ -133,6 +126,3 @@ func opt(s *string) format.Cell {
 	}
 	return format.Cell(*s)
 }
-
-// line escapes a value like a CSV field, without the trailing newline, so that it cannot forge a note line.
-func line(s string) string { return strings.TrimSuffix(format.CSVLine(s), "\n") }

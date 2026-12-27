@@ -3,57 +3,22 @@
 package schema
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
-	"github.com/a-lafon/postgres-steward-mcp/internal/db"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
-// callTool runs tool through an in-memory MCP client against the database of dsn and returns its text and isError.
+// callTool runs tool against the database of dsn and returns its text and isError.
 func callTool(t *testing.T, dsn, tool, args string, cfgArgs ...string) (string, bool) {
 	t.Helper()
-	cfg, err := config.Parse(append(cfgArgs, dsn), func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	reg := server.New(cfg, d, "test")
-	Register(reg)
-
-	ctx := context.Background()
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	var raw json.RawMessage
-	if args != "" {
-		raw = json.RawMessage(args)
-	}
-	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tool, Arguments: raw})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res.Content[0].(*mcp.TextContent).Text, res.IsError
+	return testmcp.New(t, Register, append(cfgArgs, dsn)...).Call(t, tool, cmp.Or(args, "{}"))
 }
 
 // expect compares got with want, where <size> stands for a size and <ms> for a duration.

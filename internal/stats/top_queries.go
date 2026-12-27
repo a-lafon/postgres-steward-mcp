@@ -5,15 +5,11 @@ import (
 	"bytes"
 	"context"
 	_ "embed"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
@@ -37,12 +33,6 @@ var contextLegacySQL string
 const (
 	defaultLimit = 10
 	maxLimit     = 100
-)
-
-// Errors returned when pg_stat_statements cannot be read.
-var (
-	errNotInstalled = errors.New("pg_stat_statements is not installed in this database: run CREATE EXTENSION pg_stat_statements; it also requires shared_preload_libraries = 'pg_stat_statements'")
-	errNotLoaded    = errors.New("pg_stat_statements is installed but not loaded: add it to shared_preload_libraries and restart PostgreSQL")
 )
 
 const inputSchema = `{"type":"object","properties":{` +
@@ -71,15 +61,14 @@ type topQueries struct {
 	Elapsed                       time.Duration
 }
 
-// parseArgs decodes and validates the raw tool arguments, applying the defaults.
-func parseArgs(raw json.RawMessage) (args, error) {
-	var in struct {
-		SortBy *string `json:"sort_by"`
-		Limit  *int    `json:"limit"`
-	}
-	if err := server.Decode(raw, &in); err != nil {
-		return args{}, err
-	}
+// input is the decoded input. An alias, so that a decoding error names the field without a Go type.
+type input = struct {
+	SortBy *string `json:"sort_by"`
+	Limit  *int    `json:"limit"`
+}
+
+// parseArgs validates the tool arguments, applying the defaults.
+func parseArgs(in input) (args, error) {
 	a := args{SortBy: "resources", Limit: defaultLimit}
 	if in.SortBy != nil {
 		a.SortBy = *in.SortBy
@@ -112,15 +101,13 @@ func querySQL(sortBy string) string {
 
 func topQueriesTool(cfg *config.Config, d statsDB) server.Tool {
 	return server.Tool{
-		Group: "stats",
-		Title: "Top queries",
-		Def: &mcp.Tool{
-			Name:        "get_top_queries",
-			Description: "Reports the slowest or most resource-intensive queries using data from the 'pg_stat_statements' extension. Only statements of the current database are reported.",
-			InputSchema: json.RawMessage(inputSchema),
-		},
-		Handler: func(ctx context.Context, raw json.RawMessage) (string, error) {
-			a, err := parseArgs(raw)
+		Group:       "stats",
+		Name:        "get_top_queries",
+		Title:       "Top queries",
+		Description: "Reports the slowest or most resource-intensive queries using data from the 'pg_stat_statements' extension. Only statements of the current database are reported.",
+		Schema:      inputSchema,
+		Handler: server.Handle(func(ctx context.Context, in input) (string, error) {
+			a, err := parseArgs(in)
 			if err != nil {
 				return "", err
 			}
@@ -129,7 +116,7 @@ func topQueriesTool(cfg *config.Config, d statsDB) server.Tool {
 				return "", err
 			}
 			return renderTopQueries(res, cfg)
-		},
+		}),
 	}
 }
 
@@ -139,15 +126,9 @@ func getTopQueries(ctx context.Context, d statsDB, a args) (topQueries, error) {
 	if err != nil {
 		return topQueries{}, err
 	}
-	v, ok := info.Extensions["pg_stat_statements"]
-	if !ok {
-		return topQueries{}, errNotInstalled
-	}
-	// The queries read total_exec_time and wal_bytes, columns of extension 1.8; a server upgraded with
-	// pg_upgrade keeps the old version until ALTER EXTENSION ... UPDATE. An unreadable version is refused
-	// like an old one.
-	if !db.AtLeast(v, 1, 8) {
-		return topQueries{}, fmt.Errorf("get_top_queries needs pg_stat_statements 1.8 or later (installed: %s): run ALTER EXTENSION pg_stat_statements UPDATE", v)
+	// The queries read total_exec_time and wal_bytes, columns of extension 1.8.
+	if err := info.RequireStatements("get_top_queries", 8); err != nil {
+		return topQueries{}, err
 	}
 	res := topQueries{SortBy: a.SortBy}
 	start := time.Now()
@@ -178,22 +159,13 @@ func getTopQueries(ctx context.Context, d statsDB, a args) (topQueries, error) {
 		return rows.Err()
 	})
 	if err != nil {
-		return topQueries{}, mapReadError(err)
+		return topQueries{}, db.StatementsError("get top queries", err)
 	}
 	if len(res.Rows) > a.Limit {
 		res.Rows, res.More = res.Rows[:a.Limit], true
 	}
 	res.Elapsed = time.Since(start)
 	return res, nil
-}
-
-// mapReadError turns the "not preloaded" refusal of pg_stat_statements (SQLSTATE 55000) into its own error.
-func mapReadError(err error) error {
-	var pe *pgconn.PgError
-	if errors.As(err, &pe) && pe.Code == "55000" && strings.Contains(pe.Message, "shared_preload_libraries") {
-		return errNotLoaded
-	}
-	return fmt.Errorf("get top queries: %w", err)
 }
 
 // contextFor returns the context statement for an extension version. pg_stat_statements_info exists from

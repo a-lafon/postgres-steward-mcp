@@ -47,15 +47,6 @@ func requireSchema(ctx context.Context, tx pgx.Tx, name string) error {
 	return err
 }
 
-// queryRows runs sql and scans every row into a T by column position.
-func queryRows[T any](ctx context.Context, tx pgx.Tx, sql string, args ...any) ([]T, error) {
-	rows, err := tx.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[T])
-}
-
 // sequenceUsed returns the share of the sequence range already consumed, e.g. "0.0%". An ascending sequence
 // counts from min toward max, a descending one (negative increment) from max toward min. It is false when
 // last_value is NULL or the range is empty.

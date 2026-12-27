@@ -5,70 +5,35 @@ package health
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/format"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
-// callHealth runs analyze_db_health through an in-memory MCP client against dsn.
 func callHealth(t *testing.T, dsn string, healthType *string) (text string, isErr bool) {
 	t.Helper()
-	cfg, err := config.Parse([]string{dsn}, func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	reg := server.New(cfg, d, "test")
-	Register(reg)
-
-	ctx := context.Background()
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	params := &mcp.CallToolParams{Name: "analyze_db_health"}
+	args := map[string]any{}
 	if healthType != nil {
-		params.Arguments = map[string]any{"health_type": *healthType}
+		args["health_type"] = *healthType
 	}
-	res, err := cs.CallTool(ctx, params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res.Content[0].(*mcp.TextContent).Text, res.IsError
+	return testmcp.New(t, Register, dsn).Call(t, "analyze_db_health", args)
 }
 
 func str(s string) *string { return &s }
 
 func admin(t *testing.T, dsn string) *pgx.Conn {
 	t.Helper()
-	c, err := pgx.Connect(context.Background(), dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Close(context.Background()) })
-	return c
+	return testpg.Conn(t, dsn)
 }
 
 func exec(t *testing.T, c *pgx.Conn, sql string, args ...any) {
@@ -76,14 +41,6 @@ func exec(t *testing.T, c *pgx.Conn, sql string, args ...any) {
 	if _, err := c.Exec(context.Background(), sql, args...); err != nil {
 		t.Fatalf("%s: %v", sql, err)
 	}
-}
-
-// setVar lowers or raises a threshold for the duration of the test.
-func setVar[T any](t *testing.T, p *T, v T) {
-	t.Helper()
-	old := *p
-	*p = v
-	t.Cleanup(func() { *p = old })
 }
 
 // makeDeadRows leaves health.bloated with 100 000 live and 40 000 dead rows, and waits for the statistics.
@@ -212,7 +169,7 @@ func TestHealthyDatabase(t *testing.T) {
 }
 
 func TestBloatLoweredThreshold(t *testing.T) {
-	setVar(t, &bloatMinBytes, 0)
+	test.Swap(t, &bloatMinBytes, 0)
 	cfg, err := config.Parse([]string{testpg.RO(t)}, func(string) string { return "" })
 	if err != nil {
 		t.Fatal(err)
@@ -245,7 +202,7 @@ func TestBloatLoweredThreshold(t *testing.T) {
 }
 
 func TestWraparoundLoweredThreshold(t *testing.T) {
-	setVar(t, &xidThreshold, 2146483648)
+	test.Swap(t, &xidThreshold, 2146483648)
 	name := testpg.TempDB(t)
 	a := admin(t, testpg.DSN(testpg.Admin(t), name))
 	rows, err := a.Query(context.Background(), `
@@ -498,34 +455,10 @@ func TestSequenceSingleValueRange(t *testing.T) {
 	}
 }
 
-// loginRole creates the login role name with the fixture's password, drops it when the test ends, and returns the
-// DSN of base for it. A database the role holds privileges in must be created after it, so that it is dropped first.
-func loginRole(t *testing.T, base, name string) string {
-	t.Helper()
-	exec(t, admin(t, testpg.Admin(t)), "CREATE ROLE "+name+" LOGIN PASSWORD 'pgdba'")
-	t.Cleanup(func() {
-		c, err := pgx.Connect(context.Background(), testpg.Admin(t))
-		if err != nil {
-			t.Errorf("drop role %s: %v", name, err)
-			return
-		}
-		defer func() { _ = c.Close(context.Background()) }()
-		if _, err := c.Exec(context.Background(), "DROP ROLE "+name); err != nil {
-			t.Errorf("drop role %s: %v", name, err)
-		}
-	})
-	u, err := url.Parse(base)
-	if err != nil {
-		t.Fatal(err)
-	}
-	u.User = url.UserPassword(name, "pgdba")
-	return u.String()
-}
-
 // Without pg_read_all_stats the state of other roles' sessions is NULL: an idle transaction cannot be counted,
 // and the check says so instead of reporting none.
 func TestConnectionHiddenSessions(t *testing.T) {
-	dsn := loginRole(t, testpg.RO(t), "health_nostats")
+	dsn := testpg.Role(t, testpg.RO(t), "health_nostats")
 	ctx := context.Background()
 	tx, err := admin(t, testpg.Admin(t)).Begin(ctx)
 	if err != nil {
@@ -551,8 +484,8 @@ func TestConnectionHiddenSessions(t *testing.T) {
 // pg_stats shows a column only to a role that may select it: an index whose statistics are hidden, or whose table
 // was never analysed, cannot be estimated, and the check says so instead of leaving the index out.
 func TestBloatNotEstimated(t *testing.T) {
-	setVar(t, &bloatMinBytes, 1<<20)
-	observer := loginRole(t, testpg.RO(t), "health_observer")
+	test.Swap(t, &bloatMinBytes, 1<<20)
+	observer := testpg.Role(t, testpg.RO(t), "health_observer")
 	name := testpg.TempDB(t)
 	a := admin(t, testpg.DSN(testpg.Admin(t), name))
 	exec(t, a, "GRANT pg_read_all_stats TO health_observer")
@@ -587,9 +520,9 @@ func TestBloatNotEstimated(t *testing.T) {
 // would count the hidden columns as zero bytes wide and report a compact index as bloated.
 func TestBloatPartialStatistics(t *testing.T) {
 	// Above the 1.6 MB a fresh 15 MB index is estimated to waste, below the 11 MB the partial estimate reported.
-	setVar(t, &bloatMinBytes, 4<<20)
-	setVar(t, &unusedMaxScans, -1) // no "rarely used" item, which would hide the OK line
-	partial := loginRole(t, testpg.RO(t), "health_partial")
+	test.Swap(t, &bloatMinBytes, 4<<20)
+	test.Swap(t, &unusedMaxScans, -1) // no "rarely used" item, which would hide the OK line
+	partial := testpg.Role(t, testpg.RO(t), "health_partial")
 	name := testpg.TempDB(t)
 	a := admin(t, testpg.DSN(testpg.Admin(t), name))
 	exec(t, a, "CREATE TABLE public.t (a integer, b text)")
@@ -612,7 +545,7 @@ func TestBloatPartialStatistics(t *testing.T) {
 // The estimate reads the width of a key from pg_stats of the table, which has none for an expression: such a key
 // would count as zero bytes wide and a fresh index would look bloated, so the index is counted as not estimated.
 func TestBloatExpressionIndex(t *testing.T) {
-	setVar(t, &bloatMinBytes, 1<<20)
+	test.Swap(t, &bloatMinBytes, 1<<20)
 	name := testpg.TempDB(t)
 	a := admin(t, testpg.DSN(testpg.Admin(t), name))
 	exec(t, a, "CREATE TABLE public.t (id integer, email text)")
@@ -652,8 +585,8 @@ func TestSequenceUnreadableCounted(t *testing.T) {
 // A table in a schema the role has no USAGE on still shows in pg_stats when the role may select it, as cron.job does
 // for an observer. Resolving its name needs USAGE, so the bloat estimate must join by oid and name, not by a cast.
 func TestIndexSchemaWithoutUsage(t *testing.T) {
-	setVar(t, &bloatMinBytes, 0)
-	closed := loginRole(t, testpg.RO(t), "health_closed")
+	test.Swap(t, &bloatMinBytes, 0)
+	closed := testpg.Role(t, testpg.RO(t), "health_closed")
 	name := testpg.TempDB(t)
 	a := admin(t, testpg.DSN(testpg.Admin(t), name))
 	exec(t, a, "CREATE SCHEMA closed")
@@ -677,7 +610,7 @@ func TestIndexSchemaWithoutUsage(t *testing.T) {
 
 // A failure of the bloat estimate is reported in the index section, after the other index findings it no longer hides.
 func TestIndexBloatFailureIsolated(t *testing.T) {
-	setVar(t, &indexBloatSQL, "SELECT 'x', 'x', 'x', 0::bigint, 0::bigint FROM pg_catalog.no_such_relation WHERE $1::bigint > 0")
+	test.Swap(t, &indexBloatSQL, "SELECT 'x', 'x', 'x', 0::bigint, 0::bigint FROM pg_catalog.no_such_relation WHERE $1::bigint > 0")
 	text, isErr := callHealth(t, testpg.RO(t), str("index"))
 	if isErr {
 		t.Fatalf("error: %s", text)
@@ -785,8 +718,8 @@ func TestReplicaReceiverFailureIsolated(t *testing.T) {
 			if tt.slot != "NULL" {
 				slots = 1
 			}
-			setVar(t, &replicationSQL, fmt.Sprintf(replica, slots, tt.slot))
-			setVar(t, &walReceiverSQL, tt.receiver)
+			test.Swap(t, &replicationSQL, fmt.Sprintf(replica, slots, tt.slot))
+			test.Swap(t, &walReceiverSQL, tt.receiver)
 			text, isErr := callHealth(t, testpg.RO(t), str("replication"))
 			if isErr || text != tt.want {
 				t.Errorf("error %v, got:\n%s\nwant:\n%s", isErr, text, tt.want)

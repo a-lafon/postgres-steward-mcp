@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -37,10 +38,6 @@ func Serve(ctx context.Context, cfg *config.Config, reg *server.Registry) error 
 	return serve(ctx, ln, cfg, reg)
 }
 
-func logf(format string, args ...any) {
-	_, _ = fmt.Fprintf(os.Stderr, format+"\n", args...)
-}
-
 // serve runs the HTTP server on ln; the Host/Origin allowlists use the port ln really listens on.
 func serve(ctx context.Context, ln net.Listener, cfg *config.Config, reg *server.Registry) error {
 	_, port, err := net.SplitHostPort(ln.Addr().String())
@@ -54,16 +51,18 @@ func serve(ctx context.Context, ln net.Listener, cfg *config.Config, reg *server
 	if cfg.Transport == config.SSE {
 		path = "/sse"
 		mux.Handle(path, mcp.NewSSEHandler(getServer, &mcp.SSEOptions{DisableLocalhostProtection: true}))
-		logf("WARNING: the sse transport is deprecated; use --transport=streamable-http")
+		log.Printf("WARNING: the sse transport is deprecated; use --transport=streamable-http")
 	} else {
 		mux.Handle(path, mcp.NewStreamableHTTPHandler(getServer, &mcp.StreamableHTTPOptions{Stateless: true, DisableLocalhostProtection: true}))
 	}
-	g := newGuard(cfg.Host, port, cfg.AllowedHosts, cfg.AllowedOrigins, logf)
-	srv := &http.Server{Handler: g.wrap(mux), ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readTimeout, IdleTimeout: idleTimeout}
+	g := newGuard(cfg.Host, port, cfg.AllowedHosts, cfg.AllowedOrigins)
+	srv := &http.Server{Handler: g.wrap(mux), ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readTimeout, IdleTimeout: idleTimeout,
+		// The standard logger writes the lines of this server, without a date.
+		ErrorLog: log.New(os.Stderr, "", log.LstdFlags)}
 	if !config.IsLoopback(cfg.Host) {
-		logf("WARNING: HTTP transport bound to %s:%s without authentication; anyone who can reach it can use the database with this role", cfg.Host, port)
+		log.Printf("WARNING: HTTP transport bound to %s:%s without authentication; anyone who can reach it can use the database with this role", cfg.Host, port)
 	}
-	logf("listening on http://%s%s", net.JoinHostPort(cfg.Host, port), path)
+	log.Printf("listening on http://%s%s", net.JoinHostPort(cfg.Host, port), path)
 
 	errc := make(chan error, 1)
 	go func() { errc <- srv.Serve(ln) }()

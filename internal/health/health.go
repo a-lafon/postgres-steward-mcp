@@ -4,14 +4,12 @@ package health
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
@@ -169,18 +167,12 @@ type args struct {
 
 func tool(maxBytes int, run readOnlyRunner) server.Tool {
 	return server.Tool{
-		Group: "health",
-		Title: "Database health",
-		Def: &mcp.Tool{
-			Name:        "analyze_db_health",
-			Description: toolDescription,
-			InputSchema: json.RawMessage(inputSchema),
-		},
-		Handler: func(ctx context.Context, raw json.RawMessage) (string, error) {
-			var in args
-			if err := server.Decode(raw, &in); err != nil {
-				return "", err
-			}
+		Group:       "health",
+		Name:        "analyze_db_health",
+		Title:       "Database health",
+		Description: toolDescription,
+		Schema:      inputSchema,
+		Handler: server.Handle(func(ctx context.Context, in args) (string, error) {
 			types := "all"
 			if in.HealthType != nil {
 				types = *in.HealthType
@@ -194,7 +186,7 @@ func tool(maxBytes int, run readOnlyRunner) server.Tool {
 				return "", err
 			}
 			return renderReport(sections, maxBytes), nil
-		},
+		}),
 	}
 }
 

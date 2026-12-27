@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
@@ -18,7 +19,7 @@ import (
 // plan are not gated here either, because the tools do not gate them.
 func TestLegitCorpusPassesTheGate(t *testing.T) {
 	ctx := context.Background()
-	legit := loadCorpus(t, "legit.sql", map[string]bool{"legit": true})
+	legit := test.Corpus(t, "legit.sql")
 	p := defaultPolicy(t)
 	conn, err := pgx.Connect(ctx, testpg.RO(t))
 	if err != nil {

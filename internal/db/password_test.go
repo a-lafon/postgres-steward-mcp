@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
 func TestPasswordCommandRefusals(t *testing.T) {
@@ -50,7 +52,7 @@ func TestRunPasswordCommand(t *testing.T) {
 		{name: "the input of the server is not read", command: "cat; echo tok", want: "tok"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			logs := captureLog(t)
+			logs := test.Log(t)
 			got, err := runPasswordCommand(context.Background(), tt.command)
 			if got != tt.want || (err == nil) != (tt.wantErr == "") || err != nil && !strings.Contains(err.Error(), tt.wantErr) {
 				t.Errorf("got %q, %v; want %q, error %q", got, err, tt.want, tt.wantErr)
@@ -58,8 +60,8 @@ func TestRunPasswordCommand(t *testing.T) {
 			if err != nil && (strings.Contains(err.Error(), "hidden") || strings.Contains(err.Error(), "reason")) {
 				t.Errorf("the error shows what the command wrote: %v", err)
 			}
-			if logs() != tt.wantLog {
-				t.Errorf("log = %q, want %q", logs(), tt.wantLog)
+			if logs.String() != tt.wantLog {
+				t.Errorf("log = %q, want %q", logs.String(), tt.wantLog)
 			}
 		})
 	}

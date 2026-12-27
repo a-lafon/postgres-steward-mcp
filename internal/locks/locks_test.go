@@ -1,7 +1,6 @@
 package locks
 
 import (
-	"context"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -11,47 +10,21 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
-	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/health"
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 )
 
 func ptr[T any](v T) *T { return &v }
 
-// listTools registers the locks and health tools under the given --tools value and lists them. The pool is
-// lazy, so no database is needed.
+// listTools registers the locks and health tools under the given --tools value and lists them.
 func listTools(t *testing.T, args ...string) []*mcp.Tool {
 	t.Helper()
-	cfg, err := config.Parse(append(args, "postgres://u@localhost:1/d"), func(string) string { return "" })
-	if err != nil {
-		t.Fatal(err)
+	register := func(r *server.Registry) {
+		Register(r)
+		health.Register(r)
 	}
-	d, err := db.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(d.Close)
-	reg := server.New(cfg, d, "test")
-	Register(reg)
-	health.Register(reg)
-
-	ctx := context.Background()
-	st, ct := mcp.NewInMemoryTransports()
-	ss, err := reg.MCP().Connect(ctx, st, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ss.Close() })
-	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, ct, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = cs.Close() })
-	res, err := cs.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res.Tools
+	return testmcp.New(t, register, append(args, testmcp.NoDB)...).Tools(t)
 }
 
 func names(tools []*mcp.Tool) []string {
