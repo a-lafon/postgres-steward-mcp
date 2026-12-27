@@ -15,10 +15,12 @@ Likely declined: changing the parameters of the nine tools, which stay those of 
 
 `README.md` describes what the server does, and `MIGRATION.md` every difference a user of crystaldba/postgres-mcp 0.3.0 or of postgres-dba-mcp 0.4.x can observe. The tests are the executable reference: unit tests next to the code, integration tests against the Docker fixture. A change of behavior updates the tests and these two documents in the same pull request.
 
+`docs/` is the website, https://a-lafon.github.io/postgres-steward-mcp/, which GitHub Pages builds from `main`. A page is online as soon as it is merged, so it describes the latest release, not what `main` adds to it. `docs/compare.md` and the comparison table of `README.md` change together.
+
 ## Commands
 
 ```sh
-docker compose up -d --build --wait        # test fixture: Postgres on localhost:25432, PgBouncer on 26432 (PG_MAJOR=14..18, default 17)
+docker compose up -d --build --wait        # test fixture: Postgres on localhost:25432, PgBouncer on 26432 (PG_MAJOR=14..19, default 17)
 gofmt -l .                                 # must print nothing
 golangci-lint run                          # v2, standard linters (govet = go vet) plus gosec, integration files included (.golangci.yml)
 go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...   # known vulnerabilities in the code paths used
@@ -101,7 +103,7 @@ From step 3 on, running the job again does not repair a failure: the GitHub rele
 
 Before a tag:
 
-- `server.json` carries the version of the tag, in `version`, in the image identifier and in the npm package. The workflow checks it first.
+- `server.json` carries the version of the tag, in `version`, in the image identifier and in the npm package. So do the plugin manifests, `.claude-plugin/plugin.json` and `gemini-extension.json`, in `version` and in the npm package they start. The workflow checks them first.
 - The install line of README.md and the header of `install.sh` fetch `install.sh` from that tag, not from `main`: what people pipe into a shell is then the script of a release. The workflow checks it too.
 - `goreleaser release --snapshot --clean` passes locally. It publishes nothing.
 - Each of the six npm packages names this repository and `release.yml` as its trusted publisher on npmjs.com, with "npm publish" allowed. npm discards a new trusted publisher that has not published within 2 days, so add one the day of a release.
