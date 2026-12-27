@@ -36,7 +36,7 @@ MCP client (Claude Code, Codex…) ──stdio──▶ postgres-steward-mcp ─
 - **A local process.** Your MCP client starts the server and talks to it over stdio. Nothing is installed on the database host, and nothing listens on the network unless you choose the [HTTP transport](#http-transport).
 - **One database, one role.** One process serves one database, as the role of its URI ([Several databases](#several-databases)). What that role cannot do, the agent cannot do ([Read-only role](#read-only-role)).
 - **Read-only transactions.** In restricted mode, the default, every tool call runs inside a read-only transaction that is rolled back ([Security model](#security-model)).
-- **What a tool returns leaves your machine.** It goes to the client, then to the model provider ([Production data](#production-data)).
+- **What a tool returns leaves your machine.** It goes to the client, then to the model provider ([Production data](#production-data)). The server itself talks to the client and to your database, and to nothing else: no telemetry.
 
 ## Example: a slow "My orders" page
 
