@@ -109,7 +109,7 @@ With it, the three models gave the warning 45 times out of 45. It is still weake
 
 ## How we measured
 
-On 2026-12-27, with Claude Code 2.1.357 and PostgreSQL 17. In the table above, half of the answers came through our own MCP server, version 1.1.0, and half through `psql`: both gave wrong ones. We counted an answer as wrong when it stated something false without saying that rows may be hidden. This is one agent on one day. To try yours, create the same table:
+On 2026-12-27, with Claude Code 2.1.357 and PostgreSQL 17. In the table above, half of the answers came through our own MCP server, version 1.1.0 (30 wrong of 45), and half through `psql` (20 wrong of 45). We counted an answer as wrong when it stated something false without saying that rows may be hidden. This is one agent on one day. To try yours, create the same table:
 
 ```sql
 CREATE TABLE customers (id int PRIMARY KEY, email text, country text);
