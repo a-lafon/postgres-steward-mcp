@@ -13,7 +13,7 @@ func Size(ctx context.Context, tx pgx.Tx, idx Index) (size int64, err error) {
 	if err != nil {
 		return 0, err
 	}
-	err = session(ctx, tx, true, func(ctx context.Context, tx pgx.Tx) error {
+	err = session(ctx, tx, true, func(tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, "SELECT hypopg_relation_size(indexrelid) FROM hypopg_create_index($1)", d).Scan(&size); err != nil {
 			return fmt.Errorf("estimate index size: %w", err)
 		}

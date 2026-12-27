@@ -7,10 +7,10 @@ import (
 	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
-func testTable(oid int64, schema, name string, cols ...string) *table {
-	t := &table{OID: oid, Schema: schema, Name: name, Quoted: schema + "." + name, Kind: "r", Cols: map[string]*column{}}
+func testTable(oid int64, kind, schema, name string, cols ...string) *table {
+	t := &table{OID: oid, Kind: kind, Schema: schema, Name: name, Quoted: schema + "." + name, cols: map[string]*column{}}
 	for _, c := range cols {
-		t.Cols[c] = &column{Name: c, Quoted: c, Long: c == "long"}
+		t.cols[c] = &column{Name: c, Quoted: c, Long: c == "long"}
 	}
 	return t
 }
@@ -18,13 +18,6 @@ func testTable(oid int64, schema, name string, cols ...string) *table {
 // The candidates of the queries on a few tables, in evaluation order. A * marks those whose columns one query uses
 // together.
 func TestCandidates(t *testing.T) {
-	view, class := testTable(8, "public", "v", "x"), testTable(9, "pg_catalog", "pg_class", "relname")
-	view.Kind = "v"
-	tables := map[relKey]*table{
-		{"", "a"}: testTable(1, "public", "a", "id", "x"), {"", "b"}: testTable(2, "public", "b", "id", "a_id"),
-		{"", "c"}: testTable(3, "public", "c", "b_id", "kind", "long"), {"", "t"}: testTable(4, "public", "t", "a", "b", "c", "d", "e"),
-		{"audit", "z"}: testTable(5, "audit", "z", "x"), {"", "v"}: view, {"", "pg_class"}: class,
-	}
 	existing := map[int64][][]string{2: {{"id"}, {"a_id", "id"}}}
 	for sqls, want := range map[string]string{
 		"SELECT * FROM t WHERE a = 1 ORDER BY b": "t(a)* t(b)* t(a,b)*",
@@ -53,14 +46,23 @@ func TestCandidates(t *testing.T) {
 		"SELECT * FROM a JOIN (SELECT id AS bid FROM b) s ON bid = a.id WHERE x=1": "a(id)* a(x)* a(id,x)*",
 	} {
 		for range 5 { // the iteration order of a map must not show
+			tables := map[relKey]*table{
+				{"", "a"}:        testTable(1, "r", "public", "a", "id", "x"),
+				{"", "b"}:        testTable(2, "r", "public", "b", "id", "a_id"),
+				{"", "c"}:        testTable(3, "r", "public", "c", "b_id", "kind", "long"),
+				{"", "t"}:        testTable(4, "r", "public", "t", "a", "b", "c", "d", "e"),
+				{"audit", "z"}:   testTable(5, "r", "audit", "z", "x"),
+				{"", "v"}:        testTable(6, "v", "public", "v", "x"),
+				{"", "pg_class"}: testTable(7, "r", "pg_catalog", "pg_class", "relname"),
+			}
 			var qs []*query
 			for i, sql := range strings.Split(sqls, ";") {
-				qs = append(qs, &query{SQL: sql, idx: i})
+				qs = append(qs, &query{SQL: sql, n: i + 1})
 			}
-			use, err := collectUse(qs, tables)
+			used, err := collectUse(qs, tables)
 			test.NoErr(t, err)
 			var got []string
-			for _, c := range candidates(use, existing) {
+			for _, c := range candidates(used, existing) {
 				key := strings.TrimPrefix(c.key, "public.")
 				if c.together {
 					key += "*"

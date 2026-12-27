@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
@@ -35,7 +36,14 @@ func TestDDL(t *testing.T) {
 			got = err.Error()
 		}
 		test.Equal(t, got, tt.want)
+		test.Equal(t, Validate([]Index{tt.idx}), err)
 	}
+}
+
+func TestRequire(t *testing.T) {
+	test.NoErr(t, Require(db.Info{Extensions: map[string]string{"hypopg": "1.4"}}, "indexes need"))
+	test.Err(t, Require(db.Info{VersionNum: 160004}, "indexes need"),
+		"indexes need the hypopg extension: run CREATE EXTENSION hypopg (the server needs the postgresql-16-hypopg package)")
 }
 
 func TestParsePlan(t *testing.T) {
@@ -43,15 +51,15 @@ func TestParsePlan(t *testing.T) {
 		"Index Name": "i", "Index Cond": "c", "Filter": "f", "Rows Removed by Filter": 99, "Actual Rows": 4, "Actual Loops": 3, "Actual Total Time": 1.5}`
 	const join = `{"Node Type": "Hash Join", "Join Type": "Inner", "Hash Cond": "h", "Merge Cond": "m", "Join Filter": "j", "Workers Planned": 2,
 		"Total Cost": 4000.5, "Plan Rows": 40, "Sort Space Type": "Disk", "Sort Space Used": 2048, "Plans": [` + scan + `]}`
-	n, tot, err := parsePlan(`[{"Plan": `+join+`, "Planning Time": 0.1, "Execution Time": 2.5}]`, []string{"x"})
+	got, err := parsePlan(`[{"Plan": `+join+`, "Planning Time": 0.1, "Execution Time": 2.5}]`, []string{"x"})
 	test.NoErr(t, err)
-	test.Equal(t, tot, Totals{PlanningMs: new(0.1), ExecutionMs: new(2.5), HypoIndexNames: []string{"x"}})
-	test.Equal(t, n, &Node{NodeType: "Hash Join", JoinType: "Inner", HashCond: "h", MergeCond: "m", JoinFilter: "j", WorkersPlanned: 2,
-		TotalCost: 4000.5, PlanRows: 40, SortSpaceType: "Disk", SortSpaceUsedKB: new(2048.0), Plans: []*Node{
+	test.Equal(t, got, &Plan{ExecutionMs: 2.5, Indexes: []string{"x"}, Root: &Node{
+		NodeType: "Hash Join", JoinType: "Inner", HashCond: "h", MergeCond: "m", JoinFilter: "j", WorkersPlanned: 2,
+		TotalCost: 4000.5, PlanRows: 40, SortSpaceType: "Disk", SortSpaceUsedKB: 2048, Plans: []*Node{
 			{NodeType: "Seq Scan", ParallelAware: true, ScanDirection: "Backward", Schema: "public", Relation: "events", Index: "i", IndexCond: "c", Filter: "f",
-				RowsRemovedByFilter: new(99.0), ActualRows: new(4.0), Loops: new(3.0), ActualTotalMs: new(1.5)}}})
+				RowsRemovedByFilter: new(99.0), ActualRows: 4, Loops: 3, ActualTotalMs: 1.5}}}})
 	for _, bad := range []string{"", "{}", "[]", "[{}]", `[{"Plan":{}},{"Plan":{}}]`, "nope"} {
-		_, _, err := parsePlan(bad, nil)
+		_, err := parsePlan(bad, nil)
 		test.Err(t, err, "unexpected EXPLAIN output")
 	}
 }

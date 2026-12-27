@@ -1,6 +1,7 @@
 package hypo
 
 import (
+	"cmp"
 	"fmt"
 	"regexp"
 	"strings"
@@ -8,55 +9,40 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const maxColumns = 32
+const (
+	maxColumns = 32
+	plainName  = `[A-Za-z_][A-Za-z0-9_$]*`
+)
 
-var plainIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_$]*`)
+var (
+	accessMethod = regexp.MustCompile(`^` + plainName + `$`)
+	// identifier matches the first identifier of a chain, double-quoted or plain, and the dot or the end after it.
+	identifier = regexp.MustCompile(`^(?:"((?:[^"]|"")+)"|(` + plainName + `))(\.|$)`)
+)
 
 // splitName parses an identifier or a dot-separated chain of them, each plain or double-quoted.
 // Unquoted parts are folded to lower case, as Postgres does.
-func splitName(s string) ([]string, bool) {
-	var parts []string
-	for {
-		var part string
-		if strings.HasPrefix(s, `"`) {
-			var b strings.Builder
-			i := 1
-			for ; i < len(s); i++ {
-				if s[i] != '"' {
-					b.WriteByte(s[i])
-				} else if i+1 < len(s) && s[i+1] == '"' {
-					b.WriteByte('"')
-					i++
-				} else {
-					break
-				}
-			}
-			if i >= len(s) || b.Len() == 0 {
-				return nil, false
-			}
-			part, s = b.String(), s[i+1:]
-		} else {
-			m := plainIdent.FindString(s)
-			if m == "" {
-				return nil, false
-			}
-			part, s = strings.ToLower(m), s[len(m):]
-		}
-		parts = append(parts, part)
-		if s == "" {
-			return parts, true
-		}
-		if s[0] != '.' {
+func splitName(s string) (parts []string, ok bool) {
+	for more := true; more; {
+		m := identifier.FindStringSubmatch(s)
+		if m == nil {
 			return nil, false
 		}
-		s = s[1:]
+		// One of the two forms is empty.
+		parts = append(parts, strings.ReplaceAll(m[1], `""`, `"`)+strings.ToLower(m[2]))
+		s, more = s[len(m[0]):], m[3] == "."
 	}
+	return parts, true
 }
 
-// Validate checks the definition of idx without touching the database.
-func Validate(idx Index) error {
-	_, err := ddl(idx)
-	return err
+// Validate checks the definitions of idxs without touching the database.
+func Validate(idxs []Index) error {
+	for _, idx := range idxs {
+		if _, err := ddl(idx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ddl validates idx and returns its CREATE INDEX text, with every identifier quoted.
@@ -80,14 +66,11 @@ func ddl(idx Index) (string, error) {
 		if !ok || len(p) != 1 {
 			return invalid("column %q is not a valid identifier", c)
 		}
-		cols[i] = pgx.Identifier{p[0]}.Sanitize()
+		cols[i] = pgx.Identifier(p).Sanitize()
 	}
-	using := "btree"
-	if idx.Using != "" {
-		if plainIdent.FindString(idx.Using) != idx.Using {
-			return invalid("using %q is not a valid access method name", idx.Using)
-		}
-		using = strings.ToLower(idx.Using)
+	using := cmp.Or(idx.Using, "btree")
+	if !accessMethod.MatchString(using) {
+		return invalid("using %q is not a valid access method name", using)
 	}
-	return fmt.Sprintf("CREATE INDEX ON %s USING %s (%s)", pgx.Identifier(table).Sanitize(), using, strings.Join(cols, ", ")), nil
+	return fmt.Sprintf("CREATE INDEX ON %s USING %s (%s)", pgx.Identifier(table).Sanitize(), strings.ToLower(using), strings.Join(cols, ", ")), nil
 }

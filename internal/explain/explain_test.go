@@ -73,7 +73,7 @@ func TestValidateUnrestrictedHint(t *testing.T) {
 
 // report renders the nodes of a plan as explain_query does once it has read the sizes of the tables.
 func report(root *hypo.Node, analyze bool) string {
-	s := summary{Analyze: analyze, Nodes: weigh(root, analyze)}
+	s := summary{Plan: &hypo.Plan{Root: root}, Analyze: analyze, Nodes: weigh(root, analyze)}
 	addWarnings(s.Nodes, analyze, map[string]float64{"public.events": 200000, "public.tenk": 10000, "public.small": 9999})
 	_, nodes, _ := strings.Cut(renderSummary(s, 10000), "\n")
 	return nodes
@@ -109,7 +109,7 @@ func TestNodes(t *testing.T) {
 
 // ran gives n its real figures: rows and ms are those of one loop.
 func ran(n hypo.Node, rows, loops, ms float64) *hypo.Node {
-	n.ActualRows, n.Loops, n.ActualTotalMs = &rows, &loops, &ms
+	n.ActualRows, n.Loops, n.ActualTotalMs = rows, loops, ms
 	return &n
 }
 
@@ -122,7 +122,8 @@ func TestAnalyzedNodes(t *testing.T) {
 // The line "-- plan, <duration>" is added after the cut: 40 bytes of the limit are left for it.
 func TestCutLeavesRoomForTheFooter(t *testing.T) {
 	nodes := slices.Repeat([]shown{{Node: &hypo.Node{NodeType: "Result"}}}, 20)
-	for _, got := range []string{renderSummary(summary{Nodes: nodes}, 200), renderVerbose(strings.Repeat("x\n", 200), nil, 200)} {
+	s := summary{Plan: &hypo.Plan{Root: &hypo.Node{}}, Nodes: nodes}
+	for _, got := range []string{renderSummary(s, 200), renderVerbose(strings.Repeat("x\n", 200), nil, nil, 200)} {
 		if !strings.HasSuffix(got, "\n-- truncated (200-byte limit)") || len(got) > 160 {
 			t.Errorf("%d bytes, want at most 160:\n%s", len(got), got)
 		}
@@ -134,7 +135,7 @@ func TestWarnings(t *testing.T) {
 		return hypo.Node{NodeType: "Seq Scan", Schema: "public", Relation: table, Filter: "(a = 1)", PlanRows: rows}
 	}
 	join := func(rows float64) hypo.Node { return hypo.Node{NodeType: "Hash Join", PlanRows: rows} }
-	sort := hypo.Node{NodeType: "Sort", PlanRows: 5, SortSpaceType: "Disk", SortSpaceUsedKB: new(2048.0)}
+	sort := hypo.Node{NodeType: "Sort", PlanRows: 5, SortSpaceType: "Disk", SortSpaceUsedKB: 2048}
 	for _, tt := range []struct {
 		node hypo.Node
 		rows float64 // actual rows of one of the loops, 0 without analyze

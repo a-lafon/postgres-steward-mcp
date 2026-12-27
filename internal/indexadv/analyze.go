@@ -2,9 +2,9 @@ package indexadv
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -12,49 +12,28 @@ import (
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
+	"github.com/a-lafon/postgres-steward-mcp/internal/hypo"
 	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
 )
 
 // timeBudget is the time the search may take, from the start of the call. A variable, so that tests can lower it.
 var timeBudget = 30 * time.Second
 
-// outcome is the kind of answer an analysis gives.
-type outcome int
-
-const (
-	// recommended means at least one index lowers the workload cost.
-	recommended outcome = iota
-	// noGain means candidates were evaluated and none lowers the cost enough.
-	noGain
-	// noColumns means the queries have no condition column an index could serve.
-	noColumns
-	// noQueries means no query could be analyzed.
-	noQueries
-)
-
 // result is the computed answer of an analysis, rendered by render.go.
 type result struct {
-	Kind          outcome
-	Workload      bool
-	Queries       []*query  // the analyzed queries
-	BaseQ, FinalQ []float64 // weighted cost of each analyzed query, before and after the picks
-	Base, Final   float64   // weighted cost of the workload, before and after the picks
-	Picks         []pick
-	Candidates    int
-	Skipped       []skip
-	Partial       bool
-	BelowShare    bool       // a further index was refused for gaining less than minShare of the base cost
-	Unserved      []unserved // unselected indexes that would serve a query the picks leave unserved
-	Hidden        int        // workload statements whose text the role may not read, left out of the analysis
-	Role          string
-	Elapsed       time.Duration
-}
-
-// request is a validated tool call.
-type request struct {
-	queries  []string // the given queries, for analyze_query_indexes
-	workload bool
-	maxBytes int64 // index size budget in bytes
+	Workload    bool     // the queries come from pg_stat_statements
+	All         []*query // with the ones that are skipped
+	Queries     []*query // the analyzed ones
+	NoColumns   bool     // the queries have no condition column an index could serve
+	Base, Final float64  // weighted cost of the workload, before and after the picks
+	Picks       []pick
+	Candidates  int
+	Partial     bool       // the time budget ended the search
+	BelowShare  bool       // a further index was refused for gaining less than minShare of the base cost
+	Unserved    []unserved // unselected indexes that would serve a query the picks leave unserved
+	Hidden      int        // workload statements whose text the role may not read, left out of the analysis
+	Role        string
+	Elapsed     time.Duration
 }
 
 // advisor holds what both tools share.
@@ -64,177 +43,145 @@ type advisor struct {
 	db     *db.DB
 }
 
-// run analyzes the request in one read-only transaction and renders the answer.
-func (a *advisor) run(ctx context.Context, req request) (string, error) {
+// run analyzes the given queries, or the workload when there are none, in one read-only transaction and renders the
+// answer.
+func (a *advisor) run(ctx context.Context, queries []string, in workloadArgs) (string, error) {
+	maxBytes, err := in.maxBytes()
+	if err != nil {
+		return "", err
+	}
 	start := time.Now()
 	info, err := a.db.Info(ctx)
 	if err != nil {
 		return "", err
 	}
-	if err := precheck(info, req.workload); err != nil {
+	if err := hypo.Require(info, "index analysis needs"); err != nil {
 		return "", err
 	}
-	var res result
-	var empty bool
+	res := result{Workload: queries == nil}
+	if res.Workload {
+		if err := info.RequireStatements("analyze_workload_indexes", 9); err != nil { // the workload query filters on toplevel
+			return "", err
+		}
+	}
+	for _, sql := range queries {
+		res.All = append(res.All, &query{SQL: sql, Weight: 1})
+	}
 	err = a.db.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		var qs []*query
-		var hidden int
-		var role string
-		if req.workload {
+		if res.Workload {
 			var err error
-			if qs, err = loadWorkload(ctx, tx); err != nil {
+			if res.All, res.Hidden, err = loadWorkload(ctx, tx); err != nil {
 				return err
 			}
-			if qs, hidden = withoutMasked(qs); hidden > 0 {
-				if err := tx.QueryRow(ctx, "SELECT current_user::text").Scan(&role); err != nil {
-					return err
-				}
-			}
-			// A workload whose every text is hidden is not empty: it goes on to say that no query could be analyzed.
-			if empty = len(qs) == 0 && hidden == 0; empty {
-				return nil
-			}
-		} else {
-			for _, s := range req.queries {
-				qs = append(qs, &query{SQL: s, Weight: 1})
+		}
+		if res.Hidden > 0 {
+			if err := tx.QueryRow(ctx, "SELECT current_user::text").Scan(&res.Role); err != nil {
+				return err
 			}
 		}
-		var err error
-		res, err = a.analyze(ctx, tx, start, req, qs)
-		res.Hidden, res.Role = hidden, role
-		return err
+		return a.analyze(ctx, tx, &res, start.Add(timeBudget), maxBytes)
 	})
 	if err != nil {
 		return "", err
 	}
-	if empty {
-		return emptyWorkload(), nil
+	if len(res.All) == 0 && res.Hidden == 0 {
+		return fmt.Sprintf("No query in pg_stat_statements for this database has calls >= %d and mean time >= %v ms.", minCalls, minMeanMs), nil
 	}
 	res.Elapsed = time.Since(start)
-	slices.SortStableFunc(res.Skipped, func(a, b skip) int { return labelNum(a.Label) - labelNum(b.Label) })
 	return render(res, a.cfg.MaxBytes), nil
 }
 
-func (a *advisor) analyze(ctx context.Context, tx pgx.Tx, start time.Time, req request, qs []*query) (result, error) {
-	res := result{Workload: req.workload}
-	kept, skipped := intake(a.cfg, a.policy, qs)
-	kept, refused, err := gate(ctx, tx, kept)
+func (a *advisor) analyze(ctx context.Context, tx pgx.Tx, res *result, deadline time.Time, maxBytes int64) error {
+	qs, err := a.intake(ctx, tx, res.All)
 	if err != nil {
-		return result{}, err
+		return err
 	}
-	res.Skipped = append(skipped, refused...)
-	for _, q := range kept {
-		rels, err := safesql.Relations(q.SQL)
+	tables, err := resolve(ctx, tx, qs)
+	if err != nil {
+		return err
+	}
+	for _, q := range bind(qs, tables) {
+		plan, err := hypo.Explain(ctx, tx, q.SQL, nil, false)
 		if err != nil {
-			return result{}, fmt.Errorf("read relations of %s: %w", q.Label, err)
-		}
-		q.rels = rels
-	}
-	tables, err := resolve(ctx, tx, kept)
-	if err != nil {
-		return result{}, err
-	}
-	kept = bind(kept, tables)
-
-	model := newCostModel(tx, kept, start.Add(timeBudget))
-	kept, failed, err := model.baseCosts(ctx)
-	if err != nil {
-		return result{}, err
-	}
-	res.Skipped = append(res.Skipped, failed...)
-	res.Queries = kept
-	if len(kept) == 0 {
-		res.Kind = noQueries
-		return res, nil
-	}
-
-	use, err := collectUse(kept, tables)
-	if err != nil {
-		return result{}, err
-	}
-	if len(use) == 0 {
-		res.Kind = noColumns
-		return res, nil
-	}
-	existing, err := existingIndexes(ctx, tx, use)
-	if err != nil {
-		return result{}, err
-	}
-	cands := candidates(use, existing)
-	res.Candidates = len(cands)
-	var baseSize int64
-	if err := checkAnalyzed(cands, &baseSize); err != nil {
-		return result{}, err
-	}
-
-	if res.Base, err = model.total(ctx, nil); err != nil {
-		return result{}, err
-	}
-	model.guarded = true
-	s := search{
-		cost:     func(set []candidate) (float64, error) { return model.total(ctx, set) },
-		size:     func(c candidate) (int64, error) { return model.size(ctx, c) },
-		baseSize: baseSize,
-		maxBytes: req.maxBytes,
-	}
-	if res.Picks, res.Partial, res.BelowShare, err = s.run(cands); err != nil {
-		return result{}, err
-	}
-	model.guarded = false
-	res.Final = res.Base
-	set := make([]candidate, len(res.Picks))
-	for i, p := range res.Picks {
-		set[i], res.Final = p.cand, p.cost
-	}
-	for _, q := range kept {
-		b, err := model.queryCost(ctx, q, nil)
-		if err != nil {
-			return result{}, err
-		}
-		f, err := model.queryCost(ctx, q, set)
-		if err != nil {
-			return result{}, err
-		}
-		res.BaseQ = append(res.BaseQ, q.Weight*b)
-		res.FinalQ = append(res.FinalQ, q.Weight*f)
-	}
-	res.Kind = noGain
-	if len(res.Picks) > 0 {
-		res.Kind = recommended
-		model.guarded = true
-		var partial bool
-		if res.Unserved, partial, err = findUnserved(ctx, model, res, cands, req.maxBytes); err != nil {
-			return result{}, err
-		}
-		res.Partial = res.Partial || partial
-	}
-	return res, nil
-}
-
-// labelNum returns the number of a label such as Q12.
-func labelNum(label string) int {
-	n, _ := strconv.Atoi(strings.TrimPrefix(label, "Q"))
-	return n
-}
-
-// checkAnalyzed fails when a candidate table has never been analyzed, and sums the sizes of the candidate tables.
-func checkAnalyzed(cands []candidate, baseSize *int64) error {
-	seen := map[*table]bool{}
-	var never []string
-	for _, c := range cands {
-		t := c.Table
-		if seen[t] {
+			if err := fatal(ctx, err); err != nil {
+				return err
+			}
+			q.skipped = err
 			continue
 		}
-		seen[t] = true
-		*baseSize += t.Size
-		if !t.Analyzed {
-			never = append(never, t.Schema+"."+t.Name)
-		}
+		q.cost = plan.Root.TotalCost
+		q.base = q.Weight * q.cost
+		res.Queries = append(res.Queries, q)
 	}
-	if len(never) == 0 {
+	if len(res.Queries) == 0 {
 		return nil
 	}
-	slices.Sort(never)
-	return fmt.Errorf("tables never analyzed: %s; run ANALYZE on them first", strings.Join(never, ", "))
+
+	used, err := collectUse(res.Queries, tables)
+	if err != nil {
+		return err
+	}
+	if len(used) == 0 {
+		res.NoColumns = true
+		return nil
+	}
+	existing, err := existingIndexes(ctx, tx, used)
+	if err != nil {
+		return err
+	}
+	cands := candidates(used, existing)
+	res.Candidates = len(cands)
+	baseSize, err := checkAnalyzed(cands)
+	if err != nil {
+		return err
+	}
+
+	m := &costModel{tx: tx, queries: res.Queries, deadline: deadline, costs: map[string]float64{}, sizes: map[string]int64{}}
+	if res.Base, err = m.total(ctx, nil); err != nil {
+		return err
+	}
+	s := search{
+		cost:     func(set []*candidate) (float64, error) { return m.total(ctx, set) },
+		size:     func(c *candidate) (int64, error) { return m.size(ctx, c) },
+		base:     res.Base,
+		baseSize: baseSize,
+		maxBytes: maxBytes,
+	}
+	res.Picks, res.BelowShare, err = s.run(cands)
+	res.Partial = errors.Is(err, errBudget)
+	if err != nil && !res.Partial {
+		return err
+	}
+	if len(res.Picks) == 0 {
+		return nil
+	}
+	res.Final = res.Picks[len(res.Picks)-1].cost
+	set, _ := indexes(res.Picks)
+	for _, q := range res.Queries {
+		cost, err := m.queryCost(ctx, q, set)
+		if err != nil {
+			return err
+		}
+		q.final = q.Weight * cost
+	}
+	return findUnserved(ctx, m, res, cands, maxBytes)
+}
+
+// checkAnalyzed returns the total size of the candidate tables. It fails when one of them has never been analyzed.
+func checkAnalyzed(cands []*candidate) (size int64, err error) {
+	var never []string
+	for i, c := range cands {
+		if i > 0 && c.Table == cands[i-1].Table { // the candidates come table by table
+			continue
+		}
+		size += c.Table.Size
+		if !c.Table.Analyzed {
+			never = append(never, c.Table.Schema+"."+c.Table.Name)
+		}
+	}
+	if len(never) > 0 {
+		slices.Sort(never)
+		return 0, fmt.Errorf("tables never analyzed: %s; run ANALYZE on them first", strings.Join(never, ", "))
+	}
+	return size, nil
 }

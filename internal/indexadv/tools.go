@@ -35,23 +35,21 @@ const (
 	workloadSchema = `{"properties":{` + sizeProperty + `,` + methodProperty + `},"type":"object"}`
 )
 
-// args is the decoded input of both tools; Queries is absent from the workload tool's schema.
-type args struct {
-	Queries        []string `json:"queries"`
-	MaxIndexSizeMB *int     `json:"max_index_size_mb"`
-	Method         *string  `json:"method"`
-}
-
 // workloadArgs is the input of analyze_workload_indexes: it refuses `queries` as an unknown argument.
 type workloadArgs struct {
 	MaxIndexSizeMB *int    `json:"max_index_size_mb"`
 	Method         *string `json:"method"`
 }
 
+// args is the input of analyze_query_indexes.
+type args struct {
+	Queries []string `json:"queries"`
+	workloadArgs
+}
+
 // Register adds analyze_query_indexes and analyze_workload_indexes to r.
 func Register(r *server.Registry) {
-	cfg := r.Config()
-	a := &advisor{cfg: cfg, policy: r.Policy(), db: r.DB()}
+	a := &advisor{cfg: r.Config(), policy: r.Policy(), db: r.DB()}
 	r.Add(server.Tool{
 		Group:       "index",
 		Name:        "analyze_query_indexes",
@@ -59,14 +57,13 @@ func Register(r *server.Registry) {
 		Description: queryToolDescription,
 		Schema:      querySchema,
 		Handler: server.Handle(func(ctx context.Context, in args) (string, error) {
-			if err := checkQueries(in.Queries); err != nil {
-				return "", err
+			switch n := len(in.Queries); {
+			case n == 0:
+				return "", errors.New("Please provide a non-empty list of queries to analyze.") //nolint:staticcheck // text fixed by the spec (crystaldba's)
+			case n > maxQueries:
+				return "", errors.New("Please provide a list of up to 10 queries to analyze.") //nolint:staticcheck // text fixed by the spec (crystaldba's)
 			}
-			maxMB, err := validate(in.MaxIndexSizeMB, in.Method)
-			if err != nil {
-				return "", err
-			}
-			return a.run(ctx, request{queries: in.Queries, maxBytes: maxMB * mebibyte})
+			return a.run(ctx, in.Queries, in.workloadArgs)
 		}),
 	})
 	r.Add(server.Tool{
@@ -76,47 +73,28 @@ func Register(r *server.Registry) {
 		Description: workloadToolDescription,
 		Schema:      workloadSchema,
 		Handler: server.Handle(func(ctx context.Context, in workloadArgs) (string, error) {
-			maxMB, err := validate(in.MaxIndexSizeMB, in.Method)
-			if err != nil {
-				return "", err
-			}
-			return a.run(ctx, request{workload: true, maxBytes: maxMB * mebibyte})
+			return a.run(ctx, nil, in)
 		}),
 	})
 }
 
-// checkQueries applies the size rules of the queries list.
-func checkQueries(qs []string) error {
-	switch {
-	case len(qs) == 0:
-		return errors.New("Please provide a non-empty list of queries to analyze.") //nolint:staticcheck // text fixed by the spec (crystaldba's)
-	case len(qs) > maxQueries:
-		return errors.New("Please provide a list of up to 10 queries to analyze.") //nolint:staticcheck // text fixed by the spec (crystaldba's)
-	}
-	return nil
-}
-
-// validate applies the parameter rules shared by both tools and returns max_index_size_mb.
-func validate(maxMB *int, method *string) (int64, error) {
-	if method != nil {
-		switch *method {
-		case "dta":
-		case "llm":
+// maxBytes checks the arguments that both tools take and returns the budget for the index sizes.
+func (in workloadArgs) maxBytes() (int64, error) {
+	if in.Method != nil && *in.Method != "dta" {
+		if *in.Method == "llm" {
 			return 0, errors.New(`method "llm" is not supported by postgres-steward-mcp; use "dta"`)
-		default:
-			return 0, fmt.Errorf("invalid method %q: use dta", *method)
 		}
+		return 0, fmt.Errorf("invalid method %q: use dta", *in.Method)
 	}
-	mb := defaultMaxMB
-	if maxMB != nil {
-		mb = *maxMB
+	mb := int64(defaultMaxMB)
+	if in.MaxIndexSizeMB != nil {
+		mb = int64(*in.MaxIndexSizeMB)
 	}
 	if mb < 1 {
 		return 0, errors.New("max_index_size_mb must be at least 1")
 	}
-	// Callers multiply by mebibyte: a larger value would overflow int64.
-	if int64(mb) > math.MaxInt64/mebibyte {
+	if mb > math.MaxInt64/mebibyte { // its bytes would overflow
 		return 0, fmt.Errorf("max_index_size_mb must be at most %d", int64(math.MaxInt64/mebibyte))
 	}
-	return int64(mb), nil
+	return mb * mebibyte, nil
 }

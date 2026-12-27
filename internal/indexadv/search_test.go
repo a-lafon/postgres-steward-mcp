@@ -18,20 +18,14 @@ type offer struct {
 	apart  bool  // no query uses its columns together
 }
 
-// runSearch runs the search on a workload that costs base, over tables of 100 MB. It returns the picks, then
-// "partial" and "small" when the search reports them. After calls prices or sizes, every one fails with fail.
+// runSearch runs the search on a workload that costs base, over tables of 100 MB. It returns the picks, then "small" when
+// the search reports it. After calls prices or sizes, every one fails with fail.
 func runSearch(offers []offer, base float64, maxMB int64, calls int, fail error) (string, error) {
-	var cands []candidate
-	cols, byKey := map[string]*column{}, map[string]offer{}
+	var cands []*candidate
+	byKey := map[string]offer{}
 	for _, o := range offers {
-		c := candidate{key: o.cols, together: !o.apart}
-		for name := range strings.SplitSeq(o.cols, ",") {
-			if cols[name] == nil {
-				cols[name] = &column{Name: name}
-			}
-			c.Cols = append(c.Cols, cols[name])
-		}
-		cands, byKey[o.cols] = append(cands, c), o
+		cands = append(cands, &candidate{Cols: strings.Split(o.cols, ","), key: o.cols, together: !o.apart})
+		byKey[o.cols] = o
 	}
 	spent := func() error {
 		if calls--; calls < 0 {
@@ -39,9 +33,9 @@ func runSearch(offers []offer, base float64, maxMB int64, calls int, fail error)
 		}
 		return nil
 	}
-	s := search{baseSize: 100 * mebibyte, maxBytes: maxMB * mebibyte}
-	s.cost = func(set []candidate) (float64, error) {
-		best := map[*column]float64{}
+	s := search{base: base, baseSize: 100 * mebibyte, maxBytes: maxMB * mebibyte}
+	s.cost = func(set []*candidate) (float64, error) {
+		best := map[string]float64{}
 		for _, c := range set {
 			if f, ok := best[c.Cols[0]]; !ok || byKey[c.key].factor < f {
 				best[c.Cols[0]] = byKey[c.key].factor
@@ -53,19 +47,16 @@ func runSearch(offers []offer, base float64, maxMB int64, calls int, fail error)
 		}
 		return cost, spent()
 	}
-	s.size = func(c candidate) (int64, error) {
+	s.size = func(c *candidate) (int64, error) {
 		if byKey[c.key].mb < 0 {
-			return 0, errUnusable
+			return math.MaxInt64, nil
 		}
 		return byKey[c.key].mb * mebibyte, spent()
 	}
-	picks, partial, small, err := s.run(cands)
+	picks, small, err := s.run(cands)
 	var got []string
 	for _, p := range picks {
 		got = append(got, p.cand.key)
-	}
-	if partial {
-		got = append(got, "partial")
 	}
 	if small {
 		got = append(got, "small")
@@ -119,19 +110,16 @@ func TestSearch(t *testing.T) {
 // other error with that error.
 func TestSearchStops(t *testing.T) {
 	offers := []offer{{"a", 0.1, 1, false}, {"a,b", 0.1, 2, false}}
-	// The calls: the base cost, two for each of the two candidates, two to widen, then the end since none is left.
-	for calls, want := range []string{"", "partial", "partial", "partial", "partial", "a partial", "a partial", "a,b"} {
-		got, err := runSearch(offers, 1000, 100, calls, errBudget)
-		if calls == 0 {
-			test.Equal(t, err, errBudget)
-			continue
-		}
-		test.NoErr(t, err)
-		test.Equal(t, got, want, calls)
-	}
 	boom := errors.New("boom")
-	for calls := range 7 {
-		_, err := runSearch(offers, 1000, 100, calls, boom)
+	// The calls: two for each of the two candidates, then two to widen.
+	for calls, want := range []string{"", "", "", "", "a", "a"} {
+		got, err := runSearch(offers, 1000, 100, calls, errBudget)
+		test.Equal(t, err, errBudget, calls)
+		test.Equal(t, got, want, calls)
+		_, err = runSearch(offers, 1000, 100, calls, boom)
 		test.Equal(t, err, boom, calls)
 	}
+	got, err := runSearch(offers, 1000, 100, 6, boom)
+	test.NoErr(t, err)
+	test.Equal(t, got, "a,b")
 }

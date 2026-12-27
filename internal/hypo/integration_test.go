@@ -58,14 +58,14 @@ func TestExplain(t *testing.T) {
 			{"SELECT nme FROM events WHERE account_id = $1", on("events"), `^prepare: ERROR: column "nme" does not exist`},
 			{byAccount, on("events"), indexScan},
 		} {
-			n, tot, err := ExplainWithTotals(ctx, tx, tt.query, tt.idxs, false)
+			p, err := Explain(ctx, tx, tt.query, tt.idxs, false)
 			if err != nil {
 				test.Match(t, err.Error(), tt.want)
 			} else {
-				plan, err := json.Marshal(n)
+				plan, err := json.Marshal(p.Root)
 				test.NoErr(t, err)
 				test.Match(t, string(plan), tt.want)
-				test.Equal(t, len(tot.HypoIndexNames), len(tt.idxs), "names of the indexes")
+				test.Equal(t, len(p.Indexes), len(tt.idxs), "names of the indexes")
 			}
 			checkClean(t, tx, tt.query)
 		}
@@ -81,7 +81,7 @@ func TestResetOnCanceledContext(t *testing.T) {
 	for name, dsn := range map[string]string{"direct": testpg.RO(t), "pgbouncer": testpg.Bouncer(t)} {
 		inTx(t, dsn, func(ctx context.Context, tx pgx.Tx) {
 			ctx, cancel := context.WithCancel(ctx)
-			err := session(ctx, tx, true, func(ctx context.Context, tx pgx.Tx) error {
+			err := session(ctx, tx, true, func(tx pgx.Tx) error {
 				testpg.Exec(t, tx, "SELECT hypopg_create_index('CREATE INDEX ON events (account_id)')")
 				cancel()
 				return ctx.Err()

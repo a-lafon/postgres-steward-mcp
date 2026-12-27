@@ -20,19 +20,29 @@ const (
 )
 
 // search is the greedy index selection of crystaldba's DTA. Its cost and size functions return errBudget when the
-// time budget is spent and errUnusable for a candidate that cannot be created.
+// time budget is spent.
 type search struct {
-	cost     func(set []candidate) (float64, error)
-	size     func(c candidate) (int64, error)
-	baseSize int64 // size of the candidate tables
-	maxBytes int64 // budget for the sum of the index sizes
+	cost     func(set []*candidate) (float64, error)
+	size     func(c *candidate) (int64, error)
+	base     float64 // cost of the workload without any index
+	baseSize int64   // size of the candidate tables
+	maxBytes int64   // budget for the sum of the index sizes
 }
 
 // pick is one selected index with the workload cost once it is added.
 type pick struct {
-	cand candidate
+	cand *candidate
 	size int64
 	cost float64
+}
+
+// indexes returns the indexes of the picks and the sum of their sizes.
+func indexes(picks []pick) (set []*candidate, size int64) {
+	for _, p := range picks {
+		set = append(set, p.cand)
+		size += p.size
+	}
+	return set, size
 }
 
 func objective(cost float64, space int64) float64 {
@@ -41,115 +51,86 @@ func objective(cost float64, space int64) float64 {
 
 // run adds, one at a time, the candidate that keeps the size budget, lowers the cost by at least minGain, and
 // gives a better objective with a larger gain than the best so far; an index after the first must also lower the
-// cost by minShare of the base cost. The selected index is then widened (see extend). The search stops when
-// none qualifies. partial is true when the time budget ended the search, small when it ended with a candidate
-// that the minShare rule alone refused.
-func (s search) run(cands []candidate) (picks []pick, partial, small bool, err error) {
-	var cur []candidate
-	curCost, err := s.cost(nil)
-	if err != nil {
-		return nil, false, false, err
-	}
-	baseCost := curCost
-	var curSize int64
-	chosen := make([]bool, len(cands))
-	for curCost > 0 {
-		best, bestGain := -1, 0.0
+// cost by minShare of the base cost. The selected index is then widened (see widen). The search stops when
+// none qualifies. small is true when it ended with a candidate that the minShare rule alone refused. With errBudget,
+// the picks are the ones selected in time.
+func (s search) run(cands []*candidate) (picks []pick, small bool, err error) {
+	chosen := map[*candidate]bool{}
+	for cost := s.base; cost > 0; {
+		_, used := indexes(picks)
+		before := objective(cost, s.baseSize+used)
+		best, bestGain, bestObj := pick{}, 0.0, before
 		small = false
-		bestObj := objective(curCost, s.baseSize+curSize)
-		var bestSize int64
-		var bestCost float64
-		for i, c := range cands {
-			if chosen[i] {
+		for _, c := range cands {
+			if chosen[c] {
 				continue
 			}
-			size, err := s.size(c)
-			if errors.Is(err, errUnusable) {
-				continue
-			}
-			if errors.Is(err, errBudget) {
-				return picks, true, small, nil
-			}
+			p, err := s.try(picks, c)
 			if err != nil {
-				return nil, false, false, err
+				return picks, small, err
 			}
-			if curSize+size > s.maxBytes {
-				continue
-			}
-			cost, err := s.cost(append(append([]candidate(nil), cur...), c))
-			if errors.Is(err, errBudget) {
-				return picks, true, small, nil
-			}
-			if err != nil {
-				return nil, false, false, err
-			}
-			gain := (curCost - cost) / curCost
+			gain := (cost - p.cost) / cost
 			if gain < minGain {
 				continue
 			}
-			if (curCost-cost)/baseCost < minShare {
-				small = small || objective(cost, s.baseSize+curSize+size) < objective(curCost, s.baseSize+curSize)
-				continue
-			}
-			if obj := objective(cost, s.baseSize+curSize+size); obj < bestObj && gain > bestGain {
-				best, bestGain, bestObj, bestSize, bestCost = i, gain, obj, size, cost
+			obj := objective(p.cost, s.baseSize+used+p.size)
+			if (cost-p.cost)/s.base < minShare {
+				small = small || obj < before
+			} else if obj < bestObj && gain > bestGain {
+				best, bestGain, bestObj = p, gain, obj
 			}
 		}
-		if best < 0 {
+		if best.cand == nil {
 			break
 		}
-		// Widen the selection while a wider index qualifies; the narrower ones are never offered again.
-		chosen[best] = true
-		for {
-			w, wsize, wcost, ok, err := s.extend(cands, chosen, cur, cands[best], bestCost, curSize)
-			if errors.Is(err, errBudget) {
-				break
-			}
-			if err != nil {
-				return nil, false, false, err
-			}
-			if !ok {
-				break
-			}
-			best, bestSize, bestCost = w, wsize, wcost
-			chosen[best] = true
+		if best, err = s.widen(cands, chosen, picks, best); err != nil {
+			return nil, false, err
 		}
-		b := cands[best]
-		cur = append(cur, b)
-		curSize += bestSize
-		curCost = bestCost
-		picks = append(picks, pick{b, bestSize, bestCost})
+		picks = append(picks, best)
+		cost = best.cost
 	}
-	return picks, false, small, nil
+	return picks, small, nil
 }
 
-// extend looks for the candidate that widens b: same table, b's columns as leading columns, more columns that one
-// query of the workload uses together, within the size budget and costing at most extendTol more than b. Among
-// them it returns the index of the cheapest, the first in evaluation order on a tie. Such an index serves the conditions and
-// the ordering of the queries that b only partly serves, at a cost the planner does not tell apart.
-func (s search) extend(cands []candidate, chosen []bool, cur []candidate, b candidate, cost float64, curSize int64) (w int, wsize int64, wcost float64, ok bool, err error) {
-	for i, c := range cands {
-		if chosen[i] || !c.together || c.Table != b.Table || len(c.Cols) <= len(b.Cols) ||
-			!slices.Equal(c.Cols[:len(b.Cols)], b.Cols) {
-			continue
-		}
-		csize, err := s.size(c)
-		if errors.Is(err, errUnusable) {
-			continue
-		}
-		if err != nil {
-			return 0, 0, 0, false, err
-		}
-		if curSize+csize > s.maxBytes {
-			continue
-		}
-		ccost, err := s.cost(append(append([]candidate(nil), cur...), c))
-		if err != nil {
-			return 0, 0, 0, false, err
-		}
-		if ccost <= cost*(1+extendTol) && (!ok || ccost < wcost) {
-			w, wsize, wcost, ok = i, csize, ccost, true
-		}
+// try prices c on top of the picks. An index over the size budget has an infinite cost, as one that EXPLAIN refuses.
+func (s search) try(picks []pick, c *candidate) (pick, error) {
+	set, used := indexes(picks)
+	size, err := s.size(c)
+	if err != nil || size > s.maxBytes-used {
+		return pick{cost: math.Inf(1)}, err
 	}
-	return w, wsize, wcost, ok, nil
+	cost, err := s.cost(append(set, c))
+	return pick{c, size, cost}, err
+}
+
+// widen replaces p, while one qualifies, by a candidate that widens it: same table, p's columns as leading columns,
+// more columns that one query of the workload uses together, within the size budget and costing at most extendTol more
+// than p. Among them it takes the cheapest, the first in evaluation order on a tie. Such an index serves the conditions
+// and the ordering of the queries that p only partly serves, at a cost the planner does not tell apart. The narrower
+// ones are never offered again. The end of the time budget leaves p as it is.
+func (s search) widen(cands []*candidate, chosen map[*candidate]bool, picks []pick, p pick) (pick, error) {
+	for {
+		chosen[p.cand] = true
+		wider := pick{cost: math.Inf(1)}
+		for _, c := range cands {
+			n := len(p.cand.Cols)
+			if chosen[c] || !c.together || c.Table != p.cand.Table || len(c.Cols) <= n || !slices.Equal(c.Cols[:n], p.cand.Cols) {
+				continue
+			}
+			w, err := s.try(picks, c)
+			if errors.Is(err, errBudget) {
+				return p, nil
+			}
+			if err != nil {
+				return p, err
+			}
+			if w.cost <= p.cost*(1+extendTol) && w.cost < wider.cost {
+				wider = w
+			}
+		}
+		if wider.cand == nil {
+			return p, nil
+		}
+		p = wider
+	}
 }
