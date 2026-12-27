@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/format"
 	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
@@ -14,22 +15,13 @@ import (
 const (
 	cursorName    = "steward_cursor"
 	declarePrefix = "DECLARE " + cursorName + " NO SCROLL CURSOR FOR "
-
-	oidTSVector = 3614 // built-in type tsvector
 )
 
-// vectorTypes returns, in the statement's transaction, the OIDs of the types whose cells are summarized as
-// vectors: db.DB.VectorTypes.
-type vectorTypes func(ctx context.Context, tx pgx.Tx) (map[uint32]bool, error)
-
-// result is what one statement returned: at most maxRows rows, or a command tag when it has no columns.
+// result is what one statement returned: at most limits.rows rows, or a command tag when it has no columns.
 type result struct {
-	Columns   []string
-	Rows      [][]format.Cell
-	Shortened [][]bool // cells cut on the way in, for the footer
-	More      bool     // the server had at least one row beyond the limit
-	Tag       string   // command tag, for statements without columns
-	Elapsed   time.Duration
+	format.Table
+	Tag     string
+	Elapsed time.Duration
 }
 
 // limits bound one statement: the rows it may return, the code points one cell may keep, and the bytes all the
@@ -40,31 +32,22 @@ type limits struct{ rows, cell, bytes int }
 // txRunner is db.DB.ReadOnly or db.DB.ReadWrite.
 type txRunner func(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error
 
-// withGate wraps run so that the gate settles refs in the very transaction
-// about to run the statement: the names then resolve against the same
-// search_path, and nothing can be created in between.
-func withGate(run txRunner, refs []safesql.FuncRef, executes bool) txRunner {
-	return func(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error {
-		return run(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			if err := safesql.Gate(ctx, tx, refs, executes); err != nil {
-				return err
-			}
-			return fn(ctx, tx)
-		})
-	}
-}
-
-// runStatement runs sql in a transaction started by run, through a cursor when cursor is set, drained to its
-// end when drain is set.
-func runStatement(ctx context.Context, run txRunner, sql string, cursor, drain bool, lim limits, types vectorTypes) (result, error) {
+// runStatement runs sql, already read as st, in a transaction started by run: a SELECT goes through a cursor, drained
+// to its end when drain is set.
+func (x *executor) runStatement(ctx context.Context, run txRunner, sql string, st safesql.Statement, drain bool, lim limits) (result, error) {
 	var res result
 	err := run(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		vectors, err := types(ctx, tx)
+		// The gate settles the calls in the very transaction about to run the statement: the names then resolve against
+		// the same search_path, and nothing can be created in between.
+		if err := safesql.Gate(ctx, tx, st.Unresolved, st.Executes()); err != nil {
+			return err
+		}
+		vectors, err := x.db.VectorTypes(ctx, tx)
 		if err != nil {
 			return err
 		}
 		start := time.Now()
-		if cursor {
+		if st.Kind == safesql.Select {
 			res, err = fetchCursor(ctx, tx, sql, drain, lim, vectors)
 		} else {
 			res, err = collect(ctx, tx, sql, lim, vectors)
@@ -75,7 +58,7 @@ func runStatement(ctx context.Context, run txRunner, sql string, cursor, drain b
 	return res, err
 }
 
-// fetchCursor declares a cursor on sql and fetches maxRows+1 rows, so the server computes no more than that.
+// fetchCursor declares a cursor on sql and fetches limits.rows+1 rows, so the server computes no more than that.
 // When drain is set the rest of the cursor is run and discarded, so that a statement whose rows have side
 // effects is not committed half done.
 func fetchCursor(ctx context.Context, tx pgx.Tx, sql string, drain bool, lim limits, vectors map[uint32]bool) (result, error) {
@@ -100,7 +83,7 @@ func fetchCursor(ctx context.Context, tx pgx.Tx, sql string, drain bool, lim lim
 	return res, err
 }
 
-// collect runs sql and keeps at most maxRows+1 rows, each cell cut to what the renderer can show and the whole
+// collect runs sql and keeps at most limits.rows rows, each cell cut to what the renderer can show and the whole
 // within the byte budget; rows.Close drains the rest. Cutting here is what keeps a result of large values
 // bounded: a cell kept whole is held whole, however little of it is rendered.
 // vectors are the OIDs of pgvector's types, whose cells are summarized.
@@ -111,22 +94,20 @@ func collect(ctx context.Context, tx pgx.Tx, sql string, lim limits, vectors map
 	}
 	defer rows.Close()
 	var res result
-	var summarize []func(string) (string, bool) // per column, nil when the cell is kept as it is
-	for _, fd := range rows.FieldDescriptions() {
+	summarize := map[int]func(string) (string, bool){} // by column, for those whose cells are not kept as they are
+	for i, fd := range rows.FieldDescriptions() {
 		res.Columns = append(res.Columns, fd.Name)
 		switch {
-		case fd.DataTypeOID == oidTSVector:
-			summarize = append(summarize, format.SummarizeTSVector)
+		case fd.DataTypeOID == pgtype.TSVectorOID:
+			summarize[i] = format.SummarizeTSVector
 		case vectors[fd.DataTypeOID]:
-			summarize = append(summarize, format.SummarizeVector)
-		default:
-			summarize = append(summarize, nil)
+			summarize[i] = format.SummarizeVector
 		}
 	}
-	kept, size, seen := 0, 0, 0
+	size, seen := 0, 0
 	for rows.Next() {
 		seen++
-		if kept > lim.rows || size > lim.bytes {
+		if len(res.Rows) == lim.rows || size > lim.bytes {
 			continue
 		}
 		raw := rows.RawValues()
@@ -145,13 +126,9 @@ func collect(ctx context.Context, tx pgx.Tx, sql string, lim limits, vectors map
 		}
 		res.Rows = append(res.Rows, row)
 		res.Shortened = append(res.Shortened, short)
-		kept++
 	}
 	if err := rows.Err(); err != nil {
 		return result{}, err
-	}
-	if len(res.Rows) > lim.rows {
-		res.Rows, res.Shortened = res.Rows[:lim.rows], res.Shortened[:lim.rows]
 	}
 	// Rows left behind by either bound: the byte budget stops before the row limit does, and a caller that
 	// must not commit a statement half done has only More to tell it that rows went unread.

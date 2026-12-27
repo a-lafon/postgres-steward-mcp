@@ -29,22 +29,13 @@ const (
 )
 
 // Serve listens on cfg.Host:cfg.Port and serves reg's MCP server over cfg.Transport until ctx is canceled,
-// then drains in-flight requests for up to 10 seconds and closes the database pool.
+// then drains in-flight requests for up to 10 seconds.
 func Serve(ctx context.Context, cfg *config.Config, reg *server.Registry) error {
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)))
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
 	}
-	return serve(ctx, ln, cfg, reg)
-}
-
-// serve runs the HTTP server on ln; the Host/Origin allowlists use the port ln really listens on.
-func serve(ctx context.Context, ln net.Listener, cfg *config.Config, reg *server.Registry) error {
-	_, port, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		_ = ln.Close()
-		return fmt.Errorf("listener address: %w", err)
-	}
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port) // the tests listen on port 0
 	getServer := func(*http.Request) *mcp.Server { return reg.MCP() }
 	mux := http.NewServeMux()
 	path := "/mcp"
@@ -68,7 +59,6 @@ func serve(ctx context.Context, ln net.Listener, cfg *config.Config, reg *server
 	go func() { errc <- srv.Serve(ln) }()
 	select {
 	case err := <-errc:
-		reg.DB().Close()
 		return fmt.Errorf("serve: %w", err)
 	case <-ctx.Done():
 	}
@@ -79,7 +69,6 @@ func serve(ctx context.Context, ln net.Listener, cfg *config.Config, reg *server
 		// Long-lived SSE streams never drain: cut them after the grace period.
 		err = srv.Close()
 	}
-	reg.DB().Close()
 	if err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}

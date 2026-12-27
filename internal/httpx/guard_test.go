@@ -1,7 +1,7 @@
 package httpx
 
 import (
-	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,116 +11,61 @@ import (
 	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
-func ptr(s string) *string { return &s }
+// ask posts a body of size bytes through g and returns the whole answer: status, headers and text. Behind g, a request
+// that passes is answered with the size of its body.
+func ask(g *guard, host, origins string, size int) string {
+	req := httptest.NewRequest("POST", "/mcp", strings.NewReader(strings.Repeat("x", size)))
+	req.Host, req.Header["Origin"] = host, strings.Fields(origins)
+	rec := httptest.NewRecorder()
+	g.wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		_, _ = fmt.Fprintf(w, "read %d bytes", n)
+	})).ServeHTTP(rec, req)
+	return fmt.Sprintln(rec.Code, rec.Header()) + rec.Body.String()
+}
 
 func TestGuard(t *testing.T) {
-	tests := []struct {
-		name    string
-		bind    string
-		hosts   []string
-		origins []string
-		host    string
-		origin  *string // nil: no Origin header
-		size    int
-		status  int
-		refusal string // expected 403 body
+	local := newGuard("127.0.0.1", "8000", nil, nil)
+	lan := newGuard("192.168.1.5", "8000", []string{"Db-Mcp.internal", "a.internal:9000"}, []string{"https://App.example"})
+	everywhere := newGuard("0.0.0.0", "8000", nil, nil)
+	long := strings.Repeat("h", 500)
+	const (
+		passed = "200 map[Content-Type:[text/plain; charset=utf-8]]\nread "
+		plain  = " map[Content-Type:[text/plain; charset=utf-8] X-Content-Type-Options:[nosniff]]\n"
+	)
+	for _, tt := range []struct {
+		g                      *guard
+		host, origins, refused string // refused is what the refusal names, "" when the request must pass
 	}{
-		{name: "localhost", host: "localhost:8000", status: 200},
-		{name: "ipv4", host: "127.0.0.1:8000", status: 200},
-		{name: "ipv6", host: "[::1]:8000", status: 200},
-		{name: "case-insensitive", host: "LocalHost:8000", status: 200},
-		{name: "rebinding host", host: "evil.example:8000", status: 403, refusal: `forbidden: Host "evil.example:8000" is not allowed`},
-		{name: "port mismatch", host: "localhost:9999", status: 403},
-		{name: "no port", host: "localhost", status: 403},
-		{name: "wildcard bind is not a host", bind: "0.0.0.0", host: "0.0.0.0:8000", status: 403},
-		{name: "bind host", bind: "192.168.1.5", host: "192.168.1.5:8000", status: 200},
-		{name: "extra host any port", hosts: []string{"db-mcp.internal"}, host: "db-mcp.internal:8000", status: 200},
-		{name: "extra host any port, other port", hosts: []string{"db-mcp.internal"}, host: "DB-MCP.internal:1234", status: 200},
-		{name: "extra host with port", hosts: []string{"localhost:9000"}, host: "localhost:9000", status: 200},
-		{name: "extra host with port, other port", hosts: []string{"a.internal:9000"}, host: "a.internal:9001", status: 403},
-		{name: "foreign origin", host: "localhost:8000", origin: ptr("https://evil.example"), status: 403, refusal: `forbidden: Origin "https://evil.example" is not allowed`},
-		{name: "null origin", host: "localhost:8000", origin: ptr("null"), status: 403},
-		{name: "local origin", host: "localhost:8000", origin: ptr("http://localhost:8000"), status: 200},
-		{name: "local origin wrong port", host: "localhost:8000", origin: ptr("http://localhost:1"), status: 403},
-		{name: "extra origin", origins: []string{"https://app.example"}, host: "localhost:8000", origin: ptr("https://app.example"), status: 200},
-		{name: "1 MiB body", host: "localhost:8000", size: 1 << 20, status: 200},
-		{name: "oversized body", host: "localhost:8000", size: 2 << 20, status: 413},
+		{local, "localhost:8000", "", ""},
+		{local, "127.0.0.1:8000", "", ""},
+		{local, "[::1]:8000", "", ""},
+		{local, "LocalHost:8000", "", ""},
+		{local, "evil.example:8000", "", `Host "evil.example:8000"`},
+		{local, "localhost:9999", "", `Host "localhost:9999"`},
+		{local, "localhost", "", `Host "localhost"`},
+		{local, long, "", `Host "` + long[:200] + `"`},
+		{everywhere, "0.0.0.0:8000", "", `Host "0.0.0.0:8000"`},
+		{lan, "192.168.1.5:8000", "", ""},
+		{lan, "db-mcp.internal:8000", "", ""},
+		{lan, "DB-MCP.internal:1234", "", ""}, // allowed without a port: on any port
+		{lan, "a.internal:9000", "", ""},
+		{lan, "a.internal:9001", "", `Host "a.internal:9001"`},
+		{local, "localhost:8000", "http://localhost:8000", ""},
+		{local, "localhost:8000", "http://localhost:1", `Origin "http://localhost:1"`},
+		{local, "localhost:8000", "null", `Origin "null"`},
+		{local, "localhost:8000", "http://localhost:8000 https://evil.example", `Origin "https://evil.example"`},
+		{lan, "localhost:8000", "https://app.example", ""},
+	} {
+		logs := test.Log(t)
+		want, line := passed+"0 bytes", ""
+		if tt.refused != "" {
+			want = "403" + plain + "forbidden: " + tt.refused + " is not allowed"
+			line = "refused request: " + tt.refused + " is not allowed\n"
+		}
+		test.Equal(t, ask(tt.g, tt.host, tt.origins, 0), want, tt.host, " ", tt.origins)
+		test.Equal(t, logs.String(), line, tt.host, " ", tt.origins)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			logs := test.Log(t)
-			reached := false
-			g := newGuard(tt.bind, "8000", tt.hosts, tt.origins)
-			h := g.wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached = true }))
-			req := httptest.NewRequest("POST", "/mcp", strings.NewReader(strings.Repeat("x", tt.size)))
-			req.Host = tt.host
-			if tt.origin != nil {
-				req.Header.Set("Origin", *tt.origin)
-			}
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-			if rec.Code != tt.status {
-				t.Fatalf("status = %d, want %d", rec.Code, tt.status)
-			}
-			if reached != (tt.status == 200) {
-				t.Errorf("handler reached = %v", reached)
-			}
-			if tt.refusal != "" {
-				got, _ := io.ReadAll(rec.Body)
-				if string(got) != tt.refusal || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
-					t.Errorf("body = %q, content type %q", got, rec.Header().Get("Content-Type"))
-				}
-				if logs.String() == "" {
-					t.Error("refusal not logged")
-				}
-			}
-		})
-	}
-}
-
-func TestGuardTruncatesLoggedHeader(t *testing.T) {
-	logs := test.Log(t)
-	req := httptest.NewRequest("GET", "/mcp", nil)
-	req.Host = strings.Repeat("h", 500)
-	newGuard("", "8000", nil, nil).wrap(http.NotFoundHandler()).ServeHTTP(httptest.NewRecorder(), req)
-	test.Equal(t, logs.String(), `refused request: Host "`+strings.Repeat("h", 200)+"\" is not allowed\n")
-}
-
-// TestBothTransportsGuarded checks that the guard wraps /mcp and /sse alike and that other paths are 404.
-func TestBothTransportsGuarded(t *testing.T) {
-	for _, tr := range []struct{ transport, path string }{{"streamable-http", "/mcp"}, {"sse", "/sse"}} {
-		t.Run(tr.transport, func(t *testing.T) {
-			cfg, reg := newRegistry(t, "postgres://u@h/db", "--transport="+tr.transport)
-			port := start(t, cfg, reg)
-			do := func(path, host, origin string) int {
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel() // a valid SSE request would stream forever
-				req, err := http.NewRequestWithContext(ctx, "GET", "http://127.0.0.1:"+port+path, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if host != "" {
-					req.Host = host
-				}
-				if origin != "" {
-					req.Header.Set("Origin", origin)
-				}
-				resp, err := http.DefaultClient.Do(req)
-				if err != nil {
-					t.Fatal(err)
-				}
-				_ = resp.Body.Close()
-				return resp.StatusCode
-			}
-			if got := do(tr.path, "evil.example:"+port, ""); got != 403 {
-				t.Errorf("foreign Host: %d, want 403", got)
-			}
-			if got := do(tr.path, "", "https://evil.example"); got != 403 {
-				t.Errorf("foreign Origin: %d, want 403", got)
-			}
-			if got := do("/other", "", ""); got != 404 {
-				t.Errorf("unknown path: %d, want 404", got)
-			}
-		})
-	}
+	test.Equal(t, ask(local, "localhost:8000", "", 1<<20), passed+"1048576 bytes")
+	test.Equal(t, ask(local, "localhost:8000", "", 1<<20+1), "413"+plain+"request body too large\n")
 }

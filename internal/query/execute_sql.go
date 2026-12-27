@@ -3,6 +3,7 @@
 package query
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,38 +20,32 @@ import (
 
 // Register adds execute_sql to r.
 func Register(r *server.Registry) {
-	r.Add(executeSQLTool(r.Config(), r.DB(), r.Policy()))
-}
-
-func executeSQLTool(cfg *config.Config, run *db.DB, policy *safesql.Policy) server.Tool {
+	cfg := r.Config()
+	x := &executor{cfg: cfg, db: r.DB(), policy: r.Policy()}
 	restricted := cfg.AccessMode == config.Restricted
-	desc := "Execute any SQL query"
-	const cells = ". Long cells are shortened; pass max_cell to read more."
+	query := "any SQL query"
 	if restricted {
-		desc = "Execute a read-only SQL query"
+		query = "a read-only SQL query"
 	}
-	desc += cells
-	desc += fmt.Sprintf(" The result is also capped at %d bytes, whatever max_rows says; the footer says so when it is cut.", cfg.MaxBytes)
-	schema := fmt.Sprintf(`{"type":"object","properties":{`+
-		`"sql":{"type":"string","description":"SQL to run"},`+
-		`"max_rows":{"type":"integer","minimum":1,"description":"Maximum rows to return (default %d, at most %d)"},`+
-		`"max_cell":{"type":"integer","minimum":1,"description":"Maximum characters per cell before it is shortened (default %d, at most %d)"}},`+
-		`"required":["sql"]}`, cfg.MaxRows, cfg.MaxRowsLimit, cfg.MaxCell, cfg.MaxCellLimit)
-	x := &executor{cfg: cfg, run: run, policy: policy}
-	return server.Tool{
-		Group:       "query",
-		Name:        "execute_sql",
-		Title:       "Execute SQL",
-		Description: desc,
-		Schema:      schema,
-		Writes:      !restricted,
-		Handler:     server.Handle(x.handle),
-	}
+	r.Add(server.Tool{
+		Group: "query",
+		Name:  "execute_sql",
+		Title: "Execute SQL",
+		Description: fmt.Sprintf("Execute %s. Long cells are shortened; pass max_cell to read more. "+
+			"The result is also capped at %d bytes, whatever max_rows says; the footer says so when it is cut.", query, cfg.MaxBytes),
+		Schema: fmt.Sprintf(`{"type":"object","properties":{`+
+			`"sql":{"type":"string","description":"SQL to run"},`+
+			`"max_rows":{"type":"integer","minimum":1,"description":"Maximum rows to return (default %d, at most %d)"},`+
+			`"max_cell":{"type":"integer","minimum":1,"description":"Maximum characters per cell before it is shortened (default %d, at most %d)"}},`+
+			`"required":["sql"]}`, cfg.MaxRows, cfg.MaxRowsLimit, cfg.MaxCell, cfg.MaxCellLimit),
+		Writes:  !restricted,
+		Handler: server.Handle(x.handle),
+	})
 }
 
 type executor struct {
 	cfg    *config.Config
-	run    *db.DB
+	db     *db.DB
 	policy *safesql.Policy
 }
 
@@ -65,25 +60,18 @@ func (x *executor) handle(ctx context.Context, in args) (string, error) {
 	if strings.TrimSpace(in.SQL) == "" {
 		return "", errors.New("invalid arguments: sql is required")
 	}
-	maxRows := x.cfg.MaxRows
-	if in.MaxRows != nil {
-		maxRows = *in.MaxRows
-	}
-	switch {
-	case maxRows < 1:
-		return "", errors.New("invalid arguments: max_rows must be at least 1")
-	case maxRows > x.cfg.MaxRowsLimit:
-		return "", fmt.Errorf("invalid arguments: max_rows %d exceeds the server limit %d", maxRows, x.cfg.MaxRowsLimit)
-	}
-	maxCell := x.cfg.MaxCell
-	if in.MaxCell != nil {
-		maxCell = *in.MaxCell
-	}
-	switch {
-	case maxCell < 1:
-		return "", errors.New("invalid arguments: max_cell must be at least 1")
-	case maxCell > x.cfg.MaxCellLimit:
-		return "", fmt.Errorf("invalid arguments: max_cell %d exceeds the server limit %d", maxCell, x.cfg.MaxCellLimit)
+	// Or compares the pointers, not the values: an explicit 0 is refused below, not replaced by the default.
+	lim := limits{rows: *cmp.Or(in.MaxRows, &x.cfg.MaxRows), cell: *cmp.Or(in.MaxCell, &x.cfg.MaxCell), bytes: x.cfg.MaxBytes}
+	for _, arg := range []struct {
+		name       string
+		value, max int
+	}{{"max_rows", lim.rows, x.cfg.MaxRowsLimit}, {"max_cell", lim.cell, x.cfg.MaxCellLimit}} {
+		if arg.value < 1 {
+			return "", fmt.Errorf("invalid arguments: %s must be at least 1", arg.name)
+		}
+		if arg.value > arg.max {
+			return "", fmt.Errorf("invalid arguments: %s %d exceeds the server limit %d", arg.name, arg.value, arg.max)
+		}
 	}
 	// Nothing ever binds values here, so a $n reaches Postgres as a bind error naming a prepared statement
 	// the caller never wrote. Checked with the other argument bounds, before the access mode: it is the
@@ -91,22 +79,21 @@ func (x *executor) handle(ctx context.Context, in args) (string, error) {
 	if safesql.HasParams(in.SQL) {
 		return "", errors.New("execute_sql takes no parameters: inline the values in the SQL (explain_query accepts $n)")
 	}
-	res, err := x.execute(ctx, in.SQL, limits{rows: maxRows, cell: maxCell, bytes: x.cfg.MaxBytes})
+	res, err := x.execute(ctx, in.SQL, lim)
 	if err != nil {
-		return "", format.WithSQL(x.timeoutHint(err), in.SQL)
+		return "", format.WithSQL(timeoutHint(err), in.SQL)
 	}
-	return render(res, x.cfg, maxRows, maxCell)
+	return render(res, x.cfg, lim)
 }
 
 // timeoutHint adds the limit and what to do to a statement timeout, which says neither. It sets the Postgres
-// HINT line, which format.Error already renders. 57014 is also a cancel by a DBA or a standby conflict, so the
-// message must say statement timeout too. It returns a copy: the PgError belongs to the chain pgx built. The limit
-// is the one the transaction ran under, which a lower setting of the role or the database makes smaller than the
-// flag.
-func (x *executor) timeoutHint(err error) error {
-	var pe *pgconn.PgError
-	var te *db.TimeoutError
-	if errors.As(err, &pe) && pe.Code == "57014" && strings.Contains(pe.Message, "statement timeout") && pe.Hint == "" && errors.As(err, &te) {
+// HINT line, which format.Error already renders. A db.TimeoutError is also a cancel by a DBA or a standby conflict,
+// so the message must say statement timeout too. It returns a copy: the PgError belongs to the chain pgx built. The
+// limit is the one the transaction ran under, which a lower setting of the role or the database makes smaller than
+// the flag.
+func timeoutHint(err error) error {
+	te, canceled := errors.AsType[*db.TimeoutError](err)
+	if pe, ok := errors.AsType[*pgconn.PgError](err); ok && canceled && strings.Contains(pe.Message, "statement timeout") && pe.Hint == "" {
 		c := *pe
 		c.Hint = fmt.Sprintf("the statement timeout is %s; bound the query with a WHERE on an indexed column or a LIMIT, or look at its plan first; a cold cache can cause this, so a retry may succeed", te.Limit)
 		return &c
@@ -132,16 +119,15 @@ func unrestrictedHint(sql string, err error) error {
 	return fmt.Errorf("%w; start the server with --access-mode=unrestricted to run it", err)
 }
 
-// execute validates sql for the access mode, then runs it in the matching transaction runner.
+// execute validates sql for the access mode, then runs it in the matching transaction.
 func (x *executor) execute(ctx context.Context, sql string, lim limits) (result, error) {
 	if x.cfg.AccessMode == config.Restricted {
 		st, err := safesql.Check(sql, x.policy)
 		if err != nil {
 			return result{}, unrestrictedHint(sql, err)
 		}
-		run := withGate(x.run.ReadOnly, st.Unresolved, st.Executes())
 		// Read only and always rolled back: bounding the work the server does is the point.
-		return runStatement(ctx, run, sql, st.Kind == safesql.Select, false /* drain */, lim, x.run.VectorTypes)
+		return x.runStatement(ctx, x.db.ReadOnly, sql, st, false /* drain */, lim)
 	}
 	count, kind, err := safesql.Classify(sql)
 	switch {
@@ -161,6 +147,5 @@ func (x *executor) execute(ctx context.Context, sql string, lim limits) (result,
 	// to find, so such a statement is not drained; upgrade by resolving views, policies, operators, casts and
 	// names written as fields (alias.f calls f(alias)) in the catalog, the way the restricted-mode gate does
 	// for fields.
-	cursor := kind == safesql.Select
-	return runStatement(ctx, x.run.ReadWrite, sql, cursor, cursor && safesql.HasFuncCall(sql), lim, x.run.VectorTypes)
+	return x.runStatement(ctx, x.db.ReadWrite, sql, safesql.Statement{Kind: kind}, kind == safesql.Select && safesql.HasFuncCall(sql), lim)
 }
