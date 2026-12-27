@@ -14,7 +14,7 @@ const queryCap = 500
 func renderTopQueries(res topQueries, cfg *config.Config) (string, error) {
 	caps := make([]int, len(res.Columns))
 	caps[len(caps)-1] = queryCap // the query text is the last column
-	// Names go through CSVLine so that a newline in one cannot forge a line of the prefix.
+	// Names go through Field so that a newline in one cannot forge a line of the prefix.
 	prefix := "-- by " + res.SortBy + ", database " + format.Field(res.Database) + ", statistics since " + res.Since
 	hidden := 0
 	for _, r := range res.Rows {
