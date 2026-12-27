@@ -82,11 +82,7 @@ func (x *executor) handle(ctx context.Context, in args) (string, error) {
 	if err != nil {
 		return "", format.WithSQL(timeoutHint(err), in.SQL)
 	}
-	if len(res.Columns) == 0 {
-		return format.RenderTag(res.Tag, res.Elapsed), nil
-	}
-	res.Limit, res.CellLimit = lim.rows, x.cfg.MaxCellLimit
-	return format.Render(res.Table, lim.bytes, lim.cell, res.Elapsed)
+	return render(res, x.cfg, lim)
 }
 
 // timeoutHint adds the limit and what to do to a statement timeout, which says neither. It sets the Postgres
