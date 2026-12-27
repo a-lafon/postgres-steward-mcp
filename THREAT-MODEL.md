@@ -22,7 +22,7 @@ It writes a bad query, repeats it in a loop, or runs a `DROP` that it believes u
 
 **What remains possible:** heavy but legal queries, up to 5 at a time, as often as the agent asks. Nothing limits the number of calls.
 
-**Evidence:** [143 attack statements](testdata/safesql/attacks.sql), each refused with no side effect, on PostgreSQL 14 to 18.
+**Evidence:** [155 attack statements](testdata/safesql/attacks.sql), each refused with no side effect, on PostgreSQL 14 to 19.
 
 ## 2. The agent is manipulated
 
@@ -54,7 +54,7 @@ An agent that has a shell can read the connection URI and run `psql`. The checks
 
 One role per person limits the password case to that person, and names them in the log.
 
-**Evidence:** [TestRoleWithoutTheServer](cmd/postgres-steward-mcp/role_integration_test.go) plays both columns with the role that the script creates, on PostgreSQL 14 to 18. The query texts are in the 61 attempts of part 2.
+**Evidence:** [TestRoleWithoutTheServer](cmd/postgres-steward-mcp/role_integration_test.go) plays both columns with the role that the script creates, on PostgreSQL 14 to 19. The query texts are in the 61 attempts of part 2.
 
 ## Outside this model
 

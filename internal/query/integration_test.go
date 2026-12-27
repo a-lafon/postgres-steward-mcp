@@ -207,16 +207,27 @@ func TestStatementTimeout(t *testing.T) {
 // The parser reads UTF-8 and standard strings. In a database set otherwise, the server must not run a call that the
 // parser took for the end of a string.
 func TestDatabaseSettingsHideNoCall(t *testing.T) {
-	for _, tt := range []struct{ setting, sql, want string }{
-		// Without standard strings, \' is an escaped quote.
-		{"standard_conforming_strings = off", `SELECT '\' , ', pg_advisory_lock(4242) --'`,
+	admin := testpg.Conn(t, testpg.Admin(t))
+	version := testpg.Get[int](t, admin, "SELECT current_setting('server_version_num')::int")
+	for _, tt := range []struct {
+		setting   string
+		refused   bool // by PostgreSQL itself
+		sql, want string
+	}{
+		// Without standard strings, \' is an escaped quote. PostgreSQL 19 refuses to turn them off.
+		{"standard_conforming_strings = off", version >= 190000, `SELECT '\' , ', pg_advisory_lock(4242) --'`,
 			"?column?,?column?\n\\,\", pg_advisory_lock(4242) --\"\n-- 1 row, <ms>\n"},
 		// In SJIS, the last byte of Á and the \ after it are one character, so the quote that follows is not escaped.
-		{"client_encoding = 'SJIS'", `SELECT E'Á\' AS a, pg_advisory_lock(4242) AS b --'`,
+		{"client_encoding = 'SJIS'", false, `SELECT E'Á\' AS a, pg_advisory_lock(4242) AS b --'`,
 			"?column?\n\"Á' AS a, pg_advisory_lock(4242) AS b --\"\n-- 1 row, <ms>\n"},
 	} {
 		name := testpg.TempDB(t)
-		testpg.Exec(t, testpg.Conn(t, testpg.Admin(t)), "ALTER DATABASE "+name+" SET "+tt.setting)
+		_, err := admin.Exec(context.Background(), "ALTER DATABASE "+name+" SET "+tt.setting)
+		if tt.refused {
+			test.Err(t, err, "(SQLSTATE 0A000)")
+		} else {
+			test.NoErr(t, err)
+		}
 		check(t, testmcp.New(t, Register, testpg.DSN(testpg.RO(t), name)), tt.sql, tt.want)
 	}
 }
