@@ -84,6 +84,7 @@ func (a *advisor) run(ctx context.Context, queries []string, in workloadArgs) (s
 	if err != nil {
 		return "", err
 	}
+	// A workload whose every text is hidden is not empty: it goes on to say that no query could be analyzed.
 	if len(res.All) == 0 && res.Hidden == 0 {
 		return fmt.Sprintf("No query in pg_stat_statements for this database has calls >= %d and mean time >= %v ms.", minCalls, minMeanMs), nil
 	}

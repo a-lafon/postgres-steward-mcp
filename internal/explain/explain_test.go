@@ -34,6 +34,7 @@ func TestRefusals(t *testing.T) {
 		{"restricted", `{"sql":"SELEC",` + index + `}`, accepted},
 		{"restricted", `{"sql":"SELEC 1"}`, "ERROR: syntax error: "},
 		{"unrestricted", `{"sql":"SELECT 1; SELECT 2"}`, "ERROR: explain_query takes exactly one statement"},
+		{"restricted", `{"sql":"EXPLAIN SELECT 1"}`, "ERROR: pass the query without EXPLAIN; use the analyze and verbose parameters instead"},
 		{"unrestricted", `{"sql":"EXPLAIN SELECT 1"}`, "ERROR: pass the query without EXPLAIN; use the analyze and verbose parameters instead"},
 		{"unrestricted", `{"sql":"UPDATE orders SET status = 'x'","analyze":true}`,
 			"ERROR: analyze is only allowed on SELECT, VALUES, TABLE or WITH … SELECT queries"},
@@ -67,7 +68,9 @@ func TestValidateUnrestrictedHint(t *testing.T) {
 		`{"sql":"SELECT pg_read_file('/etc/passwd')"}`:                         false,
 		`{"sql":"SELECT query FROM pg_stat_activity"}`:                         false,
 	} {
-		test.Equal(t, strings.HasSuffix(c.Fails(t, "explain_query", args), hint), want, args)
+		got := c.Fails(t, "explain_query", args)
+		test.Equal(t, strings.HasSuffix(got, hint), want, args)
+		test.Contains(t, got, "ERROR: restricted mode: ") // refused, not sent to the database
 	}
 }
 
@@ -117,6 +120,12 @@ func TestAnalyzedNodes(t *testing.T) {
 	inner := ran(hypo.Node{NodeType: "Index Scan", PlanRows: 3}, 3, 10, 2)
 	test.Equal(t, report(ran(hypo.Node{NodeType: "Nested Loop", PlanRows: 30, Plans: []*hypo.Node{inner}}, 30, 1, 30), true),
 		"-> Index Scan: 66.7% of time, rows 3 (actual 30)\n-> Nested Loop: 33.3% of time, rows 30 (actual 30)")
+}
+
+func TestUsedIndexes(t *testing.T) {
+	before := &hypo.Plan{Root: &hypo.Node{TotalCost: 5512.34}}
+	after := &hypo.Plan{Indexes: []string{"<1>a", "<2>b", "<3>c"}, Root: &hypo.Node{TotalCost: 82.1, Plans: []*hypo.Node{{Index: "<3>c"}, {Index: "<1>a"}}}}
+	test.Equal(t, hypoLines(before, after), []string{"With hypothetical indexes: total cost 5512.34 -> 82.10 (-98.5%)", "Hypothetical indexes used: <1>a, <3>c"})
 }
 
 // The line "-- plan, <duration>" is added after the cut: 40 bytes of the limit are left for it.

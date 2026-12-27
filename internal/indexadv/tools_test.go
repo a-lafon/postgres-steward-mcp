@@ -41,5 +41,9 @@ func TestArguments(t *testing.T) {
 			}
 		}
 	}
+	budget, err := workloadArgs{}.maxBytes()
+	test.NoErr(t, err)
+	test.Equal(t, budget, 10000<<20)
+	test.Contains(t, sizeProperty, `"default":10000,`)
 	test.Equal(t, c.Fails(t, "analyze_workload_indexes", `{"queries":["SELECT 1"]}`), `ERROR: invalid arguments: unknown field "queries"`)
 }

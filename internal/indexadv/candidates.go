@@ -232,10 +232,7 @@ func candidates(tables []*table, existing map[int64][][]string) []*candidate {
 			if slices.ContainsFunc(existing[t.OID], func(cols []string) bool { return slices.Equal(cols, set) }) {
 				continue
 			}
-			together := slices.ContainsFunc(t.cols[set[0]].queries, func(n int) bool {
-				return !slices.ContainsFunc(set, func(name string) bool { return !slices.Contains(t.cols[name].queries, n) })
-			})
-			out = append(out, &candidate{Table: t, Cols: set, key: t.Quoted + "(" + strings.Join(set, ",") + ")", together: together})
+			out = append(out, &candidate{Table: t, Cols: set, key: t.Quoted + "(" + strings.Join(set, ",") + ")", together: sharedQuery(t.cols, set)})
 		}
 	}
 	slices.SortFunc(out, func(a, b *candidate) int {
@@ -247,4 +244,14 @@ func candidates(tables []*table, existing map[int64][][]string) []*candidate {
 		)
 	})
 	return out
+}
+
+// sharedQuery reports whether one query uses all the named columns.
+func sharedQuery(cols map[string]*column, names []string) bool {
+	for _, n := range cols[names[0]].queries {
+		if !slices.ContainsFunc(names, func(name string) bool { return !slices.Contains(cols[name].queries, n) }) {
+			return true
+		}
+	}
+	return false
 }

@@ -123,29 +123,30 @@ func TestRequirements(t *testing.T) {
 	name := testpg.TempDB(t)
 	admin := testpg.Conn(t, testpg.DSN(testpg.Admin(t), name))
 	testpg.Exec(t, admin,
-		`CREATE TABLE "Tiny" (id int, "K" int) WITH (autovacuum_enabled = false)`,
-		`INSERT INTO "Tiny" SELECT i, i FROM generate_series(1, 2000) i`,
+		`CREATE SCHEMA "S"`, `GRANT USAGE ON SCHEMA "S" TO pgdba_ro`,
+		`CREATE TABLE "S"."Tiny" (id int, "K" int) WITH (autovacuum_enabled = false)`,
+		`INSERT INTO "S"."Tiny" SELECT i, i FROM generate_series(1, 2000) i`,
 		"CREATE TABLE p (id int, k int, pad text) PARTITION BY RANGE (id)",
 		"CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (1) TO (100001) WITH (autovacuum_enabled = false)",
 		"CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (100001) TO (200001) WITH (autovacuum_enabled = false)",
 		"INSERT INTO p SELECT i, i % 50000, repeat('x', 50) FROM generate_series(1, 200000) i",
-		"GRANT SELECT ON ALL TABLES IN SCHEMA public TO pgdba_ro")
+		`GRANT SELECT ON ALL TABLES IN SCHEMA public, "S" TO pgdba_ro`)
 	const queries, workload = "analyze_query_indexes", "analyze_workload_indexes"
 	noHypopg := fmt.Sprintf("ERROR: index analysis needs the hypopg extension: run CREATE EXTENSION hypopg (the server needs the postgresql-%d-hypopg package)",
 		testpg.Get[int](t, admin, "SELECT current_setting('server_version_num')::int / 10000"))
 	for _, step := range []struct{ repair, tool, want string }{
 		{"SELECT", queries, noHypopg},
 		{"SELECT", workload, noHypopg},
-		{"CREATE SCHEMA ext; CREATE EXTENSION hypopg SCHEMA ext", queries, "ERROR: tables never analyzed: public.Tiny, public.p; run ANALYZE on them first"},
+		{"CREATE SCHEMA ext; CREATE EXTENSION hypopg SCHEMA ext", queries, "ERROR: tables never analyzed: S.Tiny, public.p; run ANALYZE on them first"},
 		// Autovacuum analyzes the partitions of a table, never the table itself: a single one is enough. As hypopg is
 		// out of the search_path, its reset fails and aborts the transaction: not a candidate that brings nothing.
-		{`ANALYZE p2; ANALYZE "Tiny"`, queries, "ERROR: function hypopg_reset() does not exist (SQLSTATE 42883)"},
+		{`ANALYZE p2; ANALYZE "S"."Tiny"`, queries, "ERROR: function hypopg_reset() does not exist (SQLSTATE 42883)"},
 		// The second index halves the cost of its query, but lowers the one of the workload by less than 1%.
 		{"ALTER EXTENSION hypopg SET SCHEMA public", queries, `Workload cost <n> → <n> (-<n>%), 1 index, +<size>, <ms>
 #,cost_change,size,ddl
 1,-<n>%,<size>,CREATE INDEX ON public.p (k);
 Per query: Q1 -<n>%, Q2 0.0% (unchanged)
-Not recommended, small workload share: CREATE INDEX ON public."Tiny" ("K"); Q2 -<n>%, workload -0.<n>%, <size>
+Not recommended, small workload share: CREATE INDEX ON "S"."Tiny" ("K"); Q2 -<n>%, workload -0.<n>%, <size>
 `},
 		{"SELECT", workload, "ERROR: pg_stat_statements is not installed in this database: run CREATE EXTENSION pg_stat_statements; " +
 			"it also requires shared_preload_libraries = 'pg_stat_statements'"},
@@ -157,7 +158,7 @@ Not recommended, small workload share: CREATE INDEX ON public."Tiny" ("K"); Q2 -
 		testpg.Exec(t, admin, step.repair)
 		args := `{}`
 		if step.tool == queries {
-			args = `{"queries":["SELECT * FROM p WHERE k = 7","SELECT * FROM \"Tiny\" WHERE \"K\" = 7"]}`
+			args = `{"queries":["SELECT * FROM p WHERE k = 7","SELECT * FROM \"S\".\"Tiny\" WHERE \"K\" = 7"]}`
 		}
 		got, isErr := testmcp.New(t, Register, testpg.DSN(testpg.RO(t), name)).Call(t, step.tool, args)
 		if isErr {
