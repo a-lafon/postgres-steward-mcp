@@ -387,7 +387,7 @@ PostgreSQL 14 or later is needed. On an older server, the tools, `setup` and `--
 
 ## How it compares with other Postgres MCP servers
 
-Features only, no measurements, read from each project's code or documentation at its latest release on 2026-12-11. "None found" means that a search of the code and the documentation found nothing, not that the feature is proven absent.
+Features only, no measurements, read from each project's code or documentation at its latest release on 2026-12-27. "None found" means that a search of the code and the documentation found nothing, not that the feature is proven absent.
 
 Postgres Steward is the choice for a team without a DBA that lets an AI agent work on one production PostgreSQL database: the DBA tools (plans, hypothetical indexes, slow queries, locks, health), a role that is granted no write privilege and only the tables you open, and a name on every session.
 
@@ -395,8 +395,8 @@ Choose pgEdge Postgres MCP for user accounts and tokens held by the server over 
 
 | | Postgres Steward | [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) | [pgEdge Postgres MCP](https://github.com/pgEdge/pgedge-postgres-mcp) | [DBHub](https://github.com/bytebase/dbhub) | [MCP Toolbox](https://github.com/googleapis/mcp-toolbox) (`--prebuilt postgres`) |
 |---|---|---|---|---|---|
-| Version | 1.0.0 | 0.3.0 | 1.2.0 | 2.2.0 | 1.20.0 |
-| Status | maintained | last release 0.3.0, May 2025; commits on `main` in November 2026 | maintained | maintained | maintained |
+| Version | 1.1.0 | 0.4.0 | 1.2.0 | 2.8.0 | 1.21.0 |
+| Status | maintained | maintained | maintained | maintained | maintained |
 | License | MIT | MIT | PostgreSQL | MIT | Apache-2.0 |
 | Databases | PostgreSQL | PostgreSQL | PostgreSQL | PostgreSQL, MySQL, SQL Server, SQLite and others | PostgreSQL, MySQL, Spanner and others |
 | **On production** | | | | | |
@@ -406,7 +406,7 @@ Choose pgEdge Postgres MCP for user accounts and tokens held by the server over 
 | Checks what its own role may do | yes, at startup | none found | none found | none found | none found |
 | Result size cap | rows, bytes and cell length, by default | none | 100 rows by default, 1000 at most | optional `max_rows` | none |
 | **Who did what** | | | | | |
-| Tells people apart | a name per person in `application_name`, or one PostgreSQL role per person | no, one shared URI | user accounts and tokens in the server (HTTP), over one shared database connection | no, one shared token (HTTP) | optional SQL comment with a user id the client supplies |
+| Tells people apart | a name per person in `application_name`, or one PostgreSQL role per person | no, one shared URI | user accounts and tokens in the server (HTTP), over one shared database connection | a token and its tools per person (HTTP), over one shared database login; the name is in a comment on each statement | optional SQL comment with a user id the client supplies |
 | Literals erased from the query texts its tools show | yes | none found | no such tool | no such tool | no |
 | **DBA tools** | | | | | |
 | EXPLAIN with hypothetical indexes | yes | yes | none found | no | no |
@@ -863,7 +863,7 @@ On Linux, replace `host.docker.internal` by the address of the host on the bridg
 
 ## Coming from crystaldba/postgres-mcp 0.3.0
 
-The nine tools of [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) 0.3.0 keep their names and parameters, and `analyze_locks` is a tenth. Switching is one line of client configuration. [MIGRATION.md](MIGRATION.md) lists every difference you can observe.
+The nine tools of [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp), the same in 0.3.0 and 0.4.0, keep their names and parameters, and `analyze_locks` is a tenth. Switching is one line of client configuration. [MIGRATION.md](MIGRATION.md) lists every difference you can observe.
 
 ## Coming from postgres-dba-mcp 0.4.x
 
