@@ -29,12 +29,13 @@ func scriptFor(t *testing.T, stdin string, args ...string) string {
 	return r.out
 }
 
-// The lines that name the role are all it is given: no password, no table, no right to write. USAGE goes only to the
-// schemas of the extensions.
+// The lines that name the role, give a right or change data, in one transaction: no password, no table, no right to
+// write, nothing for PUBLIC. USAGE goes only to the schemas of the extensions.
 func TestObserverScript(t *testing.T) {
 	out := scriptFor(t, "")
-	lines := regexp.MustCompile("(?m)^.*steward_observer.*$").FindAllString(out, -1)
-	test.Equal(t, strings.Join(lines, "\n"), `-- No password here: set it afterwards with \password steward_observer in psql, which keeps it out of the logs.
+	lines := regexp.MustCompile("(?m)^(BEGIN;|COMMIT;|.*(steward_observer|GRANT|PASSWORD|INSERT|UPDATE|DELETE|TRUNCATE).*)$").FindAllString(out, -1)
+	test.Equal(t, strings.Join(lines, "\n"), `BEGIN;
+-- No password here: set it afterwards with \password steward_observer in psql, which keeps it out of the logs.
   IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'steward_observer') THEN
     RAISE NOTICE 'role steward_observer already exists: its attributes and settings are left untouched and it keeps the rights it has; only the grants of this script are applied';
   CREATE ROLE steward_observer LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
@@ -47,9 +48,10 @@ DO $$ BEGIN EXECUTE format('GRANT CONNECT ON DATABASE %I TO steward_observer', c
       EXECUTE format('GRANT USAGE ON SCHEMA %I TO steward_observer', s);
       EXECUTE format('GRANT SELECT ON SEQUENCE %s TO steward_observer', s);
       EXECUTE format('ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON SEQUENCES TO steward_observer', s);
--- ALTER DEFAULT PRIVILEGES FOR ROLE <owner> GRANT SELECT ON SEQUENCES TO steward_observer;`)
+-- ALTER DEFAULT PRIVILEGES FOR ROLE <owner> GRANT SELECT ON SEQUENCES TO steward_observer;
+COMMIT;`)
 	const refused = "EXCEPTION WHEN insufficient_privilege THEN\n"
-	test.Contains(t, out, "\nBEGIN;\n", "\nCOMMIT;\n", "are applied';\n    RETURN;\n  END IF;\n", "NOBYPASSRLS\n    CONNECTION LIMIT 5;\n",
+	test.Contains(t, out, "are applied';\n    RETURN;\n  END IF;\n", "NOBYPASSRLS\n    CONNECTION LIMIT 5;\n",
 		"\n  BEGIN\n    ALTER ROLE steward_observer SET log_statement = 'all';\n  "+refused+"    RAISE WARNING 'log_statement not set: %;",
 		"\n  BEGIN\n    ALTER ROLE steward_observer SET temp_file_limit = '1GB';\n  "+refused+"    RAISE WARNING 'temp_file_limit not set: %;",
 		"stats TO steward_observer;\n"+refused+"  RAISE WARNING 'pg_read_all_stats not granted: %;", "WHERE e.extname IN ('pg_stat_statements', 'hypopg') LOOP",

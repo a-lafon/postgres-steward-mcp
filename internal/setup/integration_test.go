@@ -180,7 +180,7 @@ func TestRequest(t *testing.T) {
 	u.User = url.User(name)
 	exe, err := os.Executable()
 	test.NoErr(t, err)
-	home := newHome(t, "")
+	home := newHome(t, "", "claude", "codex")
 	request := func(host string) result {
 		t.Setenv("PGPASSWORD", "pgdba") // the generated password wins over it
 		return run(t, "", "--request", strings.Replace(u.String(), u.Host, host, 1), "--print", "--yes")
@@ -219,7 +219,7 @@ The DBA pastes it into: postgres-steward-mcp role --from - | psql -v ON_ERROR_ST
 
 	var script bytes.Buffer
 	test.Equal(t, role.Run([]string{"--from", "-"}, strings.NewReader(name+" "+verifier+"\n"), &script, io.Discard), 0)
-	testpg.Exec(t, testpg.Conn(t, testpg.As(uri, "postgres")), script.String())
+	testpg.Exec(t, testpg.Conn(t, testpg.DSN(testpg.Admin(t), u.Path[1:])), script.String())
 	test.Equal(t, testpg.Get[string](t, admin, "SELECT rolpassword FROM pg_authid WHERE rolname = $1", name), verifier)
 	again := request(u.Host)
 	test.Match(t, again.out, `\A✓ Role steward_request already works with this password: nothing to send to the DBA\n✓ Connected to PostgreSQL `)
@@ -232,8 +232,10 @@ The DBA pastes it into: postgres-steward-mcp role --from - | psql -v ON_ERROR_ST
 	otherVerifier, err := scramVerifier(other)
 	test.NoErr(t, err)
 	testpg.Exec(t, admin, "ALTER ROLE "+name+" PASSWORD '"+otherVerifier+"'")
-	for password, refused := range map[string]bool{other: false, password: true, otherVerifier: true} {
-		_, err := check(context.Background(), withPassword(u, password))
-		test.Equal(t, testpg.SQLState(err) == "28P01", refused, err)
+	_, err = check(context.Background(), withPassword(u, other))
+	test.NoErr(t, err)
+	for _, wrong := range []string{password, otherVerifier} {
+		_, err := check(context.Background(), withPassword(u, wrong))
+		test.Equal(t, testpg.SQLState(err), "28P01")
 	}
 }

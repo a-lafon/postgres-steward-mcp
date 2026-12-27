@@ -44,14 +44,16 @@ func run(_ *testing.T, input string, args ...string) result {
 // to the file log of the home, then runs body.
 func newHome(t *testing.T, body string, clients ...string) string {
 	t.Helper()
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && len(clients) > 0 {
 		t.Skip("shell scripts stand in for the clients")
 	}
 	home, bin := t.TempDir(), t.TempDir()
 	t.Chdir(t.TempDir())
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // the same on Windows
 	t.Setenv("PATH", bin)
-	for _, v := range []string{"PGPASSFILE", "PGPASSWORD", "PGAPPNAME", "PGDATABASE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "GEMINI_CLI_HOME"} {
+	for _, v := range []string{"APPDATA", "PGPASSFILE", "PGPASSWORD", "PGAPPNAME", "PGDATABASE",
+		"CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "GEMINI_CLI_HOME"} {
 		t.Setenv(v, "")
 	}
 	for _, c := range clients {
@@ -220,12 +222,15 @@ func TestRequestPassword(t *testing.T) {
 		t.Error("the same password twice")
 	}
 	write(t, home+"/.pgpass", "*:*:*:alice:wildcard\n# db.example.com:5432:app:alice:comment\ndb.example.com:5432:app:bob:other\r\n"+
-		"db.example.com:5432:app:alice:s\\:ored\r\ndb.example.com:5432:app:alice:second\nlocalhost:5432:app:alice:socket\n")
+		"db.example.com:5432:app:alice:s\\:ored\r\ndb.example.com:5432:app:alice:second\nlocalhost:5432:app:alice:socket\n"+
+		"db.example.com:5432:app:carol:a\\\\b\ndb.example.com:5432::dan:nodb\n")
 	for uri, want := range map[string]string{
 		alice:                                    "s:ored",
 		"postgres://alice@db.example.com/app":    "s:ored", // the default port
 		"postgres://alice@/app?host=/tmp":        "socket",
 		"postgres://bob@db.example.com:5432/app": "other",
+		"postgres://carol@db.example.com/app":    `a\b`,
+		"postgres://dan@db.example.com":          "nodb",
 	} {
 		test.Equal(t, password(uri), want, uri)
 	}
@@ -256,8 +261,9 @@ func TestPrintEntry(t *testing.T) {
 	const plain = "! the password is in plain text in this entry\n"
 	for version, ref := range map[string]string{"0.5.0": "v0.5.0", "v0.5.0": "v0.5.0", "dev": "main", "v0.5.1-0.20261201-abcdef": "main"} {
 		var out bytes.Buffer
-		(&session{version: version, out: &out}).printEntry(nil, []string{"/bin/pg"}, true, true)
-		test.Contains(t, out.String(), "\n}\n"+plain+"✓ Skills: copy each directory of https://github.com/a-lafon/postgres-steward-mcp/tree/"+ref+"/skills into ")
+		(&session{opts: options{name: "prod"}, version: version, out: &out}).printEntry(nil, []string{"/bin/pg"}, true, true)
+		test.Contains(t, out.String(), `"prod": {`,
+			"\n}\n"+plain+"✓ Skills: copy each directory of https://github.com/a-lafon/postgres-steward-mcp/tree/"+ref+"/skills into ")
 	}
 	var out bytes.Buffer
 	(&session{out: &out}).printEntry(nil, []string{"/bin/pg"}, false, false)
@@ -319,9 +325,11 @@ func TestRegisterReplacesAnEntry(t *testing.T) {
 	const old = `{"type":"local","command":"/old","args":["-o"],"env":{"DATABASE_URI":"postgres://u@h/old"},"tools":["*"]}`
 	for _, c := range []struct{ name, label, homeEnv, dir, config, remove, add, addOld string }{
 		{"copilot", "Copilot CLI", "COPILOT_HOME", ".copilot", "mcp-config.json", "copilot mcp remove pg\n",
-			"copilot mcp add pg --env DATABASE_URI=postgres://u@h/d?a=1&b=2 -- /new -x\n", "copilot mcp add pg --env DATABASE_URI=postgres://u@h/old -- /old -o\n"},
+			"copilot mcp add pg --env DATABASE_URI=postgres://u@h/d?a=1&b=2 --env PGPASSFILE=/p -- /new -x\n",
+			"copilot mcp add pg --env DATABASE_URI=postgres://u@h/old -- /old -o\n"},
 		{"claude", "Claude Code", "CLAUDE_CONFIG_DIR", "", ".claude.json", "claude mcp remove -s user pg\n",
-			`claude mcp add-json -s user pg {"args":["-x"],"command":"/new","env":{"DATABASE_URI":"postgres://u@h/d?a=1\u0026b=2"},"type":"stdio"}` + "\n", "claude mcp add-json -s user pg " + old + "\n"},
+			`claude mcp add-json -s user pg {"args":["-x"],"command":"/new","env":{"DATABASE_URI":"postgres://u@h/d?a=1\u0026b=2","PGPASSFILE":"/p"},"type":"stdio"}` + "\n",
+			"claude mcp add-json -s user pg " + old + "\n"},
 	} {
 		had, added := `{"pg":`+old+`}`, "✓ "+c.label+": server \"pg\" registered (/new -x)\n"
 		failed := func(command string) string {
@@ -340,7 +348,8 @@ func TestRegisterReplacesAnEntry(t *testing.T) {
 				t.Chdir(home)
 				t.Setenv(c.homeEnv, moved)
 				write(t, filepath.Join(cmp.Or(moved, c.dir), c.config), `{"mcpServers":`+tt.servers+`}`)
-				test.Equal(t, register(t, c.name, map[string]string{"DATABASE_URI": "postgres://u@h/d?a=1&b=2"}), tt.want, c.name, tt.refuse, moved)
+				env := map[string]string{"DATABASE_URI": "postgres://u@h/d?a=1&b=2", "PGPASSFILE": "/p"}
+				test.Equal(t, register(t, c.name, env), tt.want, c.name, tt.refuse, moved)
 				test.Equal(t, tree(t, home)["log"], tt.log, c.name, tt.refuse, moved)
 			}
 		}
@@ -371,13 +380,15 @@ func TestInstallSkills(t *testing.T) {
 		write(t, filepath.Join(dir, path), text)
 	}
 	write(t, filepath.Join(outside, marker), "linked 0.4.0\n")
-	test.NoErr(t, os.Symlink(outside, filepath.Join(dir, "linked")))
+	if runtime.GOOS != "windows" { // where a link needs privileges
+		test.NoErr(t, os.Symlink(outside, filepath.Join(dir, "linked")))
+	}
 	maps.Copy(files, shipped(t, "", "pg-migration-review", "pg-slow-query"))
 	install := func(want string) {
 		t.Helper()
 		var out bytes.Buffer
 		test.NoErr(t, (&session{version: "1.2.3", out: &out, getenv: os.Getenv}).installSkills(findClient("codex")))
-		test.Equal(t, out.String(), want)
+		test.Equal(t, out.String(), filepath.FromSlash(want))
 		test.Equal(t, tree(t, dir), files)
 	}
 	const (
