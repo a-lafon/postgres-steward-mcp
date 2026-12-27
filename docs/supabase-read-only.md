@@ -55,7 +55,11 @@ psql "$SUPABASE" -c '\password steward_observer'
 - `hypopg` tests an index without creating it.
 - `pg_monitor` shows the role the texts of the slow queries, and the settings of the server. It opens no table.
 - 15 connections are enough for three sessions of your agent at once. The script of step 1 allows five, and the pooler keeps each one for about two minutes after its last use.
-- **Do not skip the policy.** When row-level security is on for a table and no policy lets the role in, PostgreSQL gives no error: the table looks empty. `SELECT count(*) FROM orders` answers 0, and the index advice finds nothing to add. Create a policy for each table you open. It can also hide rows, with `USING (created_at > now() - interval '1 month')` for example.
+- **Do not skip the policy**, and create one for each table you open. A policy can also hide rows, with `USING (created_at > now() - interval '1 month')` for example.
+
+When row-level security is on for a table and no policy lets the role in, PostgreSQL gives no error: the table looks empty, and the agent believes it. We opened such a table to the role without a policy, then asked Claude Code three times whether a customer who is in it exists. It said no three times. Its first answer:
+
+> No, there is no customer with the e-mail address c42@example.com: I found no match in `public.customers`, ignoring case and surrounding spaces.
 
 No `psql`? Paste both files in the SQL Editor of the dashboard, then run `ALTER ROLE steward_observer PASSWORD '…'` there, with a long random password. Do not save that last query.
 
