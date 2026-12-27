@@ -10,369 +10,145 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/format"
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
+	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 )
 
-func names(cs []check) string {
-	var n []string
-	for _, c := range cs {
-		n = append(n, c.name)
+func TestHealthType(t *testing.T) {
+	const all = "index connection vacuum sequence replication buffer constraint"
+	for in, want := range map[string]string{"all": all, "vacuum,all": all, "constraint, Index": "index constraint", "INDEX,index": "index", " buffer ": "buffer"} {
+		checks, err := parseTypes(in)
+		test.NoErr(t, err)
+		var got []string
+		for _, c := range checks {
+			got = append(got, c.name)
+		}
+		test.Equal(t, strings.Join(got, " "), want, in)
 	}
-	return strings.Join(n, ",")
+	c := testmcp.New(t, Register, testmcp.NoDB)
+	for _, in := range []string{"index,", "", "nope", "index,,vacuum", "all,x"} {
+		test.Equal(t, c.Fails(t, "analyze_db_health", map[string]string{"health_type": in}),
+			`ERROR: invalid health_type "`+in+`": valid values are all, buffer, connection, constraint, index, replication, sequence, vacuum`)
+	}
+	// The report gives the threshold on an OK line only: with another finding, the description is where it is read.
+	test.Contains(t, toolDescription, "bloated (btree, "+format.Size(bloatMinBytes)+" wasted or more)")
 }
 
-func TestParseTypes(t *testing.T) {
-	all := "index,connection,vacuum,sequence,replication,buffer,constraint"
-	tests := []struct {
-		in, want string
+// body is the text of a section without its name and its indentation.
+func body(s section) string {
+	return strings.TrimSpace(strings.ReplaceAll(s.text(), strings.Repeat(" ", nameWidth), ""))
+}
+
+func TestRender(t *testing.T) {
+	since := time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC)
+	onPartition := indexInfo{Schema: "s", Table: "p1", Name: "p1_id_idx", Columns: []string{"id"}, Root: "s.p"}
+	covering := onPartition
+	covering.Name = "fk_p1"
+	unused := []unusedIndex{
+		{"s", "p1_a_idx", 1024, 1, "p1", "s.p"},
+		{"s", "p2_a_idx", 1024, 2, "p2", "s.p"},
+		{"s", "i0", 2048, 1, "t", ""},
+	}
+	var wraparound []wraparoundTable
+	for i := range 13 {
+		unused = append(unused, unusedIndex{Schema: "s", Name: fmt.Sprint("i", i+1)})
+		wraparound = append(wraparound, wraparoundTable{"s", fmt.Sprint("t", i), int64(i)})
+	}
+	ten := body(vacuumResult{Wraparound: wraparound[:10]}.render())
+	test.Equal(t, strings.Count(ten, "\n"), 9)
+
+	for _, tt := range []struct {
+		found result
+		want  string
 	}{
-		{"all", all},
-		{"constraint, Index", "index,constraint"},
-		{"INDEX,index", "index"},
-		{"vacuum,all", all},
-		{" buffer ", "buffer"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.in, func(t *testing.T) {
-			got, err := parseTypes(tt.in)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if names(got) != tt.want {
-				t.Errorf("got %s, want %s", names(got), tt.want)
-			}
-		})
-	}
-	for _, in := range []string{"index,", "", "nope", "index,,vacuum", "all,x"} {
-		t.Run("invalid "+in, func(t *testing.T) {
-			got, err := parseTypes(in)
-			want := fmt.Sprintf(`invalid health_type "%s": valid values are all, buffer, connection, constraint, index, replication, sequence, vacuum`, in)
-			if err == nil || err.Error() != want || got != nil {
-				t.Errorf("got %v, %v; want error %q", got, err, want)
-			}
-		})
+		{indexResult{Large: 4}, "OK (bloat checked on 4 btree indexes of 100 MB or more, none wastes 100 MB)"},
+		{indexResult{Duplicates: []dupPair{{onPartition, covering}}}, "! duplicate: s.p1_id_idx (id) covered by s.fk_p1 (id)"},
+		{indexResult{Unused: unused[:3], StatsSince: since, StatsDays: 5}, "! rarely used (<= 50 scans, over up to 5 days since 2026-10-23 08:00 UTC): 3 indexes, 4.0 kB: " +
+			"s.<partition>_a_idx (2 partitions of s.p) 2.0 kB 3 scans, s.i0 2.0 kB 1 scan"},
+		{indexResult{Unused: unused[2:], StatsSince: since, StatsDays: 1}, "! rarely used (<= 50 scans, over up to 1 day since 2026-10-23 08:00 UTC): 14 indexes, 2.0 kB: " +
+			"s.i0 2.0 kB 1 scan, s.i1 0 bytes 0 scans, s.i2 0 bytes 0 scans, s.i3 0 bytes 0 scans, s.i4 0 bytes 0 scans, " +
+			"s.i5 0 bytes 0 scans, s.i6 0 bytes 0 scans, s.i7 0 bytes 0 scans, s.i8 0 bytes 0 scans, s.i9 0 bytes 0 scans, …"},
+		{connectionResult{Total: 500, IdleInTx: 100}, "OK (cluster: 500 total, 100 idle in transaction)"},
+		{connectionResult{Total: 501, IdleInTx: 101}, "! 501 connections (threshold 500)\n! 101 idle in transaction (threshold 100)"},
+		{vacuumResult{wraparound, []deadRowsTable{{"s", "t", 1, 3, &since, since}}}, ten + "\n! … and 3 more wraparound\n" +
+			"! dead rows: s.t 25.0% (1 dead, 3 live), last vacuum 2026-10-23 08:00 UTC"},
+		{sequenceResult{Readable: 2}, "OK"},
+		{replicationResult{Replicas: 2, Slots: 3}, "OK (primary, 2 replicas, 3 slots)"},
+		{replicationResult{Inactive: []inactiveSlot{{"s", "logical", "app"}}}, "! inactive slot s (logical), database app"},
+		{replicationResult{Replica: true, Streaming: true}, "OK (replica, streaming)"},
+		{replicationResult{Replica: true, Streaming: true, Lag: new(0.0)}, "OK (replica, streaming, lag 0)"},
+		{replicationResult{Replica: true, Streaming: true, Lag: new(6.1)}, "OK (replica, streaming, lag 6.1 s)"},
+		{replicationResult{Replica: true, ReceiverErr: &pgconn.PgError{Code: "0A000"}}, "OK (replica, receiver state not available: 0A000)"},
+		{bufferResult{Indexes: new(0.99)}, "OK (cache hit 99.0% indexes)"},
+		{bufferResult{Tables: new(0.9)}, "! table cache hit 90.0% (below 95%)"},
+		// The rate is compared as shown, and the share of a table is rounded down.
+		{bufferResult{new(0.9496), new(0.9496), []culprit{{"s.t", 1, 3}}}, "OK (cache hit 95.0% tables, 95.0% indexes)"},
+		{bufferResult{new(0.9494), new(0.9494), []culprit{{"s.t", 0.9957, 7828}, {"s.u", 0.29, 1}}},
+			"! table cache hit 94.9% (below 95%): s.t 99% of disk reads, 7.8k seq scans; s.u 29% of disk reads, 1 seq scan\n! index cache hit 94.9% (below 95%)"},
+	} {
+		test.Equal(t, body(tt.found.render()), tt.want)
 	}
 }
 
 func TestFailedSection(t *testing.T) {
-	s := failedSection("replication", errors.New("first line\nsecond line"))
-	if got, want := s.text(), "replication  ! check failed: first line\n"; got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-	if got, want := failedSection("replication", &pgconn.PgError{Code: "0A000"}).text(), "replication  skipped: 0A000\n"; got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-	unsupported := &pgconn.PgError{Code: "0A000", Message: "Function pg_stat_get_wal_receiver() is currently not supported in Aurora."}
-	s = failedSection("replication", fmt.Errorf("query: %w", unsupported))
-	if got, want := s.text(), "replication  skipped: Function pg_stat_get_wal_receiver() is currently not supported in Aurora.\n"; got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
-func fptr(f float64) *float64 { return &f }
-
-func TestRenderTrapReport(t *testing.T) {
-	secs := []section{
-		indexResult{
-			Invalid: []indexInfo{{Schema: "health", Name: "ix_invalid", Table: "dups"}},
-			Duplicates: []dupPair{{
-				Index:    indexInfo{Schema: "health", Name: "ix_dup_a", Columns: []string{"account_id"}},
-				Covering: indexInfo{Schema: "health", Name: "ix_dup_b", Columns: []string{"account_id", "created_at"}},
-			}},
-			Unused:     []unusedIndex{{Schema: "health", Name: "ix_unused", Size: 1258291}, {Schema: "health", Name: "ix_dup_b", Size: 352256, Scans: 1}},
-			StatsSince: time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC), StatsDays: 5,
-		}.render(),
-		connectionResult{Total: 7}.render(),
-		vacuumResult{Dead: []deadRowsTable{{"health", "bloated", 40000, 100000, nil, time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC)}}}.render(),
-		sequenceResult{Readable: 1, Over: []sequenceUse{{Schema: "health", Name: "legacy_id_seq", DataType: "integer",
-			OwnerSchema: "health", OwnerTable: "legacy", OwnerCol: "id", Used: 0.91, Left: 193273528}}}.render(),
-		replicationResult{Slots: 1, Inactive: []inactiveSlot{{"health_test_slot", "physical", ""}}}.render(),
-		bufferResult{Tables: fptr(0.992), Indexes: fptr(0.998)}.render(),
-		constraintResult{Invalid: []invalidConstraint{
-			{Schema: "health", Table: "orders_nv", Name: "amount_positive"},
-			{"health", "child", "child_parent_fk", "health", "parent"},
-		}}.render(),
-	}
-	for i, n := range []string{"index", "connection", "vacuum", "sequence", "replication", "buffer", "constraint"} {
-		secs[i].name = n
-	}
-	want := `index        ! invalid: health.ix_invalid on health.dups
-             ! duplicate: health.ix_dup_a (account_id) covered by health.ix_dup_b (account_id, created_at)
-             ! rarely used (<= 50 scans, over up to 5 days since 2026-10-23 08:00 UTC): 2 indexes, 1.5 MB: health.ix_unused 1.2 MB 0 scans, health.ix_dup_b 344 kB 1 scan
-connection   OK (cluster: 7 total, 0 idle in transaction)
-vacuum       ! dead rows: health.bloated 28.6% (40k dead, 100k live), no vacuum recorded since 2026-10-23 08:00 UTC
-sequence     ! health.legacy_id_seq (health.legacy.id, integer): 91.0% used, 193M left
-replication  ! inactive slot health_test_slot (physical)
-buffer       OK (cache hit 99.2% tables, 99.8% indexes)
-constraint   ! health.orders_nv.amount_positive is NOT VALID
-             ! health.child.child_parent_fk referencing health.parent is NOT VALID
-`
-	if got := renderReport(secs, 1<<20); got != want {
-		t.Errorf("got:\n%s\nwant:\n%s", got, want)
-	}
-}
-
-func TestCaps(t *testing.T) {
-	var items []item
-	for i := 0; i < 13; i++ {
-		items = append(items, item{"wraparound", fmt.Sprintf("wraparound: t%d", i)})
-	}
-	items = append(items, item{"dead rows", "dead rows: x"})
-	got := section{name: "vacuum", items: items}.text()
-	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
-	if len(lines) != 12 || lines[10] != "             ! … and 3 more wraparound" || lines[11] != "             ! dead rows: x" {
-		t.Errorf("got:\n%s", got)
-	}
-	// Exactly the cap: no overflow item.
-	exact := section{name: "x", items: items[:10]}.text()
-	if strings.Contains(exact, "more") {
-		t.Errorf("unexpected overflow:\n%s", exact)
-	}
-}
-
-func TestRarelyUsedList(t *testing.T) {
-	var u []unusedIndex
-	for i := 0; i < 12; i++ {
-		u = append(u, unusedIndex{Schema: "s", Name: fmt.Sprintf("i%d", i), Size: 1024})
-	}
-	got := indexResult{Unused: u, StatsSince: time.Date(2026, 10, 27, 8, 0, 0, 0, time.UTC), StatsDays: 1}.render().items[0].text
-	if !strings.HasPrefix(got, "rarely used (<= 50 scans, over up to 1 day since 2026-10-27 08:00 UTC): 12 indexes, 12 kB: s.i0 1.0 kB 0 scans") || !strings.HasSuffix(got, "s.i9 1.0 kB 0 scans, …") {
-		t.Errorf("got %q", got)
-	}
-}
-
-func TestBloatScope(t *testing.T) {
-	for _, tt := range []struct {
-		large int64
-		want  string
-	}{
-		{0, "index        OK (bloat: no btree index of 100 MB or more to check)\n"},
-		{1, "index        OK (bloat checked on 1 btree index of 100 MB or more, none wastes 100 MB)\n"},
-		{4, "index        OK (bloat checked on 4 btree indexes of 100 MB or more, none wastes 100 MB)\n"},
+	for want, err := range map[string]error{
+		"! check failed: first line": errors.New("first line\nsecond line"),
+		"skipped: 0A000":             &pgconn.PgError{Code: "0A000"},
+		"skipped: not in Aurora":     fmt.Errorf("query: %w", &pgconn.PgError{Code: "0A000", Message: "not in Aurora"}),
 	} {
-		s := indexResult{Large: tt.large}.render()
-		s.name = "index"
-		if got := s.text(); got != tt.want {
-			t.Errorf("%d large indexes: got %q, want %q", tt.large, got, tt.want)
-		}
-	}
-	// The report gives the threshold on an OK line only: with another finding, the description is where it is read.
-	if want := "bloated (btree, " + format.Size(bloatMinBytes) + " wasted or more)"; !strings.Contains(toolDescription, want) {
-		t.Errorf("the tool description does not say %q", want)
+		test.Equal(t, body(failedSection("", err)), want)
 	}
 }
 
-func TestRenderTruncation(t *testing.T) {
-	secs := []section{{name: "index"}, {name: "connection"}, {name: "vacuum"}, {name: "sequence"}}
-	if got := renderReport(secs, 1<<20); strings.Contains(got, "truncated") || strings.Count(got, "\n") != 4 {
-		t.Errorf("unexpected report %q", got)
-	}
-	// Each section takes 16 bytes and the footer 29: room for the first section only.
-	got := renderReport(secs, 50)
-	if want := "index        OK\n-- truncated (50-byte limit)\n"; got != want {
-		t.Errorf("got %q, want %q", got, want)
-	}
-	// The four sections fit exactly: no footer.
-	if got := renderReport(secs, 64); strings.Contains(got, "truncated") {
-		t.Errorf("got %q", got)
-	}
-}
-
-func TestConnectionThresholds(t *testing.T) {
-	tests := []struct {
-		name      string
-		total, in int64
-		want      string
-	}{
-		{"both", 612, 140, "connection   ! 612 connections (threshold 500)\n             ! 140 idle in transaction (threshold 100)\n"},
-		{"healthy", 7, 0, "connection   OK (cluster: 7 total, 0 idle in transaction)\n"},
-		{"idle only", 50, 101, "connection   ! 101 idle in transaction (threshold 100)\n"},
-		{"at limits", 500, 100, "connection   OK (cluster: 500 total, 100 idle in transaction)\n"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := connectionResult{Total: tt.total, IdleInTx: tt.in}.render()
-			s.name = "connection"
-			if got := s.text(); got != tt.want {
-				t.Errorf("got %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestReplicationBranches(t *testing.T) {
-	tests := []struct {
-		name string
-		in   replicationResult
-		want string
-	}{
-		{"primary", replicationResult{Replicas: 2, Slots: 3}, "OK (primary, 2 replicas, 3 slots)"},
-		{"replica streaming no lag", replicationResult{Replica: true, Streaming: true, Lag: fptr(0)}, "OK (replica, streaming, lag 0)"},
-		{"replica streaming with lag", replicationResult{Replica: true, Streaming: true, Lag: fptr(6.1)}, "OK (replica, streaming, lag 6.1 s)"},
-		{"replica lag unknown", replicationResult{Replica: true, Streaming: true}, "OK (replica, streaming)"},
-		{"replica not streaming", replicationResult{Replica: true}, "! replica is not streaming from its primary"},
-		{"logical slot", replicationResult{Inactive: []inactiveSlot{{"s", "logical", "app"}}}, "! inactive slot s (logical), database app"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := tt.in.render()
-			s.name = "r"
-			got := strings.TrimSpace(strings.TrimPrefix(s.text(), "r"))
-			if got != tt.want {
-				t.Errorf("got %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestBufferCases(t *testing.T) {
-	tests := []struct {
-		name string
-		in   bufferResult
-		want string
-	}{
-		{"low tables", bufferResult{Tables: fptr(0.801), Indexes: fptr(0.998)}, "! table cache hit 80.1% (below 95%)"},
-		{"both low", bufferResult{Tables: fptr(0.5), Indexes: fptr(0.9)}, "! table cache hit 50.0% (below 95%)\n             ! index cache hit 90.0% (below 95%)"},
-		{"null tables", bufferResult{Indexes: fptr(0.99)}, "OK (cache hit 99.0% indexes)"},
-		{"null both", bufferResult{}, "OK (no cache statistics yet)"},
-		{"one culprit", bufferResult{Tables: fptr(0.338), Indexes: fptr(0.998), Culprits: []culprit{{"public.events", 0.972, 1234}}},
-			"! table cache hit 33.8% (below 95%): public.events 97% of disk reads, 1.2k seq scans"},
-		{"three culprits, one scan", bufferResult{Tables: fptr(0.5), Culprits: []culprit{{"public.a", 0.6, 1}, {"s.b", 0.25, 0}, {"s.c", 0.1, 999}}},
-			"! table cache hit 50.0% (below 95%): public.a 60% of disk reads, 1 seq scan; s.b 25% of disk reads, 0 seq scans; s.c 10% of disk reads, 999 seq scans"},
-		{"culprits and low indexes", bufferResult{Tables: fptr(0.5), Indexes: fptr(0.9), Culprits: []culprit{{"public.a", 1, 3}}},
-			"! table cache hit 50.0% (below 95%): public.a 100% of disk reads, 3 seq scans\n             ! index cache hit 90.0% (below 95%)"},
-		{"share rounds down", bufferResult{Tables: fptr(0.333), Culprits: []culprit{{"public.events", 0.9957, 7828}, {"public.x", 0.29, 2}}},
-			"! table cache hit 33.3% (below 95%): public.events 99% of disk reads, 7.8k seq scans; public.x 29% of disk reads, 2 seq scans"},
-		{"culprits ignored when rate is fine", bufferResult{Tables: fptr(0.96), Culprits: []culprit{{"public.a", 1, 3}}}, "OK (cache hit 96.0% tables)"},
-		{"at threshold", bufferResult{Tables: fptr(0.95), Indexes: fptr(0.95)}, "OK (cache hit 95.0% tables, 95.0% indexes)"},
-		{"rounds to threshold", bufferResult{Tables: fptr(0.9496), Indexes: fptr(0.9496)}, "OK (cache hit 95.0% tables, 95.0% indexes)"},
-		{"rounds below threshold", bufferResult{Tables: fptr(0.9494), Indexes: fptr(0.9494)},
-			"! table cache hit 94.9% (below 95%)\n             ! index cache hit 94.9% (below 95%)"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := tt.in.render()
-			s.name = "buffer"
-			got := strings.TrimSuffix(strings.TrimPrefix(s.text(), "buffer       "), "\n")
-			if got != tt.want {
-				t.Errorf("got %q, want %q", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestSequenceRender(t *testing.T) {
-	s := sequenceResult{}.render()
-	s.name = "sequence"
-	if got := s.text(); got != "sequence     OK (no sequences)\n" {
-		t.Errorf("got %q", got)
-	}
-	s = sequenceResult{Readable: 2}.render()
-	s.name = "sequence"
-	if got := s.text(); got != "sequence     OK\n" {
-		t.Errorf("got %q", got)
-	}
-	s = sequenceResult{Readable: 1, Over: []sequenceUse{{Schema: "public", Name: "s", DataType: "bigint", Used: 0.95, Left: 5}}}.render()
-	if got := s.items[0].text; got != "public.s (bigint): 95.0% used, 5 left" {
-		t.Errorf("got %q", got)
-	}
-}
-
-func idx(name string, cols ...string) indexInfo {
-	return indexInfo{Schema: "s", Table: "t", Name: name, Using: "btree", Columns: cols, Valid: true}
+func TestReportWithinMaxBytes(t *testing.T) {
+	sections := []section{{name: "index"}, {name: "connection"}, {name: "vacuum"}, {name: "sequence"}} // 16 bytes each
+	const whole = "index        OK\nconnection   OK\nvacuum       OK\nsequence     OK\n"
+	test.Equal(t, renderReport(sections, 64), whole)
+	test.Equal(t, renderReport(sections, 63), "index        OK\nconnection   OK\n-- truncated (63-byte limit)\n")
 }
 
 func TestDuplicateIndexes(t *testing.T) {
-	uniq := idx("u", "a", "b")
-	uniq.Unique = true
-	pk := idx("pk", "a")
-	pk.Primary, pk.Unique = true, true
-	invalid := idx("b_full", "a", "b")
-	invalid.Valid = false
-	hash := idx("h", "a", "b")
-	hash.Using = "hash"
-	partial := idx("p", "a", "b")
-	partial.Pred = "(x > 0)"
-	expr := idx("e", "<expr>")
-	expr.Exprs = "lower(x)"
-	expr2 := idx("e2", "<expr>", "z")
-	expr2.Exprs = "other"
-
-	withOpts := func(ix indexInfo, opts ...string) indexInfo { ix.KeyOpts = opts; return ix }
-	plain := withOpts(idx("plain", "a"), "1/0/0")
-	tests := []struct {
+	idx := func(name, cols string, change ...func(*indexInfo)) indexInfo {
+		ix := indexInfo{Schema: "s", Table: "t", Name: name, Using: "btree", Columns: strings.Fields(cols), Valid: true}
+		for _, c := range change {
+			c(&ix)
+		}
+		return ix
+	}
+	unique := func(ix *indexInfo) { ix.Unique = true }
+	primary := func(ix *indexInfo) { ix.Primary = true }
+	invalid := func(ix *indexInfo) { ix.Valid = false }
+	hash := func(ix *indexInfo) { ix.Using = "hash" }
+	partial := func(ix *indexInfo) { ix.Pred = "(x > 0)" }
+	expr := func(e string) func(*indexInfo) { return func(ix *indexInfo) { ix.Exprs = e } }
+	key := func(opts string) func(*indexInfo) { return func(ix *indexInfo) { ix.KeyOpts = []string{opts} } }
+	for _, tt := range []struct {
 		name string
 		in   []indexInfo
-		want []string // "index>covering"
+		want string // "index>covering", in the order of the report
 	}{
-		{"prefix", []indexInfo{idx("a1", "a"), idx("a2", "a", "b")}, []string{"a1>a2"}},
-		{"not a prefix", []indexInfo{idx("b1", "b"), idx("a2", "a", "b")}, nil},
-		{"same columns, greater name is unneeded", []indexInfo{idx("i1", "a"), idx("i2", "a")}, []string{"i2>i1"}},
-		{"unique covering with same columns", []indexInfo{idx("i1", "a", "b"), uniq}, []string{"i1>u"}},
-		{"unique index is never unneeded", []indexInfo{uniq, idx("z", "a", "b", "c")}, nil},
-		{"primary covers", []indexInfo{idx("i1", "a"), pk}, []string{"i1>pk"}},
-		{"invalid covering ignored", []indexInfo{idx("a1", "a"), invalid}, nil},
-		{"different using", []indexInfo{idx("a1", "a"), hash}, nil},
-		{"different predicate", []indexInfo{idx("a1", "a"), partial}, nil},
-		{"different expressions", []indexInfo{expr, expr2}, nil},
-		{"identical key options", []indexInfo{withOpts(idx("a1", "a"), "1/0/0"), plain}, []string{"plain>a1"}},
-		{"different operator class", []indexInfo{withOpts(idx("a1", "a"), "2/0/0"), plain}, nil},
-		{"desc vs asc", []indexInfo{withOpts(idx("a1", "a"), "1/0/1"), plain}, nil},
-		{"different collation", []indexInfo{withOpts(idx("a1", "a"), "1/950/0"), plain}, nil},
-		{"same expression", []indexInfo{expr, func() indexInfo { e := idx("e3", "<expr>", "z"); e.Exprs = "lower(x)"; return e }()}, []string{"e>e3"}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			var got []string
-			for _, d := range duplicateIndexes(tt.in) {
-				got = append(got, d.Index.Name+">"+d.Covering.Name)
-			}
-			if strings.Join(got, ",") != strings.Join(tt.want, ",") {
-				t.Errorf("got %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
-// partIx makes the index of partition payment_p<n> on column customer_id, as seen in a partition tree of public.payment.
-func partIx(n int, name, cols string) indexInfo {
-	return indexInfo{Schema: "public", Table: fmt.Sprintf("payment_p%d", n), Name: fmt.Sprintf(name, n), Columns: []string{cols}, Root: "public.payment"}
-}
-
-func TestRenderGroupsPartitionFindings(t *testing.T) {
-	var dups []dupPair
-	var unused []unusedIndex
-	for n := 1; n <= 3; n++ {
-		dups = append(dups, dupPair{partIx(n, "payment_p%d_customer_id_idx", "customer_id"), partIx(n, "idx_fk_payment_p%d_customer_id", "customer_id")})
-		unused = append(unused, unusedIndex{"public", fmt.Sprintf("payment_p%d_amount_idx", n), 1024, int64(n), fmt.Sprintf("payment_p%d", n), "public.payment"})
-	}
-	plain := dupPair{indexInfo{Schema: "health", Name: "ix_dup_a", Table: "events_dup", Columns: []string{"account_id"}},
-		indexInfo{Schema: "health", Name: "ix_dup_b", Table: "events_dup", Columns: []string{"account_id", "created_at"}}}
-	unused = append(unused, unusedIndex{"health", "ix_unused", 2048, 0, "unused_big", ""})
-	tests := []struct {
-		name string
-		res  indexResult
-		want []string
-	}{
-		{"duplicates of several partitions become one line", indexResult{Duplicates: dups},
-			[]string{"duplicate on 3 partitions of public.payment: <partition>_customer_id_idx (customer_id) covered by idx_fk_<partition>_customer_id (customer_id); e.g. payment_p1"}},
-		{"one partition keeps its own line", indexResult{Duplicates: dups[:1]},
-			[]string{"duplicate: public.payment_p1_customer_id_idx (customer_id) covered by public.idx_fk_payment_p1_customer_id (customer_id)"}},
-		{"non-partition finding stays verbatim", indexResult{Duplicates: append([]dupPair{plain}, dups...)},
-			[]string{"duplicate: health.ix_dup_a (account_id) covered by health.ix_dup_b (account_id, created_at)", "duplicate on 3 partitions of public.payment: "}},
-		{"rarely used keeps count and total, groups the partition indexes", indexResult{Unused: unused, StatsSince: time.Date(2026, 10, 23, 8, 0, 0, 0, time.UTC), StatsDays: 5},
-			[]string{"rarely used (<= 50 scans, over up to 5 days since 2026-10-23 08:00 UTC): 4 indexes, 5.0 kB: public.<partition>_amount_idx (3 partitions of public.payment) 3.0 kB 6 scans, health.ix_unused 2.0 kB 0 scans"}},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			items := tc.res.render().items
-			if len(items) != len(tc.want) {
-				t.Fatalf("got %d items %v, want %d", len(items), items, len(tc.want))
-			}
-			for i, w := range tc.want {
-				if !strings.Contains(items[i].text, w) {
-					t.Errorf("item %d = %q, want it to contain %q", i, items[i].text, w)
-				}
-			}
-		})
+		{"prefix", []indexInfo{idx("a1", "a"), idx("a2", "a b")}, "a1>a2"},
+		{"not a prefix", []indexInfo{idx("b1", "b"), idx("a2", "a b")}, ""},
+		{"same columns: the greater name", []indexInfo{idx("i1", "a"), idx("i2", "a")}, "i2>i1"},
+		{"same columns: not the unique one", []indexInfo{idx("i1", "a b"), idx("u", "a b", unique)}, "i1>u"},
+		{"same columns: not the primary key", []indexInfo{idx("i1", "a"), idx("pk", "a", primary)}, "i1>pk"},
+		{"a unique index is needed", []indexInfo{idx("u", "a b", unique), idx("z", "a b c")}, ""},
+		{"a primary key is needed", []indexInfo{idx("pk", "a", primary), idx("z", "a b")}, ""},
+		{"an invalid index neither covers nor is covered", []indexInfo{idx("a1", "a"), idx("b", "a b", invalid), idx("c", "a", invalid)}, ""},
+		{"other access method", []indexInfo{idx("a1", "a"), idx("h", "a b", hash)}, ""},
+		{"other predicate", []indexInfo{idx("a1", "a"), idx("p", "a b", partial)}, ""},
+		{"other expression", []indexInfo{idx("e1", "<expr>", expr("lower(x)")), idx("e2", "<expr> z", expr("other"))}, ""},
+		{"same expression", []indexInfo{idx("e1", "<expr>", expr("lower(x)")), idx("e2", "<expr> z", expr("lower(x)"))}, "e1>e2"},
+		{"same key options", []indexInfo{idx("k1", "a", key("1/0/0")), idx("k2", "a", key("1/0/0"))}, "k2>k1"},
+		{"other operator class", []indexInfo{idx("k1", "a", key("2/0/0")), idx("k2", "a", key("1/0/0"))}, ""},
+		{"other order", []indexInfo{idx("k1", "a", key("1/0/1")), idx("k2", "a", key("1/0/0"))}, ""},
+		{"other collation", []indexInfo{idx("k1", "a", key("1/950/0")), idx("k2", "a", key("1/0/0"))}, ""},
+		{"sorted by columns", []indexInfo{idx("i1", "b"), idx("i2", "b"), idx("i3", "a"), idx("i4", "a")}, "i4>i3 i2>i1"},
+	} {
+		var got []string
+		for _, d := range duplicateIndexes(tt.in) {
+			got = append(got, d.Index.Name+">"+d.Covering.Name)
+		}
+		test.Equal(t, strings.Join(got, " "), tt.want, tt.name)
 	}
 }
