@@ -1,17 +1,14 @@
 package schema
 
 import (
+	"cmp"
 	"context"
 	_ "embed"
-	"errors"
-	"fmt"
-	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype/zeronull"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
-	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
 
 var (
@@ -35,28 +32,29 @@ var (
 	detailsExtensionSQL string
 )
 
-// relation is the pg_class row of the object, with its sizes and, for views, its definition.
+// relation is the pg_class row of the object, with its sizes and, for views, its definition. Here and below, a
+// zeronull.Text is "" for a NULL.
 type relation struct {
 	OID                      uint32
 	Kind                     string // relkind
 	Rows                     *int64 // nil when never analyzed
 	TableSize, IndexSize     int64
-	Comment, PartitionKey    *string
-	ParentSchema, ParentName *string
-	Bound, Definition        *string
+	Comment, PartitionKey    zeronull.Text
+	ParentSchema, ParentName zeronull.Text
+	Bound, Definition        zeronull.Text
 }
 
 type column struct {
 	Name, Type          string
 	NotNull             bool
 	Identity, Generated string // attidentity and attgenerated; empty when not applicable
-	Default, Comment    *string
+	Default, Comment    zeronull.Text
 }
 
 type constraint struct {
 	Name, Type, Def     string // Type is the contype: p, f or c
 	Columns             []string
-	RefSchema, RefTable *string
+	RefSchema, RefTable zeronull.Text
 	RefColumns          []string
 	OnDelete, OnUpdate  string
 }
@@ -83,13 +81,13 @@ type sequenceInfo struct {
 	Start, Increment, Min, Max           int64
 	Cycle                                bool
 	LastValue                            *int64
-	OwnerSchema, OwnerTable, OwnerColumn *string
+	OwnerSchema, OwnerTable, OwnerColumn zeronull.Text
 }
 
 type extensionInfo struct {
 	Version, Schema string
 	Relocatable     bool
-	Comment         *string
+	Comment         zeronull.Text
 }
 
 // objectDetails is the computed result of get_object_details. Type selects which parts are filled.
@@ -106,131 +104,63 @@ type objectDetails struct {
 	Extension          extensionInfo
 }
 
-func objectDetailsTool(cfg *config.Config, run readOnlyRunner) server.Tool {
-	return server.Tool{
-		Group:       "schema",
-		Name:        "get_object_details",
-		Title:       "Object details",
-		Description: "Describes one table, view, sequence or extension. A table: estimated rows and size, its columns (type, key, NOT NULL, default, foreign key, comment), indexes, checks, partitions, the foreign keys that reference it, and triggers. A view: its columns and definition. A sequence or an extension: its settings.",
-		Schema: `{"type":"object","properties":{"schema_name":{"type":"string","description":"Schema name"},` +
-			`"object_name":{"type":"string","description":"Object name"},"object_type":` + objectTypeSchema +
-			`},"required":["schema_name","object_name"]}`,
-		Handler: server.Handle(func(ctx context.Context, in struct {
-			SchemaName string `json:"schema_name"`
-			ObjectName string `json:"object_name"`
-			ObjectType string `json:"object_type"`
-		}) (string, error) {
-			if in.ObjectType == "" {
-				in.ObjectType = "table"
-			}
-			if err := checkObjectType(in.ObjectType); err != nil {
-				return "", err
-			}
-			if in.ObjectName == "" || (in.SchemaName == "" && in.ObjectType != "extension") {
-				return "", inputErrorf("schema_name and object_name are required")
-			}
-			d, err := objectDetail(ctx, run, in.SchemaName, in.ObjectName, in.ObjectType)
-			if err != nil {
-				return "", err
-			}
-			return renderDetails(d, cfg), nil
-		}),
-	}
+// relkinds names each pg_class.relkind in an "is a <kind>, not a <object_type>" error, with the object_type that takes it.
+var relkinds = map[string]struct{ name, objectType string }{
+	"r": {"a table", "table"},
+	"p": {"a partitioned table", "table"},
+	"v": {"a view", "view"},
+	"m": {"a materialized view", "view"},
+	"S": {"a sequence", "sequence"},
+	"i": {"an index", ""},
+	"I": {"an index", ""},
+	"f": {"a foreign table", ""},
+	"c": {"a composite type", ""},
+	"t": {"a TOAST table", ""},
 }
 
-// relkindNames names the relkinds in "is a <kind>, not a <object_type>" errors.
-var relkindNames = map[string]string{
-	"r": "table", "p": "partitioned table", "v": "view", "m": "materialized view",
-	"S": "sequence", "i": "index", "I": "index", "f": "foreign table", "c": "composite type", "t": "TOAST table",
-}
-
-// relkindsOf lists the relkinds each object_type accepts.
-var relkindsOf = map[string]string{"table": "rp", "view": "vm", "sequence": "S"}
-
-// objectDetail resolves the object by exact name and reads everything its details need. objectType is already validated.
-func objectDetail(ctx context.Context, run readOnlyRunner, schemaName, name, objectType string) (objectDetails, error) {
+// readDetails resolves the object by exact name and reads everything its details need. objectType is already validated.
+func readDetails(ctx context.Context, conn *db.DB, schemaName, name, objectType string) (objectDetails, error) {
 	d := objectDetails{Type: objectType, Schema: schemaName, Name: name}
-	err := run.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err := readOnly(ctx, conn, "object details", func(ctx context.Context, tx pgx.Tx) (err error) {
 		if objectType == "extension" {
-			rows, err := db.Select[extensionInfo](ctx, tx, detailsExtensionSQL, name)
-			if err != nil {
-				return err
-			}
-			if len(rows) == 0 {
-				return inputErrorf("extension %q not installed", name)
-			}
-			d.Extension = rows[0]
-			return nil
+			d.Extension, err = one[extensionInfo](ctx, tx, inputErrorf("extension %q not installed", name), detailsExtensionSQL, name)
+			return err
 		}
 		if err := requireSchema(ctx, tx, schemaName); err != nil {
 			return err
 		}
-		rels, err := db.Select[relation](ctx, tx, detailsRelationSQL, schemaName, name)
-		if err != nil {
+		notFound := inputErrorf("%s \"%s.%s\" not found", objectType, schemaName, name)
+		if d.Relation, err = one[relation](ctx, tx, notFound, detailsRelationSQL, schemaName, name); err != nil {
 			return err
 		}
-		if len(rels) == 0 {
-			return inputErrorf("%s \"%s.%s\" not found", objectType, schemaName, name)
-		}
-		d.Relation = rels[0]
-		if !strings.Contains(relkindsOf[objectType], d.Relation.Kind) {
-			kind, ok := relkindNames[d.Relation.Kind]
-			if !ok {
-				kind = "relation of kind " + d.Relation.Kind
-			}
+		if kind := relkinds[d.Relation.Kind]; kind.objectType != objectType {
 			hint := ""
-			for _, t := range objectTypes {
-				if strings.Contains(relkindsOf[t], d.Relation.Kind) {
-					hint = "; pass object_type=" + t
-				}
+			if kind.objectType != "" {
+				hint = "; pass object_type=" + kind.objectType
 			}
-			return inputErrorf("\"%s.%s\" is %s, not %s%s", schemaName, name, article(kind), article(objectType), hint)
+			return inputErrorf("\"%s.%s\" is %s, not a %s%s", schemaName, name, cmp.Or(kind.name, "a relation of kind "+d.Relation.Kind), objectType, hint)
 		}
-		return readParts(ctx, tx, &d)
+		oid := d.Relation.OID
+		if objectType == "sequence" {
+			d.Sequence, err = one[sequenceInfo](ctx, tx, notFound, detailsSequenceSQL, schemaName, name, oid)
+			return err
+		}
+		readPart(ctx, tx, &err, &d.Columns, detailsColumnsSQL, oid)
+		if objectType == "table" {
+			readPart(ctx, tx, &err, &d.Constraints, detailsConstraintsSQL, oid)
+			readPart(ctx, tx, &err, &d.Indexes, detailsIndexesSQL, oid)
+			readPart(ctx, tx, &err, &d.ReferencedBy, detailsReferencedBySQL, oid)
+			readPart(ctx, tx, &err, &d.Triggers, detailsTriggersSQL, oid)
+			readPart(ctx, tx, &err, &d.Partitions, detailsPartitionsSQL, oid)
+		}
+		return err
 	})
-	if err != nil {
-		var ie *inputError
-		if errors.As(err, &ie) {
-			return objectDetails{}, err
-		}
-		return objectDetails{}, fmt.Errorf("object details: %w", err)
-	}
-	return d, nil
+	return d, err
 }
 
-// readParts fills what depends on the object type once the relation is resolved.
-func readParts(ctx context.Context, tx pgx.Tx, d *objectDetails) error {
-	oid := d.Relation.OID
-	var err error
-	if d.Type == "sequence" {
-		var seqs []sequenceInfo
-		if seqs, err = db.Select[sequenceInfo](ctx, tx, detailsSequenceSQL, d.Schema, d.Name, oid); err != nil {
-			return err
-		}
-		if len(seqs) == 0 {
-			return inputErrorf("sequence \"%s.%s\" not found", d.Schema, d.Name)
-		}
-		d.Sequence = seqs[0]
-		return nil
+// readPart fills part with the rows of sql for the relation oid. It does nothing once err is set.
+func readPart[T any](ctx context.Context, tx pgx.Tx, err *error, part *[]T, sql string, oid uint32) {
+	if *err == nil {
+		*part, *err = db.Select[T](ctx, tx, sql, oid)
 	}
-	if d.Columns, err = db.Select[column](ctx, tx, detailsColumnsSQL, oid); err != nil {
-		return err
-	}
-	if d.Type == "view" {
-		return nil
-	}
-	if d.Constraints, err = db.Select[constraint](ctx, tx, detailsConstraintsSQL, oid); err != nil {
-		return err
-	}
-	if d.Indexes, err = db.Select[index](ctx, tx, detailsIndexesSQL, oid); err != nil {
-		return err
-	}
-	if d.ReferencedBy, err = db.Select[reference](ctx, tx, detailsReferencedBySQL, oid); err != nil {
-		return err
-	}
-	if d.Triggers, err = db.Select[trigger](ctx, tx, detailsTriggersSQL, oid); err != nil {
-		return err
-	}
-	d.Partitions, err = db.Select[partition](ctx, tx, detailsPartitionsSQL, oid)
-	return err
 }

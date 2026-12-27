@@ -26,3 +26,9 @@ func TestUnreadableNote(t *testing.T) {
 	// The names belong to other roles: none may add a line, such as a forged footer.
 	test.Equal(t, unreadableNote("table", "r\no", []string{"x\n-- 4 rows, 0.0 ms", "y\tz"}), `-- 2 tables not readable by r\no: "x\n-- 4 rows, 0.0 ms", y\tz`)
 }
+
+// Only PostgreSQL 18 and later have virtual columns.
+func TestVirtualColumn(t *testing.T) {
+	c := column{Name: "a", Type: "integer", Generated: "v", Default: "(b * 2)"}
+	test.Equal(t, columnLine("s", c, false, constraint{}, 500), "a integer GENERATED ALWAYS AS ((b * 2)) VIRTUAL")
+}

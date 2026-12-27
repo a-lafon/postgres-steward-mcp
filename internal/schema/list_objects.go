@@ -3,18 +3,17 @@ package schema
 import (
 	"context"
 	_ "embed"
-	"errors"
-	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
 
 var (
+	//go:embed list_schemas.sql
+	listSchemasSQL string
 	//go:embed list_objects_tables.sql
 	listTablesSQL string
 	//go:embed list_objects_views.sql
@@ -25,26 +24,34 @@ var (
 	listExtensionsSQL string
 )
 
-// tableRow is one table of list_objects. Rows is nil when the table was never analyzed.
+// access ends the rows of a listing whose objects the role of the connection may not all read.
+type access struct {
+	Readable bool
+	Role     string // current_user, named in the unreadable note
+}
+
+type schemaRow struct {
+	Name, Owner, Type string
+	Tables            *int64 // nil for system schemas
+	access
+}
+
 type tableRow struct {
 	Name, Kind string
-	Rows       *int64
+	Rows       *int64 // nil when never analyzed
 	Size       int64
-	Readable   bool
-	Role       string // current_user, named in the unreadable note
+	access
 }
 
 type viewRow struct {
 	Name, Kind string
-	Readable   bool
-	Role       string // current_user, named in the unreadable note
+	access
 }
 
 type sequenceRow struct {
-	Name, DataType     string
-	LastValue          *int64
-	MinValue, MaxValue int64
-	Increment          int64
+	Name, DataType                string
+	LastValue                     *int64 // nil before the first nextval, or when the role may not read it
+	MinValue, MaxValue, Increment int64
 }
 
 type extensionRow struct {
@@ -52,86 +59,25 @@ type extensionRow struct {
 	Relocatable           bool
 }
 
-// objectList is the computed result of list_objects: only the slice of its Type is filled.
-type objectList struct {
-	Type       string
-	Tables     []tableRow
-	Views      []viewRow
-	Sequences  []sequenceRow
-	Extensions []extensionRow
-	More       bool
-	Elapsed    time.Duration
-}
-
-func listObjectsTool(cfg *config.Config, run readOnlyRunner) server.Tool {
-	return server.Tool{
-		Group:       "schema",
-		Name:        "list_objects",
-		Title:       "List objects",
-		Description: "Lists the tables of a schema with their kind, estimated rows and size. Pass object_type for its views or sequences, or for the extensions of the database. Then call get_object_details on one object.",
-		Schema: `{"type":"object","properties":{"schema_name":{"type":"string","description":"Schema name"},"object_type":` +
-			objectTypeSchema + `},"required":["schema_name"]}`,
-		Handler: server.Handle(func(ctx context.Context, in struct {
-			SchemaName string `json:"schema_name"`
-			ObjectType string `json:"object_type"`
-		}) (string, error) {
-			if in.ObjectType == "" {
-				in.ObjectType = "table"
-			}
-			if err := checkObjectType(in.ObjectType); err != nil {
-				return "", err
-			}
-			if in.SchemaName == "" && in.ObjectType != "extension" {
-				return "", inputErrorf("schema_name is required")
-			}
-			res, err := listObjects(ctx, run, in.SchemaName, in.ObjectType, cfg.MaxRows)
-			if err != nil {
-				return "", err
-			}
-			return renderObjects(res, cfg)
-		}),
-	}
-}
-
-// listObjects fetches maxRows+1 rows to learn whether more exist. objectType is already validated.
-func listObjects(ctx context.Context, run readOnlyRunner, schemaName, objectType string, maxRows int) (objectList, error) {
-	res := objectList{Type: objectType}
+// list writes the rows of sql as a table. noun names one of them. The arguments of sql are schemaName, unless it is "",
+// and a row limit.
+func list[T row](ctx context.Context, reg *server.Registry, noun, schemaName, sql string, columns ...string) (string, error) {
+	cfg := reg.Config()
+	var rows []T
 	start := time.Now()
-	err := run.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		if objectType != "extension" {
+	err := readOnly(ctx, reg.DB(), "list "+noun+"s", func(ctx context.Context, tx pgx.Tx) (err error) {
+		args := []any{cfg.MaxRows + 1} // the extra row says that more exist
+		if schemaName != "" {
 			if err := requireSchema(ctx, tx, schemaName); err != nil {
 				return err
 			}
+			args = []any{schemaName, cfg.MaxRows + 1}
 		}
-		var err error
-		switch objectType {
-		case "table":
-			res.Tables, res.More, err = fetch[tableRow](ctx, tx, maxRows, listTablesSQL, schemaName)
-		case "view":
-			res.Views, res.More, err = fetch[viewRow](ctx, tx, maxRows, listViewsSQL, schemaName)
-		case "sequence":
-			res.Sequences, res.More, err = fetch[sequenceRow](ctx, tx, maxRows, listSequencesSQL, schemaName)
-		case "extension":
-			res.Extensions, res.More, err = fetch[extensionRow](ctx, tx, maxRows, listExtensionsSQL)
-		}
+		rows, err = db.Select[T](ctx, tx, sql, args...)
 		return err
 	})
 	if err != nil {
-		var ie *inputError
-		if errors.As(err, &ie) {
-			return objectList{}, err
-		}
-		return objectList{}, fmt.Errorf("list %ss: %w", objectType, err)
+		return "", err
 	}
-	res.Elapsed = time.Since(start)
-	return res, nil
-}
-
-// fetch runs sql with maxRows+1 appended to args as its row limit, and reports whether the extra row came back.
-func fetch[T any](ctx context.Context, tx pgx.Tx, maxRows int, sql string, args ...any) (rows []T, more bool, err error) {
-	rows, err = db.Select[T](ctx, tx, sql, append(args, maxRows+1)...)
-	if len(rows) > maxRows {
-		rows, more = rows[:maxRows], true
-	}
-	return rows, more, err
+	return renderList(rows, noun, columns, cfg, time.Since(start))
 }
