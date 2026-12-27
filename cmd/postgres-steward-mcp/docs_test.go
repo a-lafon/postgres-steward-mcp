@@ -2,20 +2,17 @@ package main
 
 import (
 	"encoding/json"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
 )
 
@@ -25,9 +22,7 @@ const repoRoot = "../.."
 func readDoc(t *testing.T, name string) string {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join(repoRoot, name))
-	if err != nil {
-		t.Fatal(err)
-	}
+	test.NoErr(t, err)
 	return string(b)
 }
 
@@ -70,39 +65,18 @@ func TestDocsCountTheAttackStatements(t *testing.T) {
 }
 
 // registeredFlags returns the names of the flags declared on the flag set of config.Parse. The flag set is
-// local to Parse, so the declarations are read from its source: fs.XxxVar(&dst, "name", ...).
+// local to Parse, so the declarations are read from its source: fs.XxxVar(&dst, "name", ...) or fs.Func("name", ...).
+// The name is the first literal that has the shape of one, as the value given to fs.Var can hold a text of its own.
 func registeredFlags(t *testing.T) []string {
 	t.Helper()
-	f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(repoRoot, "internal/config/config.go"), nil, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	declaration := regexp.MustCompile(`(?s)\bfs\.\w*(?:Var|Func)\(.*?("[a-z][a-z0-9-]*")`)
 	var names []string
-	ast.Inspect(f, func(n ast.Node) bool {
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok {
-			return true
-		}
-		if recv, ok := sel.X.(*ast.Ident); !ok || recv.Name != "fs" || !strings.HasSuffix(sel.Sel.Name, "Var") {
-			return true
-		}
-		for _, a := range call.Args {
-			if lit, ok := a.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-				name, err := strconv.Unquote(lit.Value)
-				if err != nil {
-					t.Fatal(err)
-				}
-				names = append(names, name)
-				break
-			}
-		}
-		return true
-	})
-	if len(names) < 10 {
+	for _, m := range declaration.FindAllStringSubmatch(readDoc(t, "internal/config/config.go"), -1) {
+		name, err := strconv.Unquote(m[1])
+		test.NoErr(t, err)
+		names = append(names, name)
+	}
+	if len(names) < 21 { // their number today: a declaration that the pattern misses must not go unchecked
 		t.Fatalf("found only %d flags in config.go: %v; the flag declarations changed shape", len(names), names)
 	}
 	return names
@@ -111,11 +85,9 @@ func registeredFlags(t *testing.T) []string {
 func TestREADMEDocumentsEveryFlag(t *testing.T) {
 	flags := section(t, readDoc(t, "README.md"), "Flags")
 	for _, name := range registeredFlags(t) {
-		t.Run(name, func(t *testing.T) {
-			if !strings.Contains(flags, "`--"+name+"`") {
-				t.Errorf("flag --%s is not in the README flags table", name)
-			}
-		})
+		if !strings.Contains(flags, "`--"+name+"`") {
+			t.Errorf("flag --%s is not in the README flags table", name)
+		}
 	}
 }
 
@@ -145,48 +117,24 @@ func TestREADMEDocumentsEveryTool(t *testing.T) {
 	}
 }
 
-// goDirs returns the directories under cmd/ and internal/ that hold Go files, relative to the repository root.
-func goDirs(t *testing.T) []string {
-	t.Helper()
-	seen := map[string]bool{}
-	for _, top := range []string{"cmd", "internal"} {
-		err := filepath.WalkDir(filepath.Join(repoRoot, top), func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if d.IsDir() && d.Name() == "testdata" {
-				return filepath.SkipDir
-			}
-			if !d.IsDir() && strings.HasSuffix(path, ".go") {
-				rel, err := filepath.Rel(repoRoot, filepath.Dir(path))
-				if err != nil {
-					return err
-				}
-				seen[filepath.ToSlash(rel)] = true
-			}
-			return nil
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	var dirs []string
-	for d := range seen {
-		dirs = append(dirs, d)
-	}
-	sort.Strings(dirs)
-	return dirs
-}
-
-// Every Go directory must be in the map. The reverse is not checked: a map entry may name a package that
-// another change adds (internal/indexadv before add-index-advisor is merged).
+// Every Go directory must be in the map. The reverse is not checked: a map entry may name a package that another change
+// adds.
 func TestContributingMapsEveryPackage(t *testing.T) {
 	pkgMap := section(t, readDoc(t, "CONTRIBUTING.md"), "Package map")
-	for _, dir := range goDirs(t) {
-		t.Run(dir, func(t *testing.T) {
-			if !strings.Contains(pkgMap, "| `"+dir+"` |") {
+	root := os.DirFS(repoRoot)
+	for _, top := range []string{"cmd", "internal"} {
+		test.NoErr(t, fs.WalkDir(root, top, func(dir string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() {
+				return err
+			}
+			if d.Name() == "testdata" {
+				return fs.SkipDir
+			}
+			goFiles, err := fs.Glob(root, dir+"/*.go")
+			if len(goFiles) > 0 && !strings.Contains(pkgMap, "| `"+dir+"` |") {
 				t.Errorf("%s is not in the CONTRIBUTING.md package map", dir)
 			}
-		})
+			return err
+		}))
 	}
 }

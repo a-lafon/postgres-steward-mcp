@@ -1,6 +1,7 @@
 package format
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -37,50 +38,32 @@ type Table struct {
 // refineSQL is the footer line that follows a truncation by default.
 const refineSQL = "-- Refine with WHERE, LIMIT or an aggregate to see the rest."
 
-// csvField quotes s when it contains a comma or a quote, starts or ends with a space, is empty, or is exactly \N.
-func csvField(s string) string {
-	if s == "" || s == `\N` || strings.ContainsAny(s, `,"`) || s[0] == ' ' || s[len(s)-1] == ' ' {
-		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
-	}
-	return s
-}
+// controls writes CR, LF and tab as \r, \n and \t.
+var controls = strings.NewReplacer("\r", `\r`, "\n", `\n`, "\t", `\t`)
 
 // escape writes CR, LF and tab as \r, \n and \t. A backslash is doubled when it is followed by n, r, t, a
 // backslash, CR, LF or tab, so that decoding (\\ to \, \n \r \t to the control characters, any other \ literal)
 // restores the value. Other backslashes (bytea \x, paths) are left alone.
 func escape(s string) string {
 	var b strings.Builder
-	for i := 0; i < len(s); i++ {
-		switch c := s[i]; c {
-		case '\r':
-			b.WriteString(`\r`)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\t':
-			b.WriteString(`\t`)
-		case '\\':
-			if i+1 < len(s) && strings.IndexByte("nrt\\\r\n\t", s[i+1]) >= 0 {
-				b.WriteByte('\\')
-			}
-			b.WriteByte(c)
-		default:
-			b.WriteByte(c)
+	for i := range len(s) {
+		if i > 0 && s[i-1] == '\\' && strings.IndexByte("nrt\\\r\n\t", s[i]) >= 0 {
+			b.WriteByte('\\')
 		}
+		b.WriteByte(s[i])
 	}
-	return b.String()
+	return controls.Replace(b.String())
 }
 
-// cellText renders one cell: NULL, shortening, escaping, then quoting.
-func cellText(c Cell, maxCell int) (text string, shortened bool) {
-	if c == nil {
-		return `\N`, false
+// Field escapes and quotes s like a cell, so that a name written inside a line of text cannot forge another line. The
+// quotes are for a text that contains a comma or a quote, starts or ends with a space, is empty, or is exactly \N.
+func Field(s string) string {
+	s = escape(s)
+	if s == "" || s == `\N` || strings.ContainsAny(s, `,"`) || s[0] == ' ' || s[len(s)-1] == ' ' {
+		return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 	}
-	s, shortened := shorten(string(c), maxCell)
-	return Field(s), shortened
+	return s
 }
-
-// Field escapes and quotes s like a cell, so that a name written inside a line of text cannot forge another line.
-func Field(s string) string { return csvField(escape(s)) }
 
 // CSVLine renders fields as one CSV line with the escaping and quoting of Render, ending with a newline.
 // Callers that build a small table of their own use it instead of a second CSV writer.
@@ -92,39 +75,6 @@ func CSVLine(fields ...string) string {
 	return strings.Join(out, ",") + "\n"
 }
 
-// cap returns the cell limit of column j.
-func (t Table) cap(j, maxCell int) int {
-	if j < len(t.Caps) && t.Caps[j] > 0 {
-		return t.Caps[j]
-	}
-	return maxCell
-}
-
-// footer builds the footer lines. trunc is "" when the result is complete.
-func footer(rows int, trunc string, shortened int, hit []string, cellLimit int, d time.Duration, refine string) string {
-	parts := []string{Count(rows, "row", "rows")}
-	if trunc != "" {
-		parts = append(parts, trunc)
-	}
-	hint := shortened > 0 && cellLimit > 0 // the hint line counts the shortened cells instead of the first line
-	if shortened > 0 && !hint {
-		parts = append(parts, Count(shortened, "cell", "cells")+" shortened")
-	}
-	parts = append(parts, Duration(d))
-	s := "-- " + strings.Join(parts, ", ") + "\n"
-	if hint {
-		names := make([]string, len(hit))
-		for i, h := range hit {
-			names[i] = escape(h) // a newline in a column alias must not forge a footer line
-		}
-		s += fmt.Sprintf("-- %s shortened (%s); pass max_cell (up to %d) to read more\n", Count(shortened, "cell", "cells"), strings.Join(names, ", "), cellLimit)
-	}
-	if trunc != "" {
-		s += refine + "\n"
-	}
-	return s
-}
-
 // Count writes n with its unit: "1 index", "3 indexes".
 func Count(n int, one, many string) string {
 	if n == 1 {
@@ -133,104 +83,90 @@ func Count(n int, one, many string) string {
 	return strconv.Itoa(n) + " " + many
 }
 
+// line renders row i and returns it with the indexes of its shortened cells.
+func (t Table) line(i, maxCell int) (text string, shortened []int) {
+	fields := make([]string, len(t.Rows[i]))
+	for j, c := range t.Rows[i] {
+		limit := maxCell
+		if j < len(t.Caps) && t.Caps[j] > 0 {
+			limit = t.Caps[j]
+		}
+		kept, cut := Cut(c, limit)
+		fields[j] = Field(string(kept))
+		if c == nil {
+			fields[j] = `\N`
+		}
+		if cut || i < len(t.Shortened) && j < len(t.Shortened[i]) && t.Shortened[i][j] {
+			shortened = append(shortened, j)
+		}
+	}
+	return strings.Join(fields, ",") + "\n", shortened
+}
+
 // Render writes the table as CSV followed by its footer. The whole text, prefix and footer included, stays
 // within maxBytes: rendering stops before the first row that would exceed the budget.
 func Render(t Table, maxBytes, maxCell int, d time.Duration) (string, error) {
-	prefix := t.Prefix
-	if prefix != "" && !strings.HasSuffix(prefix, "\n") {
-		prefix += "\n"
+	if t.Limit <= 0 {
+		t.Limit = len(t.Rows)
 	}
-	header := CSVLine(t.Columns...)
+	if len(t.Rows) > t.Limit {
+		t.Rows, t.More = t.Rows[:t.Limit], true
+	}
+	if t.ByteLimit <= 0 {
+		t.ByteLimit = maxBytes
+	}
 
-	rows, more := t.Rows, t.More
-	if t.Limit > 0 && len(rows) > t.Limit {
-		rows, more = rows[:t.Limit], true
-	}
-	limit := t.Limit
-	if limit <= 0 {
-		limit = len(rows)
-	}
-	named := maxBytes
-	if t.ByteLimit > 0 {
-		named = t.ByteLimit
-	}
-	byBytes := fmt.Sprintf("truncated (%d-byte limit)", named)
-	moreThan := fmt.Sprintf("truncated (more than %d)", limit)
-
-	refine := t.Refine
-	if refine == "" {
-		refine = refineSQL
-	}
-	// The header must leave room for the longest footer it can need: an empty result, or none of the rows fitting.
-	cellLimit := t.CellLimit
-	if maxCell >= cellLimit {
-		cellLimit = 0
-	}
-	needed := footer(0, "", 0, nil, 0, d, refine)
-	if len(rows) > 0 || more {
-		needed = footer(0, byBytes, 0, nil, 0, d, refine)
-	}
-	if len(prefix)+len(header)+len(needed) > maxBytes {
-		return "", fmt.Errorf("result header alone exceeds --max-bytes (%d bytes); select fewer columns", len(prefix)+len(header))
+	shortened := 0
+	var names []string // the columns with a shortened cell
+	// footer returns the footer of a text that stops after n rows.
+	footer := func(n int) string {
+		s := "-- " + Count(n, "row", "rows")
+		refine := cmp.Or(t.Refine, refineSQL) + "\n"
+		switch {
+		case n < len(t.Rows):
+			s += fmt.Sprintf(", truncated (%d-byte limit)", t.ByteLimit)
+		case t.More:
+			s += fmt.Sprintf(", truncated (more than %d)", t.Limit)
+		default:
+			refine = ""
+		}
+		cells, hint := Count(shortened, "cell", "cells")+" shortened", ""
+		switch {
+		case shortened > 0 && t.CellLimit > maxCell:
+			// Escaped: a newline in a column alias must not forge a footer line.
+			hint = fmt.Sprintf("-- %s (%s); pass max_cell (up to %d) to read more\n", cells, escape(strings.Join(names, ", ")), t.CellLimit)
+		case shortened > 0:
+			s += ", " + cells
+		}
+		return s + ", " + Duration(d) + "\n" + hint + refine
 	}
 
 	var b strings.Builder
-	b.WriteString(prefix)
-	b.WriteString(header)
-	shortened, written := 0, 0
-	var hit []string // columns with a shortened cell, in column order, among the rows written
-	for i, row := range rows {
-		var line strings.Builder
-		cellsShortened := 0
-		rowHit := hit
-		for j, c := range row {
-			text, short := cellText(c, t.cap(j, maxCell))
-			if i < len(t.Shortened) && j < len(t.Shortened[i]) && t.Shortened[i][j] {
-				short = true
-			}
-			if j > 0 {
-				line.WriteByte(',')
-			}
-			line.WriteString(text)
-			if short {
-				cellsShortened++
-				if j < len(t.Columns) && !slices.Contains(rowHit, t.Columns[j]) {
-					// The capped slice forces a copy, so a dropped row cannot change hit.
-					rowHit = append(rowHit[:len(rowHit):len(rowHit)], t.Columns[j])
-				}
+	b.WriteString(t.Prefix)
+	if t.Prefix != "" && !strings.HasSuffix(t.Prefix, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString(CSVLine(t.Columns...))
+	end := footer(0) // the footer of what b holds
+	if b.Len()+len(end) > maxBytes {
+		return "", fmt.Errorf("result header alone exceeds --max-bytes (%d bytes); select fewer columns", b.Len())
+	}
+	for i := range t.Rows {
+		line, cut := t.line(i, maxCell)
+		shortened += len(cut)
+		for _, j := range cut {
+			if j < len(t.Columns) && !slices.Contains(names, t.Columns[j]) {
+				names = append(names, t.Columns[j])
 			}
 		}
-		line.WriteByte('\n')
-
-		// The footer that would end the output if this row were the last one.
-		last := i == len(rows)-1
-		var f string
-		switch {
-		case !last:
-			f = footer(i+1, byBytes, shortened+cellsShortened, rowHit, cellLimit, d, refine)
-		case more:
-			f = footer(i+1, moreThan, shortened+cellsShortened, rowHit, cellLimit, d, refine)
-		default:
-			f = footer(i+1, "", shortened+cellsShortened, rowHit, cellLimit, d, refine)
-		}
-		if b.Len()+line.Len()+len(f) > maxBytes {
+		next := footer(i + 1)
+		if b.Len()+len(line)+len(next) > maxBytes {
 			break
 		}
-		b.WriteString(line.String())
-		shortened += cellsShortened
-		hit = rowHit
-		written++
+		b.WriteString(line)
+		end = next
 	}
-
-	switch {
-	case written < len(rows):
-		b.WriteString(footer(written, byBytes, shortened, hit, cellLimit, d, refine))
-	case more:
-		b.WriteString(footer(written, moreThan, shortened, hit, cellLimit, d, refine))
-	default:
-		b.WriteString(footer(written, "", shortened, hit, cellLimit, d, refine))
-	}
-	return b.String(), nil
+	return b.String() + end, nil
 }
 
 // Fit joins lines into a text of at most maxBytes-reserve bytes, reserve being what the caller adds to it. When they
