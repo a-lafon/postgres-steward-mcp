@@ -21,6 +21,8 @@ func TestInvalidArguments(t *testing.T) {
 	} {
 		test.Equal(t, c.Fails(t, "get_top_queries", args), want)
 	}
+	// The defaults are valid: only the missing server stops the call.
+	test.Contains(t, c.Fails(t, "get_top_queries", nil), "ERROR: cannot connect to the database: ")
 }
 
 // A name cannot forge a line of the prefix. The query is cut at 500 characters whatever --max-cell, which holds for the
