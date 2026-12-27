@@ -297,7 +297,13 @@ Four agent skills, in [`skills/`](skills), each a `SKILL.md` that the client loa
 | [`pg-incident`](skills/pg-incident/SKILL.md) | the database is slow or blocked now | finds the root of a blocking chain, not its victims; gives the `pg_cancel_backend` or `pg_terminate_backend` command for a person to run, written for one transaction: it does nothing once that transaction is over |
 | [`pg-migration-review`](skills/pg-migration-review/SKILL.md) | a migration is about to run in production | the lock each statement takes, the table sizes, the open transactions it would wait behind, and the safe rewrite |
 
-`setup` installs them. By hand, copy each directory of `skills/` into your client's skills directory (`~/.claude/skills`, `~/.codex/skills`, `~/.copilot/skills`, `~/.gemini/skills`, …). They need this server to be configured; none of them writes to the database.
+`setup` and the plugin install them. For any other client that reads agent skills, such as Cursor or VS Code:
+
+```sh
+npx skills add a-lafon/postgres-steward-mcp
+```
+
+[This tool](https://github.com/vercel-labs/skills) needs Node.js 22.20 or later and sends anonymous usage data, unless you set `DISABLE_TELEMETRY=1`. The skills need this server to be configured; none of them writes to the database.
 
 ## Quick start with Claude Code
 

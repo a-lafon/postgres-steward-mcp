@@ -10,6 +10,7 @@ PostgreSQL 14 to 18. Ten tools: list_schemas, list_objects, get_object_details, 
 - [Connect Codex to PostgreSQL, read-only](https://a-lafon.github.io/postgres-steward-mcp/codex/)
 - [Cursor, VS Code and Claude Desktop](https://a-lafon.github.io/postgres-steward-mcp/cursor/): the JSON entry and where it goes
 - [Find slow PostgreSQL queries with Claude Code](https://a-lafon.github.io/postgres-steward-mcp/find-slow-queries/): step by step, from pg_stat_statements to the index
+- [Is this PostgreSQL migration safe to run in production?](https://a-lafon.github.io/postgres-steward-mcp/postgres-migration-locks/): which ALTER TABLE and CREATE INDEX statements stop reads or writes, measured on PostgreSQL 14 to 19, and the safe way to write each one
 - [Is it safe to give Claude Code access to a production database?](https://a-lafon.github.io/postgres-steward-mcp/claude-code-production-database/): five questions, and six steps to take first
 - [A read-only PostgreSQL role for an AI agent](https://a-lafon.github.io/postgres-steward-mcp/read-only-role/): the SQL, and five traps that let a read-only role write
 - [Replace @modelcontextprotocol/server-postgres](https://a-lafon.github.io/postgres-steward-mcp/server-postgres-alternative/): why it is unsafe, and the one-line switch
@@ -19,6 +20,7 @@ PostgreSQL 14 to 18. Ten tools: list_schemas, list_objects, get_object_details, 
 
 ## Reference
 
+- [Agent skills](https://github.com/a-lafon/postgres-steward-mcp/tree/main/skills): slow query, index audit, incident, migration review. Install them alone with `npx skills add a-lafon/postgres-steward-mcp`
 - [README](https://raw.githubusercontent.com/a-lafon/postgres-steward-mcp/main/README.md): setup, tools, flags, output format, security model
 - [Threat model](https://raw.githubusercontent.com/a-lafon/postgres-steward-mcp/main/THREAT-MODEL.md): what remains possible when the agent is wrong or manipulated
 - [Migration](https://raw.githubusercontent.com/a-lafon/postgres-steward-mcp/main/MIGRATION.md): from crystaldba/postgres-mcp and postgres-dba-mcp

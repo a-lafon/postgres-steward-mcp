@@ -34,6 +34,8 @@ env = { DATABASE_URI = "postgres://steward_observer@localhost:5432/app" }
 
 The URI holds no password: the server reads it from `~/.pgpass`, as `psql` does.
 
+Neither brings the four skills. To add them: `npx skills add a-lafon/postgres-steward-mcp`.
+
 ## The time limit
 
 Codex stops waiting for a tool after 60 seconds (`tool_timeout_sec`), and Postgres Steward stops a statement after 30. If you raise the second with `--statement-timeout`, raise the first in the same entry too.

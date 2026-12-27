@@ -62,12 +62,18 @@ For a team, put the server in the `.mcp.json` of the repository. Each person set
 
 `claude mcp list` says whether the server starts.
 
+This entry does not bring the four skills. To add them:
+
+```sh
+npx skills add a-lafon/postgres-steward-mcp
+```
+
 ## What to ask
 
 - "Which queries cost the most on this database?"
 - "Find the slowest queries and suggest safe index improvements": [step by step](../find-slow-queries/)
 - "Production is slow right now: who is blocking whom?"
-- "Is this migration safe to run in production?", with the file
+- "Is this migration safe to run in production?", with the file: [what each statement stops](../postgres-migration-locks/)
 
 The last three each start a skill: `pg-index-audit`, `pg-incident` and `pg-migration-review`. The fourth, `pg-slow-query`, works on one query you give it.
 

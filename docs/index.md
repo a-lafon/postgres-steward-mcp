@@ -53,6 +53,7 @@ Nothing. It is open source under the MIT license, runs on your machine and needs
 ## Read next
 
 - [Find slow PostgreSQL queries with Claude Code](find-slow-queries/), step by step
+- [Is this PostgreSQL migration safe to run in production?](postgres-migration-locks/) What each statement stops, measured on PostgreSQL 14 to 19
 - [Is it safe to give Claude Code access to a production database?](claude-code-production-database/)
 - [Switch from the archived @modelcontextprotocol/server-postgres](server-postgres-alternative/), in one line
 - [Postgres MCP servers compared](compare/)
