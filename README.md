@@ -21,7 +21,7 @@ Four optional [agent skills](#skills) turn its tools into DBA workflows.
 
 [Install](#install) · [Setup](#setup) · [Read-only role](#read-only-role) · [Skills](#skills) · [Tools](#tools) · [Flags](#flags) · [Security model](#security-model) · [How it compares](#how-it-compares-with-other-postgres-mcp-servers)
 
-> On GitHub, this page follows the `main` branch, which can be ahead of the latest release. Each release keeps its own README on its tag: [releases](https://github.com/a-lafon/postgres-steward-mcp/releases).
+> On GitHub, this page follows the `main` branch, which can be ahead of the latest release. The [website](https://a-lafon.github.io/postgres-steward-mcp/) describes the latest release, and each release keeps its own README on its tag: [releases](https://github.com/a-lafon/postgres-steward-mcp/releases).
 
 ## How it works
 
