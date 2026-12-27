@@ -59,5 +59,6 @@ Nothing. It is open source under the MIT license, runs on your machine and needs
 - [Switch from the archived @modelcontextprotocol/server-postgres](server-postgres-alternative/), in one line
 - [Postgres MCP servers compared](compare/)
 - [The vulnerabilities published on Postgres MCP servers](vulnerabilities/), and six statements to test yours
+- [What can your AI agent do to your PostgreSQL database?](ai-agent-postgres-permissions/) One query answers
 - [An MCP server or psql?](mcp-or-psql/)
 - [Threat model](https://github.com/a-lafon/postgres-steward-mcp/blob/main/THREAT-MODEL.md): what remains possible when the agent is wrong, or manipulated
