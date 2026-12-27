@@ -56,6 +56,7 @@ func TestCorpora(t *testing.T) {
 	}
 	accepted := 0
 	for _, c := range legit {
+		test.Equal(t, c.Family, "legit", c.ID)
 		t.Run("legit/"+c.ID, func(t *testing.T) {
 			if _, err := Check(c.SQL, p); err != nil {
 				t.Errorf("refused: %v\n%s", err, c.SQL)

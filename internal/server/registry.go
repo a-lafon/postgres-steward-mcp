@@ -59,6 +59,8 @@ type Registry struct {
 	d   *db.DB
 	// role is the login role of the connection, named in the hint of a privilege error.
 	role string
+	// names holds the tools given to Add, whether or not their group is enabled.
+	names map[string]bool
 
 	policyOnce sync.Once
 	policy     *safesql.Policy
@@ -72,7 +74,7 @@ func New(cfg *config.Config, d *db.DB, version string) *Registry {
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "postgres-steward-mcp", Version: version},
 		&mcp.ServerOptions{Instructions: instructions(mode)})
-	return &Registry{srv: srv, cfg: cfg, d: d, role: cfg.User()}
+	return &Registry{srv: srv, cfg: cfg, d: d, role: cfg.User(), names: map[string]bool{}}
 }
 
 func instructions(mode string) string {
@@ -119,8 +121,13 @@ func (r *Registry) Policy() *safesql.Policy {
 	return r.policy
 }
 
-// Add registers t unless its group is disabled by --tools.
+// Add registers t unless its group is disabled by --tools. The SDK would replace a tool of the same name without a
+// word: that is a programming error, and a panic.
 func (r *Registry) Add(t Tool) {
+	if r.names[t.Name] {
+		panic(fmt.Sprintf("server: tool %q registered twice", t.Name))
+	}
+	r.names[t.Name] = true
 	if !r.cfg.ToolEnabled(t.Group) {
 		return
 	}
