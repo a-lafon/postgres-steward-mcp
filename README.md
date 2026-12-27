@@ -380,7 +380,7 @@ Codex stops waiting for a tool after `tool_timeout_sec` (60 s by default). If yo
 
 The integration tests run on every pull request, on PostgreSQL 14 to 18:
 
-- **143 attack statements**, each refused in restricted mode with no side effect, as a read-only role and as a superuser ([testdata/safesql/attacks.sql](testdata/safesql/attacks.sql));
+- **155 attack statements**, each refused in restricted mode with no side effect, as a read-only role and as a superuser, among them read-only bypasses published against other Postgres MCP servers, with their source ([testdata/safesql/attacks.sql](testdata/safesql/attacks.sql));
 - **61 attempts** to bring planted values into a tool result, with the roles that `role` creates: each must end as its case states, the value stopped or appearing ([Production data](#production-data)).
 
 PostgreSQL 14 or later is needed. On an older server, the tools, `setup` and `--require-observer` answer `PostgreSQL 14 or later is needed: this server is PostgreSQL <version>` and run nothing.
