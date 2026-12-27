@@ -62,8 +62,8 @@ func (c *Client) Tools(t testing.TB) []*mcp.Tool {
 	return res.Tools
 }
 
-// Call calls tool and returns its text, and whether it is an error. args is the text of a JSON object, or a value that
-// marshals to one.
+// Call calls tool and returns its text, the whole content of a result, and whether it is an error. args is the text of
+// a JSON object, or a value that marshals to one.
 func (c *Client) Call(t testing.TB, tool string, args any) (text string, isErr bool) {
 	t.Helper()
 	if s, ok := args.(string); ok {
@@ -71,6 +71,9 @@ func (c *Client) Call(t testing.TB, tool string, args any) (text string, isErr b
 	}
 	res, err := c.Session.CallTool(context.Background(), &mcp.CallToolParams{Name: tool, Arguments: args})
 	test.NoErr(t, err)
+	if len(res.Content) != 1 || res.StructuredContent != nil {
+		t.Fatalf("%s %v returned %d contents and structured content %v, want one text", tool, args, len(res.Content), res.StructuredContent)
+	}
 	return res.Content[0].(*mcp.TextContent).Text, res.IsError
 }
 

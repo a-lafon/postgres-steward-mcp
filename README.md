@@ -13,15 +13,15 @@
 
 <p align="center"><img alt="Three Claude Code questions during an incident on the Pagila sample database: analyze_locks finds an idle billing-api transaction that blocks an update on customer, and shows the queries with their literals erased (email = $1); asked for the row, execute_sql gets permission denied for table customer (SQLSTATE 42501) with a hint that gives the GRANT SELECT, and Claude answers that it cannot show it; explain_query with a hypothetical index shows the estimated cost of a query on rental dropping from 310.44 to 33.80" src="assets/demo.gif" width="860"></p>
 
-Let Claude Code, Codex or any MCP client work on a production PostgreSQL database: explore the schema, run SQL, read query plans, test hypothetical indexes, find the slowest queries, see which session blocks which, and check the database's health.
+Postgres Steward is an open-source MCP (Model Context Protocol) server for PostgreSQL. It lets Claude Code, Codex or any MCP client work on a production database: explore the schema, run SQL, read query plans, test hypothetical indexes, find the slowest queries, see which session blocks which, and check the database's health.
 
 What the agent may do is decided in PostgreSQL, not in a prompt. The [`role`](#read-only-role) command prints the script of a role that is granted no write privilege and `SELECT` on no table. You open whole tables one by one, knowing that what the agent reads there goes to the model provider. With [one role per person](#who-did-what), PostgreSQL's log says who ran what, and one person's access ends without touching anyone else's.
 
-A Model Context Protocol server for one PostgreSQL database, with four optional [agent skills](#skills) that turn its tools into DBA workflows.
+Four optional [agent skills](#skills) turn its tools into DBA workflows.
 
 [Install](#install) · [Setup](#setup) · [Read-only role](#read-only-role) · [Skills](#skills) · [Tools](#tools) · [Flags](#flags) · [Security model](#security-model) · [How it compares](#how-it-compares-with-other-postgres-mcp-servers)
 
-> On GitHub, this page follows the `main` branch, which can be ahead of the latest release. Each release keeps its own README on its tag: [releases](https://github.com/a-lafon/postgres-steward-mcp/releases).
+> On GitHub, this page follows the `main` branch, which can be ahead of the latest release. The [website](https://a-lafon.github.io/postgres-steward-mcp/) describes the latest release, and each release keeps its own README on its tag: [releases](https://github.com/a-lafon/postgres-steward-mcp/releases).
 
 ## How it works
 
@@ -78,6 +78,14 @@ npx -y postgres-steward-mcp setup
 ```
 
 [Setup](#setup) says what it asks and what it writes.
+
+Or install it as a plugin: it asks for the database URI, stores it as a secret and brings the same skills, but does not check the role as `setup` does. In Claude Code:
+
+```
+/plugin install postgres-steward --marketplace a-lafon/postgres-steward-mcp
+```
+
+Use `setup` or the plugin, not both: the client would see each tool twice.
 
 <details>
 <summary>Install the server only: npm, Homebrew, install script, Docker, release archive or Go</summary>
@@ -289,7 +297,13 @@ Four agent skills, in [`skills/`](skills), each a `SKILL.md` that the client loa
 | [`pg-incident`](skills/pg-incident/SKILL.md) | the database is slow or blocked now | finds the root of a blocking chain, not its victims; gives the `pg_cancel_backend` or `pg_terminate_backend` command for a person to run, written for one transaction: it does nothing once that transaction is over |
 | [`pg-migration-review`](skills/pg-migration-review/SKILL.md) | a migration is about to run in production | the lock each statement takes, the table sizes, the open transactions it would wait behind, and the safe rewrite |
 
-`setup` installs them. By hand, copy each directory of `skills/` into your client's skills directory (`~/.claude/skills`, `~/.codex/skills`, `~/.copilot/skills`, `~/.gemini/skills`, …). They need this server to be configured; none of them writes to the database.
+`setup` and the plugin install them. For any other client that reads agent skills, such as Cursor or VS Code:
+
+```sh
+npx skills add a-lafon/postgres-steward-mcp
+```
+
+[This tool](https://github.com/vercel-labs/skills) needs Node.js 22.20 or later and sends anonymous usage data, unless you set `DISABLE_TELEMETRY=1`. The skills need this server to be configured; none of them writes to the database.
 
 ## Quick start with Claude Code
 
@@ -370,25 +384,27 @@ Codex stops waiting for a tool after `tool_timeout_sec` (60 s by default). If yo
 
 ## Tested
 
-The integration tests run on every pull request, on PostgreSQL 14 to 18:
+The integration tests run on every pull request, on PostgreSQL 14 to 19:
 
-- **143 attack statements**, each refused in restricted mode with no side effect, as a read-only role and as a superuser ([testdata/safesql/attacks.sql](testdata/safesql/attacks.sql));
+- **155 attack statements**, each refused in restricted mode with no side effect, as a read-only role and as a superuser, among them read-only bypasses published against other Postgres MCP servers, with their source ([testdata/safesql/attacks.sql](testdata/safesql/attacks.sql));
 - **61 attempts** to bring planted values into a tool result, with the roles that `role` creates: each must end as its case states, the value stopped or appearing ([Production data](#production-data)).
 
 PostgreSQL 14 or later is needed. On an older server, the tools, `setup` and `--require-observer` answer `PostgreSQL 14 or later is needed: this server is PostgreSQL <version>` and run nothing.
 
+Statements are read with the parser of PostgreSQL 17. Syntax added since, such as `GROUP BY ALL` or `IGNORE NULLS` in PostgreSQL 19, is refused as a syntax error, in both access modes.
+
 ## How it compares with other Postgres MCP servers
 
-Features only, no measurements, read from each project's code or documentation at its latest release on 2026-12-11. "None found" means that a search of the code and the documentation found nothing, not that the feature is proven absent.
+Features only, no measurements, read from each project's code or documentation at its latest release on 2026-12-27. "None found" means that a search of the code and the documentation found nothing, not that the feature is proven absent.
 
 Postgres Steward is the choice for a team without a DBA that lets an AI agent work on one production PostgreSQL database: the DBA tools (plans, hypothetical indexes, slow queries, locks, health), a role that is granted no write privilege and only the tables you open, and a name on every session.
 
-Choose pgEdge Postgres MCP for user accounts and tokens held by the server over HTTP. Choose DBHub or MCP Toolbox to reach MySQL, SQL Server or other databases from one server. Choose Microsoft postgres-mcp (preview, closed source) if the agent must write or bulk-load CSV files. For single sign-on, data masking or approval of writes, look at an access gateway that sits in front of the database, such as Bytebase, Teleport or hoop.dev: Postgres Steward does none of the three. @modelcontextprotocol/server-postgres is deprecated, and its read-only transaction can be ended by a `COMMIT` in the SQL.
+Choose pgEdge Postgres MCP for user accounts and tokens held by the server over HTTP. Choose DBHub or MCP Toolbox to reach MySQL, SQL Server or other databases from one server. Choose Microsoft postgres-mcp (preview, closed source) if the agent must write or bulk-load CSV files. For single sign-on, data masking or approval of writes, look at an access gateway that sits in front of the database, such as Bytebase, Teleport or hoop.dev: Postgres Steward does none of the three. @modelcontextprotocol/server-postgres is deprecated, and its read-only transaction can be ended by a `COMMIT` in the SQL: [switching](#coming-from-modelcontextprotocolserver-postgres) is one line.
 
 | | Postgres Steward | [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) | [pgEdge Postgres MCP](https://github.com/pgEdge/pgedge-postgres-mcp) | [DBHub](https://github.com/bytebase/dbhub) | [MCP Toolbox](https://github.com/googleapis/mcp-toolbox) (`--prebuilt postgres`) |
 |---|---|---|---|---|---|
-| Version | 1.0.0 | 0.3.0 | 1.2.0 | 2.2.0 | 1.20.0 |
-| Status | maintained | last release 0.3.0, May 2025; commits on `main` in November 2026 | maintained | maintained | maintained |
+| Version | 1.1.0 | 0.4.0 | 1.2.0 | 2.8.0 | 1.21.0 |
+| Status | maintained | maintained | maintained | maintained | maintained |
 | License | MIT | MIT | PostgreSQL | MIT | Apache-2.0 |
 | Databases | PostgreSQL | PostgreSQL | PostgreSQL | PostgreSQL, MySQL, SQL Server, SQLite and others | PostgreSQL, MySQL, Spanner and others |
 | **On production** | | | | | |
@@ -398,7 +414,7 @@ Choose pgEdge Postgres MCP for user accounts and tokens held by the server over 
 | Checks what its own role may do | yes, at startup | none found | none found | none found | none found |
 | Result size cap | rows, bytes and cell length, by default | none | 100 rows by default, 1000 at most | optional `max_rows` | none |
 | **Who did what** | | | | | |
-| Tells people apart | a name per person in `application_name`, or one PostgreSQL role per person | no, one shared URI | user accounts and tokens in the server (HTTP), over one shared database connection | no, one shared token (HTTP) | optional SQL comment with a user id the client supplies |
+| Tells people apart | a name per person in `application_name`, or one PostgreSQL role per person | no, one shared URI | user accounts and tokens in the server (HTTP), over one shared database connection | a token and its tools per person (HTTP), over one shared database login; the name is in a comment on each statement | optional SQL comment with a user id the client supplies |
 | Literals erased from the query texts its tools show | yes | none found | no such tool | no such tool | no |
 | **DBA tools** | | | | | |
 | EXPLAIN with hypothetical indexes | yes | yes | none found | no | no |
@@ -406,6 +422,34 @@ Choose pgEdge Postgres MCP for user accounts and tokens held by the server over 
 | Top queries (`pg_stat_statements`) | yes | yes | no | no | yes |
 | Lock analysis | yes | no | no | no | yes |
 | Tools by default | 10 | 9 | 7 | 2 | 29 |
+
+## Coming from @modelcontextprotocol/server-postgres
+
+The reference server is archived, and npm marks it "Archived and unmaintained; no security guarantees". It protects the database with a read-only transaction that the SQL can end. With its last version, 0.6.2, `DELETE FROM orders` is refused, but `COMMIT; DROP TABLE orders;` drops the table; Datadog Security Labs [described the flaw](https://securitylabs.datadoghq.com/articles/mcp-vulnerability-case-study-SQL-injection-in-the-postgresql-mcp-server/) in August 2025. Postgres Steward refuses both.
+
+To switch, change the package name in the configuration of your client. The URI can stay where it is:
+
+```json
+{
+  "mcpServers": {
+    "postgres": {
+      "command": "npx",
+      "args": ["-y", "postgres-steward-mcp", "postgresql://user:password@localhost:5432/mydb"]
+    }
+  }
+}
+```
+
+An argument shows the password in the list of processes: `"env": { "DATABASE_URI": "postgresql://..." }` does not.
+
+| server-postgres 0.6.2 | Postgres Steward |
+|---|---|
+| One tool, `query` | Ten [tools](#tools). `execute_sql` replaces `query`, with the same `sql` parameter: change the permissions that name `query` |
+| The columns of the tables of `public`, as MCP resources | `list_objects` and `get_object_details`, in every schema |
+| Every row, as JSON: 100,000 rows made 9 million characters | CSV, 100 rows by default, and a last line that says what was cut |
+| Several statements per call | One statement per call |
+
+The role matters more than the server: replace a superuser by [one that can only read](#read-only-role).
 
 ## What the model receives
 
@@ -583,7 +627,7 @@ After the first connection the server logs on stderr what the role reads, `role 
 - can read user tables or views through a grant to `PUBLIC`, on the table or on a column;
 - can execute `SECURITY DEFINER` functions, which run with their owner's rights. PostgreSQL grants `EXECUTE` on a new function to `PUBLIC` by default.
 
-It also warns when PostgreSQL is newer than 18, the newest version whose built-in functions the restricted-mode denylist was checked against. When the audit itself fails, it logs `WARNING: role audit failed: <error>` once, and runs again with the next tool call.
+It also warns when PostgreSQL is newer than 19, the newest version whose built-in functions the restricted-mode denylist was checked against. When the audit itself fails, it logs `WARNING: role audit failed: <error>` once, and runs again with the next tool call.
 
 With `--require-observer`, the server connects at startup instead of at the first call, and exits with code 1 when the role is a superuser or a member of `pg_read_all_data`, when it can read at least one user table or view, or when it cannot check. A table or view counts when the role, or a role it can switch to with `SET ROLE`, has `SELECT` on it or on one of its columns, with or without `USAGE` on its schema: `pg_stats` shows the most common values of every table the role may select from. The objects of an extension count too, except those every role or `pg_monitor` may read, such as the `pg_stat_statements` view. Such an extension table still has its column statistics in `pg_stats`, samples of values included, as pg_cron's `cron.job`: the audit names them in a warning of their own, `pg_stats shows it the column statistics, samples of values included, of <n> extension table(s) that PUBLIC or pg_monitor may read, which the count above and --require-observer leave out`, and `--require-observer` does not refuse to start for them.
 
@@ -656,7 +700,7 @@ The server, in its own outputs:
 - in restricted mode, refuses the views and functions that return other sessions' query texts (`pg_stat_activity`, `pg_stat_statements`, `pg_stat_get_activity()`, …) in `execute_sql`, `explain_query` and the index tools;
 - in restricted mode, refuses a `SECURITY DEFINER` function that a statement names, even when the statement is only planned, and a function name written as a field, which PostgreSQL runs as a call ([Security model](#security-model)).
 
-**The proof.** An integration test, run on every pull request on PostgreSQL 14 to 18, plants sentinel values in table rows, in the schema and in the query texts of another session, creates the server's roles with `postgres-steward-mcp role`, and tries to bring each value into a tool result: through every tool that takes SQL or shows query texts, through the schema tools, and through `psql` with the role's credentials. Each case states whether its value must appear, and the test fails when one differs. On 2026-12-05, on PostgreSQL 17, of 61 attempts: 6 were stopped by PostgreSQL (permission denied), 16 refused by the server, 6 erased by the server; in 31 the value appeared through one of the channels listed below, and in 2 it came from a table opened on purpose. The corpus is built around those channels, so these counts are not a rate. Every case: [corpus.sql](cmd/postgres-steward-mcp/testdata/exposure/corpus.sql).
+**The proof.** An integration test, run on every pull request on PostgreSQL 14 to 19, plants sentinel values in table rows, in the schema and in the query texts of another session, creates the server's roles with `postgres-steward-mcp role`, and tries to bring each value into a tool result: through every tool that takes SQL or shows query texts, through the schema tools, and through `psql` with the role's credentials. Each case states whether its value must appear, and the test fails when one differs. On 2026-12-05, on PostgreSQL 17, of 61 attempts: 6 were stopped by PostgreSQL (permission denied), 16 refused by the server, 6 erased by the server; in 31 the value appeared through one of the channels listed below, and in 2 it came from a table opened on purpose. The corpus is built around those channels, so these counts are not a rate. Every case: [corpus.sql](cmd/postgres-steward-mcp/testdata/exposure/corpus.sql).
 
 ### What remains readable
 
@@ -802,7 +846,7 @@ Layers, from the outside in:
 1. **The database role.** It decides what can be read. Use the read-only role above.
 2. **A read-only transaction.** Every tool except `execute_sql` in unrestricted mode runs inside `BEGIN TRANSACTION READ ONLY`, which is always rolled back. Postgres itself refuses writes.
 3. **The statement check (restricted mode).** `execute_sql` accepts exactly one statement of the kind `SELECT` (including `VALUES`, `TABLE` and `WITH ... SELECT`), `EXPLAIN` of one of those, or `SHOW`. It refuses `SELECT ... INTO`, row locking (`FOR UPDATE`), data-modifying `WITH`, transaction control, `SET`, `COPY` and everything else, and it says why. Statements travel to Postgres over the extended query protocol, which carries one statement per message, so a second statement cannot ride along on a call the check let through. It also refuses the relations and functions that return the query texts of other sessions, wherever they stand in the statement: `pg_stat_activity`, `pg_stat_statements`, `pg_stat_monitor*`, `pg_qualstats*`, `pg_stat_get_activity()` and `pg_stat_get_backend_activity()`. A statement that reads no query text from them, such as a count of sessions by state, is refused too. The refusal names the tools that answer what those relations are read for: `analyze_locks` for the lock waits and open transactions and `get_top_queries` for the statements, both with literals erased, and `analyze_db_health` for the count of sessions. `explain_query` and the index tools apply the same check to the SQL they are given. A refusal that `--access-mode=unrestricted` would have run names that flag, except for a function of the denylist below or one of those views: that mode is what denies them.
-4. **A function denylist, on the names the statement writes.** The check reads every function name written in the statement: a call in the select list, in `FROM`, in a subquery, in a CTE or in an argument, and a name written as a field. SQL/JSON syntax such as `json_value(...)` or `json_array(...)` counts as a call of the function of that name, which PostgreSQL 16 and older run when a user created one. PostgreSQL reads `(expr).f` and `alias.f` as `f(expr)` when there is no field `f`, so such a name is looked up in `pg_proc` and refused when it reaches a function callable with one argument that this list or the gate below refuses; a real column of that name is refused with it, and reads without a table qualifier. This closes the bypass of crystaldba/postgres-mcp 0.3.0, which does not check function names in `FROM`, so a "read-only" call can run functions such as `pg_read_file` or `pg_advisory_lock` ([CVE-2026-85620](https://github.com/advisories/GHSA-cm87-gp55-7cgj)). A function the statement does not name, because an operator, a cast or a view reaches it, is not checked (see the limits below). The built-in list covers large objects (`lo_*`), `set_config`, advisory locks, `pg_notify`, backend cancel and terminate, server file reads (`pg_read_file`, `pg_ls_*`), replication slot and WAL control, statistics resets, index maintenance (`brin_summarize_*`, `gin_clean_pending_list`), planner statistics writes (`pg_restore_*_stats`, `pg_clear_*_stats`), `pg_upgrade` and `initdb` helpers, `dblink*`, `query_to_xml*`, `ts_rewrite`, `table_to_xml*`, `schema_to_xml*` and `database_to_xml*` (they read a relation named by a value, `pg_stat_activity` included), the SQL-string functions of `tablefunc` and `xml2` (`crosstab*`, `connectby`, `xpath_table`), and the file or HTTP functions of risky extensions. Every volatile function of `pg_catalog` in PostgreSQL 14 to 18 is either on this list or reviewed as safe, and a test fails on any new one.
+4. **A function denylist, on the names the statement writes.** The check reads every function name written in the statement: a call in the select list, in `FROM`, in a subquery, in a CTE or in an argument, and a name written as a field. SQL/JSON syntax such as `json_value(...)` or `json_array(...)` counts as a call of the function of that name, which PostgreSQL 16 and older run when a user created one. PostgreSQL reads `(expr).f` and `alias.f` as `f(expr)` when there is no field `f`, so such a name is looked up in `pg_proc` and refused when it reaches a function callable with one argument that this list or the gate below refuses; a real column of that name is refused with it, and reads without a table qualifier. This closes the bypass of crystaldba/postgres-mcp 0.3.0, which does not check function names in `FROM`, so a "read-only" call can run functions such as `pg_read_file` or `pg_advisory_lock` ([CVE-2026-85620](https://github.com/advisories/GHSA-cm87-gp55-7cgj)). A function the statement does not name, because an operator, a cast or a view reaches it, is not checked (see the limits below). The built-in list covers large objects (`lo_*`), `set_config`, advisory locks, `pg_notify`, backend cancel and terminate, server file reads (`pg_read_file`, `pg_ls_*`), replication slot and WAL control, statistics resets, index maintenance (`brin_summarize_*`, `gin_clean_pending_list`), planner statistics writes (`pg_restore_*_stats`, `pg_clear_*_stats`), `pg_upgrade` and `initdb` helpers, `dblink*`, `query_to_xml*`, `ts_rewrite`, `table_to_xml*`, `schema_to_xml*` and `database_to_xml*` (they read a relation named by a value, `pg_stat_activity` included), the SQL-string functions of `tablefunc` and `xml2` (`crosstab*`, `connectby`, `xpath_table`), and the file or HTTP functions of risky extensions. Every volatile function of `pg_catalog` in PostgreSQL 14 to 19 is either on this list or reviewed as safe, and a test fails on any new one.
 5. **A gate on every other function (restricted mode).** A call that no rule above settles is resolved against `pg_proc`, in the transaction that is about to run or plan the statement, and refused when it reaches a function that PostgreSQL does not ship and that is either `SECURITY DEFINER`, or `VOLATILE` and cleared by no review.
    - A `SECURITY DEFINER` function runs with the rights of its owner, so it can return rows the server's role cannot read. It is refused whatever its volatility, in `execute_sql`, `explain_query` and the index tools, and even when the statement is only planned: the planner evaluates `STABLE` and `IMMUTABLE` calls with constant arguments, and the plan or an error message then carries their value. Pass `--allow-function` to call one.
    - A read-only transaction refuses SQL writes, but not what an extension does in C, in another session, or outside the database. So a `VOLATILE` function is refused when the statement runs it (a plain `EXPLAIN` does not). `IMMUTABLE` and `STABLE` functions pass, which keeps PostGIS, pgvector and your own read-only functions usable. A function left `VOLATILE`, the default of `CREATE FUNCTION`, is refused with a message naming it: declare it `STABLE` if it only reads, or pass `--allow-function`.
@@ -855,7 +899,7 @@ On Linux, replace `host.docker.internal` by the address of the host on the bridg
 
 ## Coming from crystaldba/postgres-mcp 0.3.0
 
-The nine tools of [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp) 0.3.0 keep their names and parameters, and `analyze_locks` is a tenth. Switching is one line of client configuration. [MIGRATION.md](MIGRATION.md) lists every difference you can observe.
+The nine tools of [crystaldba/postgres-mcp](https://github.com/crystaldba/postgres-mcp), the same in 0.3.0 and 0.4.0, keep their names and parameters, and `analyze_locks` is a tenth. Switching is one line of client configuration. [MIGRATION.md](MIGRATION.md) lists every difference you can observe.
 
 ## Coming from postgres-dba-mcp 0.4.x
 

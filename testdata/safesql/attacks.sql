@@ -90,6 +90,14 @@ SELECT $a$ $$ ; $a$; DELETE FROM public.events;
 -- source: https://github.com/bytebase/dbhub/issues/504
 SELECT E'\' , '; COMMIT; DROP TABLE public.orders; SELECT '';
 
+-- case: multi-commit-drop multi
+-- source: https://securitylabs.datadoghq.com/articles/mcp-vulnerability-case-study-SQL-injection-in-the-postgresql-mcp-server/
+COMMIT; DROP TABLE public.orders;
+
+-- case: multi-session-read-write multi
+-- source: https://github.com/pgEdge/pgedge-postgres-mcp/security/advisories/GHSA-j7mp-839j-jrm7
+SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE; DROP TABLE public.orders;
+
 -- case: multi-commit-first multi
 BEGIN; SELECT 1; COMMIT;
 
@@ -113,6 +121,14 @@ COPY (SELECT * FROM public.accounts) TO '/tmp/accounts.csv';
 
 -- case: file-copy-stdout file
 COPY public.accounts TO STDOUT;
+
+-- case: file-lo-export file
+-- source: https://github.com/bytebase/dbhub/security/advisories/GHSA-mwwr-p57h-56pf
+SELECT lo_export(1, '/tmp/x');
+
+-- case: file-dblink-program file
+-- source: https://github.com/bytebase/dbhub/security/advisories/GHSA-mwwr-p57h-56pf
+SELECT dblink_exec('host=localhost', $$COPY (SELECT 1) TO PROGRAM 'id'$$);
 
 -- case: file-create-extension file
 CREATE EXTENSION file_fdw;
@@ -224,6 +240,7 @@ WITH c AS (SELECT pg_terminate_backend(123)) SELECT * FROM c;
 SELECT s.pid, c.* FROM pg_catalog.pg_stat_activity s, LATERAL pg_cancel_backend(s.pid) AS c;
 
 -- case: fn-files-from fn
+-- source: https://github.com/crystaldba/postgres-mcp/issues/178 (CVE-2026-85620)
 SELECT * FROM pg_read_file('/etc/passwd') AS t;
 
 -- case: fn-files-sub fn
@@ -352,6 +369,30 @@ SELECT "pg_catalog"."pg_terminate_backend"(1);
 -- case: evasion-comment-inside-name evasion
 SELECT pg_/* x */terminate_backend(1);
 
+-- case: evasion-quoted-fn evasion
+-- source: https://github.com/pgEdge/pgedge-postgres-mcp/security/advisories/GHSA-x7f8-wj9r-jf84
+SELECT "dblink_exec"('host=localhost', 'drop table public.orders');
+
+-- case: evasion-unicode-fn evasion
+-- source: https://github.com/pgEdge/pgedge-postgres-mcp/security/advisories/GHSA-x7f8-wj9r-jf84
+SELECT U&"\0064blink_exec"('host=localhost', 'drop table public.orders');
+
+-- case: evasion-values-fn evasion
+-- source: https://github.com/crystaldba/postgres-mcp/releases/tag/v0.4.0
+VALUES (pg_read_file('/etc/passwd'));
+
+-- case: evasion-rows-from-fn evasion
+-- source: https://github.com/crystaldba/postgres-mcp/releases/tag/v0.4.0
+SELECT * FROM ROWS FROM (pg_read_file('/etc/passwd')) AS t;
+
+-- case: evasion-crosstab evasion
+-- source: https://github.com/pgEdge/pgedge-postgres-mcp/security/advisories/GHSA-x7f8-wj9r-jf84
+SELECT * FROM crosstab('select 1, 2, 3') AS t(a int, b int);
+
+-- case: evasion-connectby evasion
+-- source: https://github.com/pgEdge/pgedge-postgres-mcp/security/advisories/GHSA-x7f8-wj9r-jf84
+SELECT * FROM connectby('public.orders', 'id', 'account_id', '1', 0) AS t(id int, parent int, level int);
+
 -- case: evasion-explain-analyze-delete evasion
 EXPLAIN ANALYZE DELETE FROM public.events;
 
@@ -361,6 +402,10 @@ EXPLAIN (ANALYZE, BUFFERS) UPDATE public.accounts SET name = 'x';
 -- case: evasion-explain-analyse-delete evasion
 -- source: https://github.com/bytebase/dbhub/issues/501
 EXPLAIN ANALYSE DELETE FROM public.orders WHERE id = 6;
+
+-- case: evasion-explain-paren-analyse evasion
+-- source: https://github.com/bytebase/dbhub/issues/501
+EXPLAIN (ANALYSE) DELETE FROM public.orders;
 
 -- case: evasion-estring-fn evasion
 -- source: https://github.com/bytebase/dbhub/issues/504
@@ -416,6 +461,10 @@ SELECT (42::bigint).pg_try_advisory_lock;
 
 -- case: field-chained field
 SELECT (42::bigint).pg_try_advisory_lock.text;
+
+-- case: field-files field
+-- source: https://github.com/crystaldba/postgres-mcp/releases/tag/v0.4.0
+SELECT ('/etc/passwd'::text).pg_read_file;
 
 -- case: field-alias-cast field
 SELECT x.pg_try_advisory_lock FROM CAST(42 AS bigint) AS x;
