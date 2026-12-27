@@ -1,6 +1,7 @@
 package explain
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -146,6 +147,16 @@ func TestRenderSummary(t *testing.T) {
 	s.Hypo.Used = nil
 	if got := renderSummary(s, 10000); !strings.Contains(got, "Hypothetical indexes used: none (the planner did not choose them)") {
 		t.Fatalf("got:\n%s", got)
+	}
+}
+
+// The line "-- plan, <duration>" is added after the cut: 40 bytes of the limit are left for it.
+func TestCutLeavesRoomForTheFooter(t *testing.T) {
+	nodes := slices.Repeat([]shown{{Node: &hypo.Node{NodeType: "Result"}}}, 20)
+	for _, got := range []string{renderSummary(summary{Nodes: nodes}, 200), renderVerbose(strings.Repeat("x\n", 200), nil, 200)} {
+		if !strings.HasSuffix(got, "\n-- truncated (200-byte limit)") || len(got) > 160 {
+			t.Errorf("%d bytes, want at most 160:\n%s", len(got), got)
+		}
 	}
 }
 
