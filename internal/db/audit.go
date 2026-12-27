@@ -113,7 +113,7 @@ FROM (
 
 // newestTestedMajor is the newest PostgreSQL major of the CI matrix, the newest one whose volatile built-in functions
 // the restricted-mode denylist was checked against (TestCatalogVolatileClassified).
-const newestTestedMajor = 18
+const newestTestedMajor = 19
 
 // oldestTestedMajor is the oldest PostgreSQL major of the CI matrix. The role audit names pg_read_all_data, which
 // PostgreSQL 13 does not have, and the denylist was never checked against an older catalog.

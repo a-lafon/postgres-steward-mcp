@@ -3,6 +3,7 @@
   "name": "io.github.a-lafon/postgres-steward-mcp",
   "title": "Postgres Steward",
   "description": "Postgres MCP server you can point at production: slow queries, indexes, locks, read-only by default",
+  "websiteUrl": "https://a-lafon.github.io/postgres-steward-mcp/",
   "repository": {
     "url": "https://github.com/a-lafon/postgres-steward-mcp",
     "source": "github"

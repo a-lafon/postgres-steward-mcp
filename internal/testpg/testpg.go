@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -50,7 +51,8 @@ func Bouncer(t testing.TB) string {
 func dsn(t testing.TB, env, role string, port int) string {
 	t.Helper()
 	d := cmp.Or(os.Getenv(env), fmt.Sprintf("postgres://%s:pgdba@localhost:%d/pgdba?sslmode=disable", role, port))
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	conn, err := pgx.Connect(ctx, d)
 	if err != nil {
 		t.Fatalf("test database unreachable (%s): %v; start the fixture with `docker compose up -d --wait`", env, err)
@@ -147,11 +149,11 @@ func TempDB(t testing.TB) string {
 // the one of another role.
 func Fresh(t testing.TB, stmts ...string) string {
 	t.Helper()
-	dsn := DSN(RO(t), TempDB(t))
-	c := Conn(t, As(dsn, "postgres"))
+	name := TempDB(t)
+	c := Conn(t, DSN(Admin(t), name))
 	Exec(t, c, stmts...)
 	test.NoErr(t, c.Close(context.Background())) // the server counts what the session did once it ends
-	return dsn
+	return DSN(RO(t), name)
 }
 
 // Role creates the login role name, drops it with its grants when the test ends, and returns base for it. A database
