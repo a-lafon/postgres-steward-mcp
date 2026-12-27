@@ -3,6 +3,8 @@ package query
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -46,6 +48,10 @@ func (x *executor) runStatement(ctx context.Context, run txRunner, sql string, s
 		if err != nil {
 			return err
 		}
+		hidden, err := x.db.HiddenRows(ctx, tx)
+		if err != nil {
+			return err
+		}
 		start := time.Now()
 		if st.Kind == safesql.Select {
 			res, err = fetchCursor(ctx, tx, sql, drain, lim, vectors)
@@ -53,9 +59,31 @@ func (x *executor) runStatement(ctx context.Context, run txRunner, sql string, s
 			res, err = collect(ctx, tx, sql, lim, vectors)
 		}
 		res.Elapsed = time.Since(start)
+		res.Prefix = hiddenNote(sql, hidden, x.db.Role())
 		return err
 	})
 	return res, err
+}
+
+// hiddenNote names the tables of sql of which row-level security may hide rows from role, or returns "". PostgreSQL
+// leaves these rows out without a word, and an agent then answers that they do not exist.
+// shortcut: the view of an owner whom a policy limits is not named, ask PostgreSQL about its owner when someone has one.
+func hiddenNote(sql string, hidden map[[2]string]bool, role string) string {
+	if len(hidden) == 0 {
+		return ""
+	}
+	rels, _ := safesql.Relations(sql) // sql has been parsed before
+	var names []string
+	for _, r := range rels {
+		if name := format.Field(r.Name); hidden[[2]string{r.Schema, r.Name}] && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	if names == nil {
+		return ""
+	}
+	return fmt.Sprintf("-- row-level security limits what role %s sees in %s: rows may exist that this result leaves out",
+		format.Field(role), strings.Join(names, ", "))
 }
 
 // fetchCursor declares a cursor on sql and fetches limits.rows+1 rows, so the server computes no more than that.

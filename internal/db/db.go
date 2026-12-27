@@ -157,7 +157,8 @@ type DB struct {
 	// hypopg says whether it is installed, for the releases that find info stale: execute_sql never reads info, and each
 	// of its calls would then cost one more round trip.
 	hypopg  cached[bool]
-	vectors cached[map[uint32]bool] // the answer of VectorTypes
+	vectors cached[map[uint32]bool]    // the answer of VectorTypes
+	hidden  cached[map[[2]string]bool] // the answer of HiddenRows
 
 	audited     atomic.Bool // the role audit has started, and has not failed
 	auditFailed sync.Once   // logs the first failure of the role audit; later ones stay silent
@@ -300,6 +301,47 @@ func (d *DB) VectorTypes(ctx context.Context, t pgx.Tx) (map[uint32]bool, error)
 	}
 	d.vectors.set(types)
 	return types, nil
+}
+
+// hiddenRowsSQL finds the tables of which row-level security may hide rows from the role: those where it applies to the
+// role, unless one policy opens every row to it and none is restrictive. A view with security_invoker hides the same rows
+// as the tables it reads.
+const hiddenRowsSQL = `WITH RECURSIVE hidden AS (
+  SELECT c.oid FROM pg_class c WHERE c.relrowsecurity AND row_security_active(c.oid) AND NOT EXISTS (
+    SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid AND p.polcmd IN ('r', '*')
+      AND EXISTS (SELECT 1 FROM unnest(p.polroles) r WHERE r = 0 OR pg_has_role(r, 'USAGE'))
+    HAVING bool_and(p.polpermissive) AND bool_or(pg_get_expr(p.polqual, p.polrelid) = 'true'))
+  UNION
+  SELECT v.oid FROM hidden h
+    JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = h.oid AND d.classid = 'pg_rewrite'::regclass
+    JOIN pg_rewrite w ON w.oid = d.objid
+    JOIN pg_class v ON v.oid = w.ev_class
+  WHERE EXISTS (SELECT 1 FROM pg_options_to_table(v.reloptions) WHERE option_name = 'security_invoker' AND option_value::bool))
+SELECT n.nspname::text, c.relname::text, pg_table_is_visible(c.oid)
+FROM hidden JOIN pg_class c USING (oid) JOIN pg_namespace n ON n.oid = c.relnamespace`
+
+// HiddenRows returns the tables and views of which row-level security may hide rows from the role, by schema and name,
+// and with an empty schema for those the search_path finds. A stale answer is read again through t, as in VectorTypes.
+func (d *DB) HiddenRows(ctx context.Context, t pgx.Tx) (map[[2]string]bool, error) {
+	if tables, fresh := d.hidden.get(); fresh {
+		return tables, nil
+	}
+	rows, err := Select[struct {
+		Schema, Name string
+		Visible      bool
+	}](ctx, t, hiddenRowsSQL)
+	if err != nil {
+		return nil, err
+	}
+	tables := map[[2]string]bool{}
+	for _, r := range rows {
+		tables[[2]string{r.Schema, r.Name}] = true
+		if r.Visible {
+			tables[[2]string{"", r.Name}] = true
+		}
+	}
+	d.hidden.set(tables)
+	return tables, nil
 }
 
 // tx wraps pgx.Tx so that every statement travels on the extended protocol, which accepts a single statement.
