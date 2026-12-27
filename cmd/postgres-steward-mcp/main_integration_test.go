@@ -317,11 +317,12 @@ func TestRefusalInCallLog(t *testing.T) {
 	testpg.SecurityDefiner(t)
 	p := start(t, testpg.RO(t))
 	p.initialize()
+	// Each rule appears once: waitStderr returns at once on a text that an earlier call has already logged.
 	for _, tt := range []struct{ tool, sql, rule string }{
 		{"execute_sql", "DROP TABLE secret_table", "statement:DROP"},
 		{"execute_sql", "SELECT pg_read_file('secret_file')", "function:pg_read_file"},
 		{"execute_sql", "SELECT secdef_it.peek_stable()", "security-definer:secdef_it.peek_stable"},
-		{"explain_query", "SELECT secdef_it.peek_stable()", "security-definer:secdef_it.peek_stable"},
+		{"explain_query", "SELECT secdef_it.peek_volatile()", "security-definer:secdef_it.peek_volatile"},
 		{"explain_query", "SELECT query FROM pg_stat_activity", "activity:pg_stat_activity"},
 	} {
 		if isErr, text := p.callTool(tt.tool, map[string]any{"sql": tt.sql}); !isErr {
