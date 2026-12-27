@@ -99,7 +99,7 @@ From step 3 on, running the job again does not repair a failure: the GitHub rele
 
 Before a tag:
 
-- `server.json` carries the version of the tag, in `version`, in the image identifier and in the npm package. The workflow checks it first.
+- `server.json` carries the version of the tag, in `version`, in the image identifier and in the npm package. So do the plugin manifests, `.claude-plugin/plugin.json` and `gemini-extension.json`, in `version` and in the npm package they start. The workflow checks them first.
 - The install line of README.md and the header of `install.sh` fetch `install.sh` from that tag, not from `main`: what people pipe into a shell is then the script of a release. The workflow checks it too.
 - `goreleaser release --snapshot --clean` passes locally. It publishes nothing.
 - Each of the six npm packages names this repository and `release.yml` as its trusted publisher on npmjs.com, with "npm publish" allowed. npm discards a new trusted publisher that has not published within 2 days, so add one the day of a release.
