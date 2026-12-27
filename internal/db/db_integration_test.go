@@ -55,8 +55,15 @@ func idle(t testing.TB, d *DB) {
 func TestSettings(t *testing.T) {
 	role := testpg.Role(t, testpg.RO(t), "settings_it")
 	const set = "ALTER ROLE settings_it SET "
-	testpg.Exec(t, testpg.Conn(t, testpg.Admin(t)), set+"bytea_output = 'escape'", set+"client_encoding = 'SJIS'", set+"DateStyle = 'German'",
-		set+"IntervalStyle = 'iso_8601'", set+"standard_conforming_strings = off", set+"TimeZone = 'Asia/Tokyo'", "GRANT pgdba_ro TO settings_it")
+	a := testpg.Conn(t, testpg.Admin(t))
+	testpg.Exec(t, a, set+"bytea_output = 'escape'", set+"client_encoding = 'SJIS'", set+"DateStyle = 'German'",
+		set+"IntervalStyle = 'iso_8601'", set+"TimeZone = 'Asia/Tokyo'", "GRANT pgdba_ro TO settings_it")
+	_, err := a.Exec(context.Background(), set+"standard_conforming_strings = off")
+	if testpg.Get[int](t, a, "SELECT current_setting('server_version_num')::int") >= 190000 {
+		test.Equal(t, testpg.SQLState(err), "0A000", "PostgreSQL 19 refuses the value off")
+	} else {
+		test.NoErr(t, err)
+	}
 	const settings = `SELECT concat_ws(' | ', (SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()),
 		(SELECT string_agg(current_setting(name), ' | ') FROM unnest('{bytea_output,client_encoding,DateStyle,IntervalStyle,standard_conforming_strings,
 			TimeZone,statement_timeout,lock_timeout,idle_in_transaction_session_timeout,transaction_read_only,search_path}'::text[]) AS name),
@@ -190,7 +197,8 @@ func TestSingleStatement(t *testing.T) {
 // the search_path of the URI. The second time, the release knows of hypopg from Info, although an older answer of the
 // catalog, from before the extension was installed, is stored last.
 func TestNothingLeaksToTheNextCall(t *testing.T) {
-	dsn := testpg.Fresh(t, "CREATE SCHEMA ext", "CREATE EXTENSION hypopg SCHEMA ext", "GRANT USAGE ON SCHEMA ext TO pgdba_ro", "CREATE TABLE t (x int)")
+	dsn := testpg.Fresh(t, "CREATE SCHEMA ext", "CREATE EXTENSION hypopg SCHEMA ext", "GRANT USAGE ON SCHEMA ext TO pgdba_ro",
+		"CREATE TABLE t (x int)", "GRANT SELECT ON t TO pgdba_ro") // hypopg 1.4.6 asks for it
 	d := open(t, noAudit, dsn+"&search_path=ext,public")
 	const residue = `SELECT concat_ws(' ', pg_backend_pid(), (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()),
 		(SELECT count(*) FROM hypopg()), (SELECT count(*) FROM pg_prepared_statements), current_setting('work_mem'))`
