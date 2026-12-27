@@ -217,7 +217,8 @@ func TestReplica(t *testing.T) {
 
 // VACUUM FULL writes the new heap through the storage layer: its blocks are not in shared_buffers, and the first
 // sequential scan reads them from disk. The partitions of tree count as one table, only three of the four large tables
-// are named, and the one block of tiny is far below the 10 % of a culprit.
+// are named, and the one block of tiny is far below the 10 % of a culprit. PostgreSQL 14 also counts as reads the blocks
+// that an INSERT adds: the share of tree is then 40 %.
 func TestBufferCulprits(t *testing.T) {
 	test.Swap(t, &cacheHitThreshold, 1.01) // the hit rate depends on the inserts: any one is below
 	dsn := testpg.Fresh(t,
@@ -233,7 +234,7 @@ func TestBufferCulprits(t *testing.T) {
 	test.Eventually(t, "the reads of every table", func() bool {
 		return testpg.Get[int](t, c, "SELECT count(*) FROM pg_statio_user_tables WHERE heap_blks_read > 0") == 6
 	})
-	test.Match(t, call(t, dsn, "buffer"), `^buffer       ! table cache hit [\d.]+% \(below 101%\): public\.tree 39% of disk reads, \d+ seq scans; `+
+	test.Match(t, call(t, dsn, "buffer"), `^buffer       ! table cache hit [\d.]+% \(below 101%\): public\.tree (39|40)% of disk reads, \d+ seq scans; `+
 		`public\.t1 19% of disk reads, \d+ seq scans?; public\.t2 19% of disk reads, \d+ seq scans?$`)
 }
 
