@@ -130,6 +130,7 @@ func TestDuplicateIndexes(t *testing.T) {
 		want string // "index>covering", in the order of the report
 	}{
 		{"prefix", []indexInfo{idx("a1", "a"), idx("a2", "a b")}, "a1>a2"},
+		{"covered twice, reported once", []indexInfo{idx("a1", "a"), idx("a2", "a b"), idx("a3", "a c")}, "a1>a2"},
 		{"not a prefix", []indexInfo{idx("b1", "b"), idx("a2", "a b")}, ""},
 		{"same columns: the greater name", []indexInfo{idx("i1", "a"), idx("i2", "a")}, "i2>i1"},
 		{"same columns: not the unique one", []indexInfo{idx("i1", "a b"), idx("u", "a b", unique)}, "i1>u"},

@@ -68,9 +68,9 @@ constraint   ! health.orders_nv.amount_positive is NOT VALID
 `)
 }
 
-// The width of a key comes from pg_stats, which shows a column only to a role that may select it, holds nothing for a
-// table never analysed, and has no width for an expression. Counted as zero, it would make a compact index look bloated:
-// such an index is counted apart, with the reason.
+// The width of a key comes from pg_stats, which hides the columns that the role may not select and the tables under
+// row-level security, holds nothing for a table never analysed, and has no width for an expression. Counted as zero, it
+// would make a compact index look bloated: such an index is counted apart, with the reason.
 func TestBloat(t *testing.T) {
 	test.Swap(t, &bloatMinBytes, 300<<10)
 	test.Swap(t, &unusedMaxScans, -1) // no "rarely used" line
@@ -86,18 +86,22 @@ func TestBloat(t *testing.T) {
 		"CREATE INDEX compact_idx ON compact (a, b)",
 		"CREATE TABLE expr AS SELECT g AS id, 'someone.' || g || '@example.com' AS email FROM generate_series(1, 20000) g",
 		"CREATE INDEX expr_idx ON expr (id, lower(email))",
-		`VACUUM ANALYZE closed."Bloated", compact, expr`,
+		"CREATE TABLE secured AS SELECT generate_series(1, 20000) AS id",
+		"CREATE INDEX secured_idx ON secured (id)",
+		"ALTER TABLE secured ENABLE ROW LEVEL SECURITY",
+		`VACUUM ANALYZE closed."Bloated", compact, expr, secured`,
 		"CREATE TABLE fresh (id integer) WITH (autovacuum_enabled = false)",
 		"INSERT INTO fresh SELECT generate_series(1, 20000)",
 		"CREATE INDEX fresh_idx ON fresh (id)",
-		`GRANT SELECT ON closed."Bloated", compact, expr, fresh TO pgdba_ro`,
+		`GRANT SELECT ON closed."Bloated", compact, expr, secured, fresh TO pgdba_ro`,
 		"GRANT SELECT (a) ON compact TO health_partial")
 	test.Like(t, call(t, dsn, "index"), `index        ! bloated: closed.Bloated_idx on closed.Bloated, ~<size> wasted of <size>
+             ! bloat not estimated for 1 index of 300 kB or more: statistics not readable by pgdba_ro (estimating bloat needs SELECT on the indexed columns)
              ! bloat not estimated for 1 index of 300 kB or more: no statistics on their columns, run ANALYZE on their tables
              ! bloat not estimated for 1 index of 300 kB or more: an expression in their keys, whose width the estimate cannot read
 `)
 	test.Equal(t, call(t, testpg.As(dsn, "health_partial"), "index"),
-		`index        ! bloat not estimated for 3 indexes of 300 kB or more: statistics not readable by health_partial (estimating bloat needs SELECT on the indexed columns)
+		`index        ! bloat not estimated for 4 indexes of 300 kB or more: statistics not readable by health_partial (estimating bloat needs SELECT on the indexed columns)
              ! bloat not estimated for 1 index of 300 kB or more: an expression in their keys, whose width the estimate cannot read
 `)
 	test.Swap(t, &bloatMinBytes, 2<<20) // only compact_idx is that large
@@ -199,11 +203,11 @@ func TestPrimaryWithoutWalReceiver(t *testing.T) {
 // The fixture is a primary: the check is told that it is a replica. A failure to read the state of the receiver leaves
 // the rest of the check: 0A000, the answer of Aurora, is a fact, any other failure a finding.
 func TestReplica(t *testing.T) {
-	const replica = "SELECT true, 0::bigint, 1::bigint, 0::float8, %s::text, 'physical'::text, NULL::text"
+	const replica = "SELECT true, 0::bigint, 1::bigint, 0::float8, %s::text, 'logical'::text, 'app'::text"
 	for _, tt := range []struct{ slot, receiver, want string }{
 		{"NULL", walReceiverSQL, "! replica is not streaming from its primary"},
 		{"NULL", "SELECT count(*) > 0 FROM pg_class FOR UPDATE", "OK (replica, lag 0, receiver state not available: FOR UPDATE is not allowed with aggregate functions)"},
-		{"'fake_slot'", missing, "! inactive slot fake_slot (physical)\n             ! receiver check failed: " + missingError},
+		{"'fake_slot'", missing, "! inactive slot fake_slot (logical), database app\n             ! receiver check failed: " + missingError},
 	} {
 		test.Swap(t, &replicationSQL, fmt.Sprintf(replica, tt.slot))
 		test.Swap(t, &walReceiverSQL, tt.receiver)
