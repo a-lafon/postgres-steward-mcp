@@ -11,6 +11,11 @@ import (
 
 const updateOrders = "UPDATE orders SET status = $1 WHERE id = $2"
 
+func TestInputSchema(t *testing.T) {
+	schema := testmcp.New(t, Register, testmcp.NoDB).Tools(t)[0].InputSchema
+	test.Equal(t, schema, any(map[string]any{"type": "object", "properties": map[string]any{}}))
+}
+
 // wait is a row of the snapshot: blocked waits for blocking, whose transaction is seconds old, 0 for a hidden age.
 func wait(blocked, blocking int32, seconds int) row {
 	r := row{Blocked: blocked, Blocking: blocking, Lock: "transactionid ShareLock", Waiting: new("00:01:00"), Query: new(updateOrders), HasStats: true, Role: "pgdba_ro"}
@@ -114,8 +119,8 @@ func TestRenderWithinMaxBytes(t *testing.T) {
 		storm = append(storm, wait(10001+2*i, 10000+2*i, 303))
 	}
 	s := snap(behindOne...)
-	s.sessions = append(make([]session, 0, 50), session{PID: 4790})
-	s.sessions = s.sessions[:50]
+	s.sessions = make([]session, 50)
+	s.sessions[0].PID = 4790
 	got := render(t, s, "--max-bytes=1024")
 	test.Contains(t, got, "truncated (1024-byte limit)", "\n4790,")
 	noted := render(t, snap(storm...), "--max-bytes=1024")

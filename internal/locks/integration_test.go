@@ -117,6 +117,7 @@ func TestWithoutReadAllStats(t *testing.T) {
 	// on privileges, so it reads nothing. On both, the note goes out exactly when a cell is hidden.
 	testpg.Exec(t, testpg.Conn(t, testpg.Admin(t)), "ALTER ROLE locks_it NOINHERIT", "GRANT pg_read_all_stats TO locks_it")
 	locks, _ = call(t, dsn)
+	test.Contains(t, locks, fmt.Sprintf("\n%d,", waiter))
 	test.Equal(t, strings.Contains(locks, note), strings.Contains(locks, fmt.Sprintf(`%d,\N,`, waiter)), "note, as hidden cells")
 }
 

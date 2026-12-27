@@ -48,6 +48,11 @@ func Register(r *server.Registry) {
 	})
 }
 
+// readOnlyRunner is the only database capability the tool needs: it never writes, whatever the access mode.
+type readOnlyRunner interface {
+	ReadOnly(ctx context.Context, fn func(ctx context.Context, tx pgx.Tx) error) error
+}
+
 // row is a row of locks.sql: a session waiting on a lock and a session directly blocking it. A nil pointer is a
 // detail of pg_stat_activity the role may not read.
 type row struct {
@@ -85,9 +90,9 @@ type snapshot struct {
 	elapsed  time.Duration
 }
 
-func read(ctx context.Context, d *db.DB) (s snapshot, err error) {
+func read(ctx context.Context, run readOnlyRunner) (s snapshot, err error) {
 	start := time.Now()
-	err = d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
+	err = run.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if s.rows, err = db.Select[row](ctx, tx, locksSQL); err != nil {
 			return err
 		}
