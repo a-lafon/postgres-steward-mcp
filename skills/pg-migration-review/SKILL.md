@@ -23,14 +23,18 @@ If none of these tools is available, stop and say so: this skill needs a Postgre
 |---|---|---|
 | `CREATE INDEX` | blocks writes to the table for the whole build | `CREATE INDEX CONCURRENTLY`, outside a transaction; check for an invalid index if it fails |
 | `DROP INDEX` | `ACCESS EXCLUSIVE` on the table | `DROP INDEX CONCURRENTLY` |
+| `DROP CONSTRAINT` of a foreign key | fast, but `ACCESS EXCLUSIVE` on both tables | run it alone, with a `lock_timeout` |
 | `ADD FOREIGN KEY` | scans the table to validate, and locks both tables | `ADD CONSTRAINT ... NOT VALID`, then `VALIDATE CONSTRAINT` in a separate step |
 | `ADD CHECK` | scans the table under an `ACCESS EXCLUSIVE` lock | `NOT VALID`, then `VALIDATE CONSTRAINT` |
 | `ALTER COLUMN ... SET NOT NULL` | full scan under `ACCESS EXCLUSIVE` | `ADD CONSTRAINT c CHECK (col IS NOT NULL) NOT VALID`, `VALIDATE CONSTRAINT c`, then `SET NOT NULL` (PostgreSQL 12 and later skip the scan), then drop `c` |
 | `ALTER COLUMN ... TYPE` | rewrites the table and its indexes, unless the change is binary-compatible (such as raising the length of a `varchar(n)`, or `varchar(n)` to `text`) | add a new column, backfill in batches, switch the application, drop the old column |
-| `ADD COLUMN ... DEFAULT <volatile>` (`random()`, `clock_timestamp()`, `gen_random_uuid()`) | rewrites the table; a constant default does not since PostgreSQL 11 | add the column without default, set the default, backfill in batches |
+| `ADD COLUMN ... DEFAULT <volatile>` (`random()`, `clock_timestamp()`, `gen_random_uuid()`), `bigserial` or `GENERATED ... AS IDENTITY` | rewrites the table; a constant default does not since PostgreSQL 11, nor does `now()` | add the column without default, set the default, backfill in batches |
+| `ADD COLUMN ... GENERATED ... STORED` | rewrites the table | `VIRTUAL` (PostgreSQL 18 and later), which rewrites nothing, or a plain column filled in batches |
 | `UPDATE` or `DELETE` of many rows in one statement | long transaction, locks rows, bloats the table | batches by primary key range, each in its own transaction |
-| `ADD PRIMARY KEY` or `UNIQUE` | builds the index under a lock that blocks writes | `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT ... USING INDEX` |
+| `ADD PRIMARY KEY` or `UNIQUE` | builds the index under an `ACCESS EXCLUSIVE` lock: reads are blocked too | `CREATE UNIQUE INDEX CONCURRENTLY`, then `ADD CONSTRAINT ... USING INDEX`; for a primary key, set the column `NOT NULL` first, as above, or this last step scans the table |
 | `RENAME` of a table or column, `DROP COLUMN` | fast, but breaks the application version still running | change the application first; deploy in two steps |
+
+Each step of a safe sequence runs in its own transaction: a lock is kept until the end of the transaction, so `NOT VALID` and `VALIDATE CONSTRAINT` in the same one block the application for the whole scan.
 
 Every statement that takes `ACCESS EXCLUSIVE` should run after `SET lock_timeout = '5s'` (or similar), with a retry, so that waiting behind a long transaction fails fast instead of queueing every query.
 

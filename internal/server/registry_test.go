@@ -42,7 +42,13 @@ func TestInitialize(t *testing.T) {
 	} {
 		res := testmcp.New(t, with(), args, testmcp.NoDB).Session.InitializeResult()
 		test.Equal(t, res.ServerInfo.Name+" "+res.ServerInfo.Version, "postgres-steward-mcp test")
-		test.Contains(t, res.Instructions, "Access mode: "+mode+".\nTabular results are CSV")
+		test.Equal(t, res.Instructions, "PostgreSQL tools for one database. Access mode: "+mode+`.
+Tabular results are CSV with a header row; NULL is \N. In values, \n \r \t are control characters and \\ is a backslash.
+A tsvector is shown as [tsvector: <n> lexemes] and a vector (pgvector) as [vector: <n> dims]; select col::text to read it.
+The last line starts with "--" and reports row count, truncation and timing.
+If a result is truncated, refine the query (WHERE, LIMIT, aggregates) rather than asking for more rows.
+A long cell is cut and ends with …[+<n> chars]; execute_sql takes max_cell to read more of it.
+When a column holds jsonb or long text, pass max_cell on the first call: reading the same row twice costs more than one wider call.`)
 	}
 }
 
@@ -62,6 +68,11 @@ func TestGroupsAndAnnotations(t *testing.T) {
 	if _, err := c.Session.CallTool(context.Background(), &mcp.CallToolParams{Name: "c"}); err == nil {
 		t.Error("calling a disabled tool succeeded, want a protocol error")
 	}
+}
+
+func TestNameRegisteredTwice(t *testing.T) {
+	defer func() { test.Equal(t, recover(), any(`server: tool "a" registered twice`)) }()
+	testmcp.New(t, with(tool("schema", "a", hello), tool("query", "a", hello)), "--tools=query", testmcp.NoDB)
 }
 
 // Each call logs one line, without the arguments. The name in a rule is the one the client wrote: it must not break

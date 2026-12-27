@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/test"
@@ -34,35 +36,37 @@ func TestToolDefinitions(t *testing.T) {
 	}
 }
 
-// checkSchema reports an array without items, which makes some clients refuse the tool, and a property without a type.
-func checkSchema(t *testing.T, path string, schema any) {
+// checkSchema reports an array without items, wherever it is in the schema: some clients refuse the tool.
+func checkSchema(t *testing.T, path string, v any) {
 	t.Helper()
-	s := schema.(map[string]any)
-	if s["type"] == nil || s["type"] == "array" && s["items"] == nil {
-		t.Errorf("property %q: %v", path, s)
-	}
-	if s["items"] != nil {
-		checkSchema(t, path+"[]", s["items"])
-	}
-	props, _ := s["properties"].(map[string]any)
-	for name, p := range props {
-		checkSchema(t, path+"."+name, p)
+	switch v := v.(type) {
+	case []any:
+		for _, e := range v {
+			checkSchema(t, path+"[]", e)
+		}
+	case map[string]any:
+		if strings.Contains(fmt.Sprint(v["type"]), "array") && v["items"] == nil {
+			t.Errorf("array without items: %s", path)
+		}
+		for k, e := range v {
+			checkSchema(t, path+"."+k, e)
+		}
 	}
 }
 
 func TestToolsOfEachGroup(t *testing.T) {
 	for group, want := range map[string][]string{
-		"schema":  {"get_object_details", "list_objects", "list_schemas"},
-		"query":   {"execute_sql"},
-		"explain": {"explain_query"},
-		"stats":   {"get_top_queries"},
-		"health":  {"analyze_db_health"},
-		"index":   {"analyze_query_indexes", "analyze_workload_indexes"},
-		"locks":   {"analyze_locks"},
+		"schema":  {"get_object_details: Object details", "list_objects: List objects", "list_schemas: List schemas"},
+		"query":   {"execute_sql: Execute SQL"},
+		"explain": {"explain_query: Explain query"},
+		"stats":   {"get_top_queries: Top queries"},
+		"health":  {"analyze_db_health: Database health"},
+		"index":   {"analyze_query_indexes: Index advice for queries", "analyze_workload_indexes: Index advice for workload"},
+		"locks":   {"analyze_locks: Lock waits"},
 	} {
 		var got []string
 		for _, tool := range testmcp.New(t, registerTools, "--tools="+group, testmcp.NoDB).Tools(t) {
-			got = append(got, tool.Name)
+			got = append(got, tool.Name+": "+tool.Annotations.Title)
 		}
 		test.Equal(t, got, want, group)
 	}

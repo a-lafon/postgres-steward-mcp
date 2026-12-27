@@ -4,6 +4,7 @@ package query
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"runtime"
@@ -713,11 +714,21 @@ func TestAttackCorpusLeavesNoSideEffect(t *testing.T) {
 }
 
 // With standard_conforming_strings off, the server reads \' as an escaped quote in a plain string and the
-// parser does not, so a call the parser took for string content would run.
+// parser does not, so a call the parser took for string content would run. PostgreSQL 19 refuses the value off.
 func TestBackslashQuoteHidesNoCall(t *testing.T) {
 	name := testpg.TempDB(t)
 	admin := adminConn(t)
-	if _, err := admin.Exec(context.Background(), "ALTER DATABASE "+pgx.Identifier{name}.Sanitize()+" SET standard_conforming_strings = off"); err != nil {
+	var version int
+	if err := admin.QueryRow(context.Background(), "SELECT current_setting('server_version_num')::int").Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	_, err := admin.Exec(context.Background(), "ALTER DATABASE "+pgx.Identifier{name}.Sanitize()+" SET standard_conforming_strings = off")
+	var pgErr *pgconn.PgError
+	if version >= 190000 {
+		if !errors.As(err, &pgErr) || pgErr.Code != "0A000" {
+			t.Fatalf("PostgreSQL 19 is expected to refuse standard_conforming_strings = off, got %v", err)
+		}
+	} else if err != nil {
 		t.Fatal(err)
 	}
 	c := newClient(t, testpg.DSN(testpg.RO(t), name))
