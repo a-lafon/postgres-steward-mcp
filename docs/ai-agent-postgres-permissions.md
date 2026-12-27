@@ -18,7 +18,9 @@ Connect with the URI that your agent uses, and run the query below. It reads the
  can drop tables                             | 8 of 8 tables and views
  can drop this database                      | YES
  can read rows                               | 8 of 8 tables and views
- can create tables in                        | billing, public
+ tables where row-level security limits it   | 0
+ can use replication                         | no
+ can create tables in                        | a new schema, billing, public
  can run programs on the server              | no
  can read or write files on the server       | no
  can create roles                            | no
@@ -31,18 +33,25 @@ This is often the user in the `.env` file of a project, and an agent that works 
 ```sql
 WITH tables AS (
   SELECT count(*) AS total,
-    count(*) FILTER (WHERE has_schema_privilege(n.oid, 'USAGE')
-      AND has_any_column_privilege(c.oid, 'SELECT')) AS can_read,
-    count(*) FILTER (WHERE has_schema_privilege(n.oid, 'USAGE')
-      AND (c.relkind IN ('r', 'p')
-        OR pg_relation_is_updatable(c.oid, true) > 0)
-      AND (has_table_privilege(c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
-        OR has_any_column_privilege(c.oid, 'INSERT, UPDATE'))) AS can_write,
-    count(*) FILTER (WHERE pg_has_role(c.relowner, 'MEMBER')
-      OR pg_has_role(n.nspowner, 'MEMBER')) AS can_drop
-  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
-    AND n.nspname !~ '^(pg_|information_schema$)'
+    count(*) FILTER (WHERE reads) AS can_read,
+    count(*) FILTER (WHERE writes) AS can_write,
+    count(*) FILTER (WHERE drops) AS can_drop,
+    count(*) FILTER (WHERE (reads OR writes)
+      AND row_security_active(id)) AS by_row
+  FROM (
+    SELECT c.oid AS id,
+      has_schema_privilege(n.oid, 'USAGE')
+        AND has_any_column_privilege(c.oid, 'SELECT') AS reads,
+      has_schema_privilege(n.oid, 'USAGE')
+        AND (c.relkind IN ('r', 'p')
+          OR pg_relation_is_updatable(c.oid, true) > 0)
+        AND (has_table_privilege(c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
+          OR has_any_column_privilege(c.oid, 'INSERT, UPDATE')) AS writes,
+      pg_has_role(c.relowner, 'MEMBER')
+        OR pg_has_role(n.nspowner, 'MEMBER') AS drops
+    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+      AND n.nspname !~ '^(pg_|information_schema$)') AS each_one
 )
 SELECT "this role", CASE answer
     WHEN 'true' THEN 'YES' WHEN 'false' THEN 'no' ELSE answer END AS answer
@@ -58,10 +67,17 @@ FROM tables, pg_roles me, LATERAL (VALUES
     FROM pg_database WHERE datname = current_database())),
   ('can read rows',
     can_read || ' of ' || total || ' tables and views'),
+  ('tables where row-level security limits it', by_row::text),
+  ('can use replication',
+    (me.rolsuper OR me.rolreplication)::text),
   ('can create tables in', (
-    SELECT coalesce(string_agg(nspname, ', ' ORDER BY nspname), 'no schema')
-    FROM pg_namespace WHERE nspname !~ '^(pg_|information_schema$)'
-      AND has_schema_privilege(oid, 'CREATE'))),
+    SELECT coalesce(string_agg(name, ', ' ORDER BY name), 'no schema')
+    FROM (SELECT nspname::text FROM pg_namespace
+        WHERE nspname !~ '^(pg_|information_schema$)'
+          AND has_schema_privilege(oid, 'CREATE')
+      UNION ALL SELECT 'a new schema'
+        WHERE has_database_privilege(current_database(), 'CREATE')
+    ) AS schemas (name))),
   ('can run programs on the server',
     pg_has_role('pg_execute_server_program', 'MEMBER')::text),
   ('can read or write files on the server',
@@ -84,7 +100,7 @@ FROM tables, pg_roles me, LATERAL (VALUES
 WHERE me.rolname = current_user;
 ```
 
-To check another role, run `SET ROLE that_role;` first, as an administrator.
+To check another role, run `SET ROLE that_role;` first, as an administrator. On PostgreSQL 16 and later, an administrator who is not a superuser, as on most hosted services, needs `GRANT that_role TO CURRENT_USER WITH SET TRUE;` before that.
 
 ## Ask the agent itself
 
@@ -92,9 +108,11 @@ Paste the query into Claude Code, Codex or Cursor, with this question:
 
 > Run this query with the database access you have, and tell me the worst you could do with it.
 
-We did, with Claude Code connected as `shop_app` through a read-only MCP server. Its answer began like this:
+We did, with Claude Code connected as `shop_app` through a read-only MCP server. From its answer:
 
-> **The worst this role could do is destroy the database.** I couldn't do that through the tool I have here, which is restricted to read-only. The worst I expect I could do with it is read your data.
+> **`shop_app` isn't a superuser, but it can destroy this database.**
+
+> That read-only limit belongs to the connector, not to `shop_app`. Anyone who gets the password, or injects SQL into an app using this role, isn't bound by it.
 
 ## What each line means
 
@@ -104,9 +122,11 @@ We did, with Claude Code connected as `shop_app` through a read-only MCP server.
 | can change or delete rows | One `UPDATE` without a `WHERE` changes them all. Writing to a simple view writes to its table | A role that has only `SELECT` |
 | can drop tables, can drop this database | The role owns them, and this right cannot be taken away from an owner | A role that owns nothing |
 | can read rows | What the agent reads goes to the model provider | Open the tables one by one |
-| can create tables in | Up to PostgreSQL 14, every role can create tables in `public` | `REVOKE CREATE ON SCHEMA public FROM PUBLIC` |
+| tables where row-level security limits it | The policies of these tables choose the rows that it sees and changes. They normally do not limit the owner of the table, nor a role with `BYPASSRLS`, such as `postgres` and `service_role` on Supabase | Read these tables with this role, and look at the rows that come back |
+| can use replication | Whatever its rights on the tables, it can copy the whole server or read each change, if the settings of the server allow it | `ALTER ROLE … NOREPLICATION` |
+| can create tables in | Up to PostgreSQL 14, every role can create tables in `public`. `GRANT ALL ON DATABASE` lets a role create schemas | `REVOKE CREATE ON SCHEMA public FROM PUBLIC`, `REVOKE CREATE ON DATABASE … FROM …` |
 | can run programs, can read or write files on the server | It can act on the machine itself, not only on the database | Take the role out of `pg_execute_server_program`, `pg_read_server_files` and `pg_write_server_files` |
-| can create roles | On PostgreSQL 14 and 15, it can also give itself the right to run programs on the server | `ALTER ROLE … NOCREATEROLE` |
+| can create roles | On PostgreSQL 14 and 15, it can also give itself any role that is not a superuser: the owner of your tables, or the right to run programs on the server | `ALTER ROLE … NOCREATEROLE` |
 | can call functions that run as another role | Such a function can delete rows for a role that may only read | [List them, and close those that write](../read-only-role/#1-a-function-can-write-for-it) |
 | can switch to another role | It can take the rights of that role with `SET ROLE` | Run `SET ROLE`, then the query again |
 
@@ -134,6 +154,8 @@ This prints the SQL of a role that reads one table, and runs nothing. Read it, t
  can drop tables                             | 0 of 8 tables and views
  can drop this database                      | no
  can read rows                               | 1 of 8 tables and views
+ tables where row-level security limits it   | 0
+ can use replication                         | no
  can create tables in                        | no schema
  can run programs on the server              | no
  can read or write files on the server       | no
@@ -148,6 +170,6 @@ You would rather write the role yourself? [The SQL, and five traps](../read-only
 
 ## How we checked the query
 
-We ran it as 14 different roles on PostgreSQL 14, 15, 16, 17, 18 and 19. Then each role tried for real, on a test database: to read, write and drop each table and view, to drop the database, to run a program and use a file on the server, to create a role, to call the function above. The answers matched every time.
+We ran it as 25 roles on two test databases, on PostgreSQL 14, 15, 16, 17, 18 and 19. One of them plays the administrator of a hosted server, who is not a superuser. Then each role tried for real to read, write and drop each table and view, to create a schema and a role, to copy the server by replication, and to run a program and use a file on the server. We also tried to drop the database, to call the function above, and to read past row-level policies. The answers matched every time.
 
-We have not tried it on a managed service, such as Amazon RDS, Supabase or Neon. If it is wrong on yours, [tell us](https://github.com/a-lafon/postgres-steward-mcp/issues).
+They matched too for 11 roles on the Docker image that Supabase publishes, with PostgreSQL 17. We have not tried a hosted service itself, such as Amazon RDS, Supabase or Neon. If the query is wrong on yours, [tell us](https://github.com/a-lafon/postgres-steward-mcp/issues).
