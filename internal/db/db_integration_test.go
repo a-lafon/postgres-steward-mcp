@@ -86,6 +86,16 @@ func TestSettings(t *testing.T) {
 	}
 }
 
+// The role of a hint is the one whose rights PostgreSQL checks, which is not always the user of the URI.
+func TestRole(t *testing.T) {
+	a := testpg.Conn(t, testpg.Admin(t))
+	d := open(t, noAudit, testpg.Role(t, testpg.RO(t), "alias_it"))
+	testpg.Exec(t, a, "GRANT pgdba_ro TO alias_it", "ALTER ROLE alias_it SET role = 'pgdba_ro'")
+	test.Equal(t, d.Role(), "alias_it")
+	test.NoErr(t, d.ReadOnly(context.Background(), stmt("SELECT 1")))
+	test.Equal(t, d.Role(), "pgdba_ro")
+}
+
 // The three timeouts are the smaller of the server's value and the one that the role or the database has, where 0 means
 // no limit. The steps add up.
 func TestTimeoutsNeverExceedTheDatabaseSettings(t *testing.T) {

@@ -101,7 +101,8 @@ func settingsSQL(app, searchPath string, timeout time.Duration) (sql string, arg
   set_config('client_encoding', 'UTF8', true),
   set_config('search_path', concat_ws(', ', nullif(coalesce(nullif($2, ''), current_setting('search_path')), ''),
     (SELECT string_agg(DISTINCT extnamespace::regnamespace::text, ', ') FROM pg_extension
-      WHERE extname IN ('pg_stat_statements', 'hypopg') AND extnamespace::regnamespace::text NOT IN ('public', 'pg_catalog'))), true)`
+      WHERE extname IN ('pg_stat_statements', 'hypopg') AND extnamespace::regnamespace::text NOT IN ('public', 'pg_catalog'))), true),
+  current_user`
 	// One scan of pg_settings: it builds every setting, so one per timeout cost three times as much.
 	sql += `
 FROM (SELECT max(reset_val::bigint) FILTER (WHERE name = 'statement_timeout') AS st,
@@ -150,6 +151,7 @@ type DB struct {
 	// settings is settingsSQL for the application name of this server, its search_path and its timeout.
 	settings     string
 	settingsArgs []any
+	role         atomic.Value // the current_user of the last transaction, a string
 
 	info cached[Info]
 	// hypopg says whether it is installed, for the releases that find info stale: execute_sql never reads info, and each
@@ -224,6 +226,15 @@ func New(cfg *config.Config) (*DB, error) {
 
 // Close closes the pool, waiting for the connections in use to be released.
 func (d *DB) Close() { d.pool.Close() }
+
+// Role returns the role to name in a GRANT: the one PostgreSQL gave for the last transaction, or the user of the URI
+// before the first one. They differ behind the pooler of Supabase, which wants <role>.<project> as the user.
+func (d *DB) Role() string {
+	if role, ok := d.role.Load().(string); ok {
+		return role
+	}
+	return d.cfg.User()
+}
 
 // afterRelease removes the session residue (hypothetical indexes, advisory locks, prepared statements, settings)
 // before a connection goes back to the pool. pgxpool gives the hook no context, hence its own timeout.
@@ -385,6 +396,8 @@ func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, opts pgx.TxOptions) (tx
 		_ = pt.Rollback(context.WithoutCancel(ctx))
 		return tx{}, "", err
 	}
+	role, _ := set[len(set)-1].(string)
+	d.role.Store(role)
 	limit, _ := set[1].(string) // the column of statement_timeout
 	return tx{pt}, limit, nil
 }
