@@ -53,6 +53,21 @@ const (
 	errNotAllowed = "restricted mode: %s statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW)"
 )
 
+// Refusal is an error that refuses a statement in restricted mode. Rule names the rule that did, for the call log:
+// it never holds the statement, but it can end with a name the client wrote.
+type Refusal interface {
+	error
+	Rule() string
+}
+
+// ruleError is a refusal that no caller has to tell from another.
+type ruleError struct{ rule, msg string }
+
+func (e *ruleError) Error() string { return e.msg }
+
+// Rule implements Refusal.
+func (e *ruleError) Rule() string { return e.rule }
+
 // DeniedFuncError is the refusal of a function call the policy denies. It is
 // a type, not a message, so that a caller can tell it from a refusal the
 // access mode alone decides.
@@ -61,6 +76,9 @@ type DeniedFuncError struct{ Func string }
 func (e *DeniedFuncError) Error() string {
 	return fmt.Sprintf("restricted mode: function %s() is not allowed", e.Func)
 }
+
+// Rule implements Refusal.
+func (e *DeniedFuncError) Rule() string { return "function:" + e.Func }
 
 // ActivityError is the refusal of a relation or function that returns the
 // query texts of other sessions. Like DeniedFuncError, unrestricted mode is
@@ -71,6 +89,9 @@ func (e *ActivityError) Error() string {
 	return fmt.Sprintf("restricted mode: %s is not allowed, since query texts carry the values of other sessions; %s",
 		e.Name, e.Hint)
 }
+
+// Rule implements Refusal.
+func (e *ActivityError) Rule() string { return "activity:" + e.Name }
 
 // The tools that answer what a refused relation is read for. A count of sessions by state reads no query
 // text, but telling it from a read of query in the parse tree is the analysis that missed field notation.
@@ -133,7 +154,7 @@ func Check(sql string, p *Policy) (Statement, error) {
 		return Statement{}, errors.New(errEmpty)
 	case 1:
 	default:
-		return Statement{}, errors.New(errMulti)
+		return Statement{}, &ruleError{"multiple-statements", errMulti}
 	}
 	name, body := statementNode(stmts[0])
 	var st Statement
@@ -146,7 +167,7 @@ func Check(sql string, p *Policy) (Statement, error) {
 	case "ExplainStmt":
 		innerName, inner := node(body["query"])
 		if innerName != "SelectStmt" {
-			return Statement{}, errors.New(errExplain)
+			return Statement{}, &ruleError{"statement:EXPLAIN " + statementWords(innerName), errExplain}
 		}
 		if err := selectRules(inner); err != nil {
 			return Statement{}, err
@@ -155,7 +176,8 @@ func Check(sql string, p *Policy) (Statement, error) {
 	case "VariableShowStmt":
 		st.Kind = Show
 	default:
-		return Statement{}, fmt.Errorf(errNotAllowed, statementWords(name))
+		words := statementWords(name)
+		return Statement{}, &ruleError{"statement:" + words, fmt.Sprintf(errNotAllowed, words)}
 	}
 	seen := map[string]bool{}
 	calls := funcCalls(stmts[0])
@@ -319,11 +341,11 @@ func selectRules(body map[string]any) error {
 	f := scanSelect(body)
 	switch {
 	case f.into:
-		return errors.New(errInto)
+		return &ruleError{"select-into", errInto}
 	case f.lock:
-		return errors.New(errLocking)
+		return &ruleError{"row-locking", errLocking}
 	case f.dml:
-		return errors.New(errDataWith)
+		return &ruleError{"data-modifying-with", errDataWith}
 	}
 	return nil
 }

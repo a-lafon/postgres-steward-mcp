@@ -82,7 +82,12 @@ func TestRoleObserver(t *testing.T) {
 	if !isErr || text != want {
 		t.Errorf("execute_sql = %v %q", isErr, text)
 	}
-	if isErr, text = p.callTool("explain_query", map[string]any{"sql": "SELECT * FROM app.orders"}); !isErr || !strings.Contains(text, "SQLSTATE 42501") {
+	// Outside public, PostgreSQL refuses the schema before the table: the hint names the schema.
+	isErr, text = p.callTool("explain_query", map[string]any{"sql": "SELECT * FROM app.orders"})
+	want = "HINT: role role_observer may not use schema app. A DBA can open one of its tables with " +
+		`postgres-steward-mcp role --table app.<table>, which grants USAGE ON SCHEMA "app" and SELECT on that table. ` +
+		"The rows of that table will then be sent to the model provider with the tool results."
+	if !isErr || !strings.HasPrefix(text, "ERROR: permission denied for schema app (SQLSTATE 42501)") || !strings.Contains(text, want) {
 		t.Errorf("explain_query = %v %q", isErr, text)
 	}
 	// What the observer level keeps: the schema, the sequences (through their own grant), the health checks.
@@ -220,6 +225,120 @@ func TestRequireObserverUnreachable(t *testing.T) {
 	}
 	if got := p.stderr.String(); !strings.Contains(got, "error: --require-observer: cannot check the role: cannot connect to the database:") {
 		t.Errorf("stderr = %q", got)
+	}
+}
+
+// TestRoleWithoutTheServer plays part 3 of THREAT-MODEL.md: someone has the credentials of the role and connects
+// without the server, so that only PostgreSQL holds. Both columns of its table are here, except the query texts,
+// which TestExposureCorpus reads.
+func TestRoleWithoutTheServer(t *testing.T) {
+	dsn := roleDB(t, "role_psql", "--table", "app.orders")
+	ctx := context.Background()
+	connect := func(dsn string) *pgx.Conn {
+		t.Helper()
+		c, err := pgx.Connect(ctx, dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close(ctx) })
+		return c
+	}
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := connect(testpg.DSN(testpg.Admin(t), strings.TrimPrefix(u.Path, "/")))
+	refused := func(c *pgx.Conn, code, sql string) {
+		t.Helper()
+		var pe *pgconn.PgError
+		if _, err := c.Exec(ctx, sql); !errors.As(err, &pe) || pe.Code != code {
+			t.Errorf("%s: err = %v, want SQLSTATE %s", sql, err, code)
+		}
+	}
+	allowed := func(c *pgx.Conn, sql string) {
+		t.Helper()
+		if _, err := c.Exec(ctx, sql); err != nil {
+			t.Errorf("%s: %v", sql, err)
+		}
+	}
+	query := func(c *pgx.Conn, sql string) string {
+		t.Helper()
+		var v string
+		if err := c.QueryRow(ctx, sql).Scan(&v); err != nil {
+			t.Errorf("%s: %v", sql, err)
+		}
+		return v
+	}
+
+	// It lifts its own defaults for good, which gives it no privilege: the refusals below come after.
+	first := connect(dsn)
+	allowed(first, "SET default_transaction_read_only = off")
+	allowed(first, "ALTER ROLE role_psql SET default_transaction_read_only = off")
+	allowed(first, "ALTER ROLE role_psql SET statement_timeout = 0")
+	c := connect(dsn)
+	if got := query(c, "SELECT current_setting('default_transaction_read_only') || ' ' || current_setting('statement_timeout')"); got != "off 0" {
+		t.Errorf("defaults of a new session = %q, want them lifted", got)
+	}
+
+	for _, sql := range []string{
+		"SELECT * FROM public.secret",
+		"INSERT INTO public.secret (v) VALUES ('x')",
+		"INSERT INTO app.orders (id, total) VALUES (1000, 1)",
+		"UPDATE app.orders SET total = 0",
+		"DELETE FROM app.orders",
+		"SELECT id FROM app.orders FOR UPDATE",
+		"DO $$ BEGIN LOCK TABLE app.orders IN SHARE MODE; END $$",
+		"DO $$ BEGIN LOCK TABLE app.orders IN ACCESS EXCLUSIVE MODE; END $$",
+		"ALTER ROLE role_psql CONNECTION LIMIT 50",
+		"SET log_statement = 'none'",
+		"ALTER ROLE role_psql SET log_statement = 'none'",
+		"SELECT pg_read_file('/etc/passwd')",
+		"COPY (SELECT 1) TO PROGRAM 'true'",
+		"CREATE EXTENSION pg_trgm",
+	} {
+		refused(c, "42501", sql)
+	}
+	if query(c, "SHOW server_version_num") >= "150000" {
+		refused(c, "42501", "CREATE TABLE public.mine (id int)")
+	} else {
+		allowed(c, "CREATE TABLE public.mine (id int)")
+	}
+
+	// It writes to the disk: a temporary table, and a large object that stays after the session.
+	allowed(c, "CREATE TEMP TABLE mine AS SELECT 1 AS id")
+	allowed(first, "SELECT lo_from_bytea(0, 'x')")
+	_ = first.Close(ctx)
+	if got := query(admin, "SELECT count(*)::text FROM pg_largeobject_metadata WHERE lomowner = 'role_psql'::regrole"); got != "1" {
+		t.Errorf("large objects left by the role = %s, want 1", got)
+	}
+
+	// A transaction left open on an opened table blocks an ALTER TABLE. An advisory lock is taken from the application.
+	allowed(c, "BEGIN")
+	allowed(c, "SELECT count(*) FROM app.orders")
+	allowed(c, "SELECT pg_advisory_xact_lock(1)")
+	allowed(admin, "SET lock_timeout = '100ms'")
+	refused(admin, "55P03", "ALTER TABLE app.orders ADD COLUMN note text")
+	if got := query(admin, "SELECT pg_try_advisory_lock(1)::text"); got != "false" {
+		t.Errorf("advisory lock held by the role: pg_try_advisory_lock = %s, want false", got)
+	}
+	allowed(c, "ROLLBACK")
+
+	// The other databases of the server let PUBLIC in by default. The connections count together: c and this one,
+	// then three more, and the sixth is refused.
+	connect(testpg.DSN(dsn, "postgres"))
+	for range 3 {
+		connect(dsn)
+	}
+	var pe *pgconn.PgError
+	if _, err := pgx.Connect(ctx, dsn); !errors.As(err, &pe) || pe.Code != "53300" {
+		t.Errorf("sixth connection: err = %v, want SQLSTATE 53300", err)
+	}
+
+	// It changes its own password: whoever shares the role is locked out.
+	allowed(c, "ALTER ROLE role_psql PASSWORD 'changed'")
+	_ = c.Close(ctx)
+	if _, err := pgx.Connect(ctx, dsn); !errors.As(err, &pe) || pe.Code != "28P01" {
+		t.Errorf("former password: err = %v, want SQLSTATE 28P01", err)
 	}
 }
 

@@ -38,15 +38,27 @@ MCP client (Claude Code, Codex…) ──stdio──▶ postgres-steward-mcp ─
 - **Read-only transactions.** In restricted mode, the default, every tool call runs inside a read-only transaction that is rolled back ([Security model](#security-model)).
 - **What a tool returns leaves your machine.** It goes to the client, then to the model provider ([Production data](#production-data)).
 
+## Example: a slow "My orders" page
+
+An online shop has 15 million orders, and the page that lists a customer's orders is slow: its query takes 2 seconds. Ask your agent:
+
+> Find the slowest queries and suggest safe index improvements
+
+https://github.com/user-attachments/assets/235672e9-c7ec-4c34-8bc7-69cc0ddf9bcd
+
+The agent finds the missing index and tests it without creating it. A person runs the command, and the same query takes 0.014 seconds. The shop is made up: [run it yourself, with the measurements](examples/slow-queries/README.md).
+
+Claude reports the average of 60 runs (1.1 s); DBeaver shows a single one (1.98 s).
+
 ## Four risks, and what holds each
 
 An AI agent connected to a production database brings four risks. For each, the table says what PostgreSQL holds and what the server holds.
 
-**Only PostgreSQL guarantees.** An agent that has a shell, as Claude Code and Codex do, can read the connection URI in its MCP configuration and run `psql` with it. Whatever the server checks, refuses or erases is then out of the way. The server column is a guard rail for the normal flow of tool calls, not a barrier. The PostgreSQL column holds in both cases.
+**Only PostgreSQL guarantees.** An agent that has a shell, as Claude Code and Codex do, can read the connection URI in its MCP configuration and run `psql` with it. Whatever the server checks, refuses or erases is then out of the way. The server column is a guard rail for the normal flow of tool calls, not a barrier. The PostgreSQL column holds in both cases. [THREAT-MODEL.md](THREAT-MODEL.md) says what remains possible when the agent is wrong, when it is manipulated, and when the credentials are used without the server.
 
 | Risk | Held by PostgreSQL: what the role cannot do | Held by the server: the normal flow only |
 |---|---|---|
-| 1. The agent writes | The role that [`role`](#read-only-role) creates is granted no write privilege on any object. It keeps what PostgreSQL grants `PUBLIC`: temporary tables, and `CREATE` in schema `public` on PostgreSQL 14 and on clusters upgraded from it. | [Restricted mode](#security-model), on by default: one `SELECT`-like statement, parsed with PostgreSQL's own parser, the functions it names checked, inside a read-only transaction that is rolled back. |
+| 1. The agent writes | The role that [`role`](#read-only-role) creates is granted no write privilege on any object. It keeps what PostgreSQL lets every role do: create temporary tables and large objects, and tables in schema `public` on PostgreSQL 14 and on clusters upgraded from it. | [Restricted mode](#security-model), on by default: one `SELECT`-like statement, parsed with PostgreSQL's own parser, the functions it names checked, inside a read-only transaction that is rolled back. |
 | 2. The agent overloads the database | [`CONNECTION LIMIT 5`](#read-only-role) on the role, and `temp_file_limit`: a query whose temporary files take more than 1 GB is stopped. Its `statement_timeout` of 30 s is a default that a session can change. | [Timeouts](#security-model) on every transaction (statement, lock, idle in transaction), never above those the role or the database sets, a pool of at most 5 connections, and [results capped](#output-format) in rows, bytes and cell length. |
 | 3. The role has too many rights | The role holds what the [script](#read-only-role) grants: `CONNECT`, `pg_read_all_stats`, `SELECT` on sequences, `USAGE` on the schemas of `pg_stat_statements` and `hypopg`, and the tables opened with `--table`. | The [startup audit](#read-only-role) counts the tables the role reads and warns about superuser, write privileges, powerful memberships, grants to `PUBLIC` and `SECURITY DEFINER` functions. `--require-observer` refuses to start when the role reads a table. |
 | 4. Production data leaves for the model provider | The observer role is granted `SELECT` on no table; grants to `PUBLIC`, memberships and `SECURITY DEFINER` functions can still reach rows ([the list](#what-remains-readable)). `--table` opens whole tables only ([Production data](#production-data)). | Literals and comments [erased](#query-texts) from the query texts the tools show. In restricted mode, the views of other sessions' query texts and the `SECURITY DEFINER` functions a statement names are [refused](#security-model). Some values remain readable: [the list](#what-remains-readable). |
@@ -518,7 +530,7 @@ A verifier is what PostgreSQL stores for a password, `SCRAM-SHA-256$<iterations>
 | Open tables | Every row and column of the tables named with `--table`. | Plans and index advice on those tables too. What the tools read there is sent to the model provider. |
 | Read everything | Every table, with `GRANT SELECT ON ALL TABLES IN SCHEMA` or `pg_read_all_data`. Not generated by `role`. | Everything. |
 
-When a tool hits SQLSTATE 42501 on a table, the error adds the `GRANT SELECT ON <table> TO <role>` that would open it, and says that the rows of that table would then be sent to the model provider.
+When a tool hits SQLSTATE 42501 on a table, the error adds the `GRANT SELECT ON <table> TO <role>` that would open it, and says that the rows of that table would then be sent to the model provider. Outside `public`, PostgreSQL refuses the schema first: the error then names `role --table <schema>.<table>`, which grants `USAGE` on the schema and `SELECT` on the table.
 
 <details>
 <summary>What the tools report without <code>pg_read_all_stats</code></summary>
@@ -585,7 +597,16 @@ LOG:  execute <unnamed>: DECLARE steward_cursor NO SCROLL CURSOR FOR SELECT * FR
 
 The lines of one transaction share a process id (`%p`). The server's own reads of the catalog are logged with the rest.
 
-That log holds the statements whole, values included. It is the log of your database: nothing of it is a tool result, and nothing of it goes to the model provider. For a role created before 1.0, run `ALTER ROLE <role> SET log_statement = 'all'` as a superuser.
+A statement that restricted mode refuses is not in that log, because it never reaches PostgreSQL. The server names the rule on its stderr, without the statement:
+
+```
+call tool=execute_sql ms=0 status=refused rule=statement:DROP
+call tool=execute_sql ms=0 status=refused rule=function:pg_read_file
+```
+
+With `stdio`, that line stays on the person's machine, in the log of their MCP client: it helps to understand what an agent tried, and a DBA does not see it. Over HTTP, it is on the machine that runs the server.
+
+The log of PostgreSQL holds the statements whole, values included. It is the log of your database: nothing of it is a tool result, and nothing of it goes to the model provider. For a role created before 1.0, run `ALTER ROLE <role> SET log_statement = 'all'` as a superuser.
 
 ## Production data
 
@@ -708,7 +729,7 @@ Tools return plain text, never structured JSON.
 - Every table ends with a footer starting with `--` (`list_schemas` and `list_objects` may also start with one `--` note line, before the header): `-- 12 rows, 38 ms`, `-- 100 rows, truncated (more than 100), 38 ms`, or `-- 57 rows, truncated (32768-byte limit), 38 ms`. Truncated results add a line suggesting to refine the query, or for `get_top_queries`, which takes no SQL, to change `limit` or `sort_by`. Statements with no rows end with their command tag (`-- UPDATE 3, 3 ms`).
 - `explain_query` ends with a footer `-- plan, <duration>`, the wall time of the whole call.
 - A result never exceeds `--max-bytes`, and rows never exceed `max_rows` (default `--max-rows`).
-- Errors come back as a tool error (`isError: true`) whose text starts with `ERROR: `, followed by `(SQLSTATE <code>)`, `DETAIL:`, `HINT:` and `POSITION:` lines when Postgres provides them. A statement timeout, which Postgres reports without the limit, gets a `HINT:` with the limit in force (`--statement-timeout`, or the role's or the database's when it is lower) and how to bound the query. A permission error on a table (SQLSTATE 42501) gets a `HINT:` with the `GRANT SELECT` that would open it and says that its rows would then be sent to the model provider; a role at its `CONNECTION LIMIT` (SQLSTATE 53300) gets one saying the limit must be 5 times the number of server instances sharing the role.
+- Errors come back as a tool error (`isError: true`) whose text starts with `ERROR: `, followed by `(SQLSTATE <code>)`, `DETAIL:`, `HINT:` and `POSITION:` lines when Postgres provides them. A statement timeout, which Postgres reports without the limit, gets a `HINT:` with the limit in force (`--statement-timeout`, or the role's or the database's when it is lower) and how to bound the query. A permission error on a table (SQLSTATE 42501) gets a `HINT:` with the `GRANT SELECT` that would open it and says that its rows would then be sent to the model provider, and one on a schema gets a `HINT:` with the `role --table` that would open one of its tables; a role at its `CONNECTION LIMIT` (SQLSTATE 53300) gets one saying the limit must be 5 times the number of server instances sharing the role.
 
 Example:
 

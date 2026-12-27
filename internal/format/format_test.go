@@ -325,9 +325,19 @@ func TestError(t *testing.T) {
 			}
 		}
 	})
+	t.Run("schema not usable", func(t *testing.T) {
+		err := fmt.Errorf("run: %w", &pgconn.PgError{Code: "42501", Message: "permission denied for schema Shop"})
+		want := "ERROR: permission denied for schema Shop (SQLSTATE 42501)\n" +
+			"HINT: role steward_observer may not use schema Shop. A DBA can open one of its tables with " +
+			`postgres-steward-mcp role --table Shop.<table>, which grants USAGE ON SCHEMA "Shop" and SELECT on that table. ` +
+			"The rows of that table will then be sent to the model provider with the tool results."
+		if got := Error(err, "steward_observer"); got != want {
+			t.Errorf("Error() = %q, want %q", got, want)
+		}
+	})
 	t.Run("other permission errors keep their text", func(t *testing.T) {
 		for _, pe := range []*pgconn.PgError{
-			{Code: "42501", Message: "permission denied for schema app"},
+			{Code: "42501", Message: "permission denied for schema app", Hint: "from Postgres"},
 			{Code: "42501", Message: "permission denied for function f"},
 			{Code: "42501", Message: "permission denied for table t", Hint: "from Postgres"},
 		} {

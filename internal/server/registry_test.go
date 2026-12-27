@@ -15,6 +15,7 @@ import (
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/config"
 	"github.com/a-lafon/postgres-steward-mcp/internal/db"
+	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
 )
 
 // captureLog replaces the log writer for the test and returns what was written.
@@ -238,6 +239,40 @@ func TestCallShapes(t *testing.T) {
 			t.Errorf("log leaks the value: %q", logs())
 		}
 	})
+}
+
+// The name in a rule is the one the client wrote: it must not break the line, forge another or fill the log.
+func TestRefusalLogged(t *testing.T) {
+	logs := captureLog(t)
+	r := newRegistry(t)
+	var sql string
+	r.Add(textTool("query", "s", func(context.Context, json.RawMessage) (string, error) {
+		_, err := safesql.Check(sql, r.Policy())
+		return "", fmt.Errorf("%w; hint", err)
+	}))
+	cs := connect(t, r)
+	long := strings.Repeat("a", 60)
+	for _, tt := range []struct{ sql, want string }{
+		{"DROP TABLE secret_table", `rule=statement:DROP`},
+		{"CREATE TABLE secret_table (id int)", `rule="statement:CREATE TABLE"`},
+		{"SELECT pg_read_file('secret_file')", `rule=function:pg_read_file`},
+		{"SELECT \"lo_\ncall tool=x ms=0 status=ok\"('x')", `rule="function:lo_\ncall tool=x ms=0 status=ok"`},
+		{"SELECT " + strings.Repeat(long+".", 5) + "lo_get(1)", `rule="function:` + long + "." + long + "." + long[:19] + `…[+170 chars]"`},
+	} {
+		sql = tt.sql
+		before := len(logs())
+		res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "s"})
+		if err != nil || !res.IsError {
+			t.Fatalf("%q: result = %+v, err = %v", tt.sql, res, err)
+		}
+		line := logs()[before:]
+		if !regexp.MustCompile(`^call tool=s ms=[0-9]+ status=refused ` + regexp.QuoteMeta(tt.want) + `\n$`).MatchString(line) {
+			t.Errorf("%q: log = %q, want %s", tt.sql, line, tt.want)
+		}
+	}
+	if strings.Contains(logs(), "secret") {
+		t.Errorf("the log holds the statement: %q", logs())
+	}
 }
 
 func TestWarnOnce(t *testing.T) {
