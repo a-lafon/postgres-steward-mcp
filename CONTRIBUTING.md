@@ -15,6 +15,8 @@ Likely declined: changing the parameters of the nine tools, which stay those of 
 
 `README.md` describes what the server does, and `MIGRATION.md` every difference a user of crystaldba/postgres-mcp 0.3.0 or of postgres-dba-mcp 0.4.x can observe. The tests are the executable reference: unit tests next to the code, integration tests against the Docker fixture. A change of behavior updates the tests and these two documents in the same pull request.
 
+`docs/` is the website, https://a-lafon.github.io/postgres-steward-mcp/, which GitHub Pages builds from `main`. A page is online as soon as it is merged, so it describes the latest release, not what `main` adds to it. `docs/compare.md` and the comparison table of `README.md` change together.
+
 ## Commands
 
 ```sh

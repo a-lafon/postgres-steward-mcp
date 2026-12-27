@@ -47,7 +47,7 @@ func section(t *testing.T, doc, title string) string {
 
 func TestDocsJSONSnippetsParse(t *testing.T) {
 	fence := regexp.MustCompile("(?s)```json\n(.*?)```")
-	for _, name := range []string{"README.md", "MIGRATION.md"} {
+	for _, name := range []string{"README.md", "MIGRATION.md", "docs/claude-code.md", "docs/cursor.md", "docs/server-postgres-alternative.md"} {
 		t.Run(name, func(t *testing.T) {
 			blocks := fence.FindAllStringSubmatch(readDoc(t, name), -1)
 			if len(blocks) == 0 {
@@ -166,11 +166,15 @@ func listedTools(t *testing.T) []*mcp.Tool {
 
 func TestREADMEDocumentsEveryTool(t *testing.T) {
 	tools := section(t, readDoc(t, "README.md"), "Tools")
+	llms := readDoc(t, "docs/llms.txt")
 	for _, tool := range listedTools(t) {
 		name := tool.Name
 		t.Run(name, func(t *testing.T) {
 			if !strings.Contains(tools, "`"+name+"`") {
 				t.Errorf("tool %s is not in the README tools section", name)
+			}
+			if !strings.Contains(llms, name) {
+				t.Errorf("tool %s is not in docs/llms.txt", name)
 			}
 		})
 	}
