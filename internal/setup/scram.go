@@ -8,10 +8,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
 )
-
-// newPassword returns 26 base32 characters, 128 random bits.
-func newPassword() string { return rand.Text() }
 
 // scramVerifier returns the SCRAM-SHA-256 verifier of password with a random 16-byte salt, in the format
 // PostgreSQL stores as it is when CREATE ROLE … PASSWORD receives it.
@@ -27,10 +25,8 @@ func scramVerifierSalt(password string, salt []byte) (string, error) {
 	if password == "" {
 		return "", errors.New("empty password")
 	}
-	for i := 0; i < len(password); i++ {
-		if password[i] < 0x20 || password[i] > 0x7e {
-			return "", fmt.Errorf("password: byte %d is not printable ASCII", i)
-		}
+	if i := strings.IndexFunc(password, func(r rune) bool { return r < 0x20 || r > 0x7e }); i >= 0 {
+		return "", fmt.Errorf("password: byte %d is not printable ASCII", i)
 	}
 	const iterations = 4096
 	salted, err := pbkdf2.Key(sha256.New, password, salt, iterations, sha256.Size)

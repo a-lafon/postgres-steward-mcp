@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -40,49 +41,48 @@ func displayPath(p string) string {
 	return p
 }
 
-// storePassword writes the password of the bare URI to the pgpass file, then connects with the bare URI to prove
-// the driver finds it there.
-func (s *session) storePassword(ctx context.Context, bare, password string) error {
-	path, err := s.writePassword(bare, password)
+// storePassword writes the password of the bare URI to the pgpass file, then connects with the bare URI to prove the
+// driver finds it there; not when pending is set, for a role that does not log in yet.
+func (s *session) storePassword(ctx context.Context, bare, password string, pending bool) error {
+	path := pgpassPath(s.getenv)
+	if path == "" {
+		return errors.New("no home directory to put the pgpass file in: set PGPASSFILE, or use --inline")
+	}
+	key, err := pgpassKey(bare)
 	if err != nil {
 		return err
 	}
-	if _, err := check(ctx, bare); err != nil {
-		return fmt.Errorf("%s was written, but the connection without a password still fails: %w", displayPath(path), err)
+	if err := writePgpass(path, key, password); err != nil {
+		return err
+	}
+	if !pending {
+		if _, err := check(ctx, bare); err != nil {
+			return fmt.Errorf("%s was written, but the connection without a password still fails: %w", displayPath(path), err)
+		}
 	}
 	s.say("✓", "Password stored in %s (readable by you only)", displayPath(path))
 	return nil
 }
 
-// writePassword writes the password of the bare URI to the pgpass file and returns its path.
-func (s *session) writePassword(bare, password string) (string, error) {
-	path := pgpassPath(s.getenv)
-	if path == "" {
-		return "", errors.New("no home directory to put the pgpass file in: set PGPASSFILE, or use --inline")
-	}
-	key, err := pgpassKey(bare)
-	if err != nil {
-		return "", err
-	}
-	return path, writePgpass(path, key, password)
-}
-
 // readPgpass returns the password of the first line of the pgpass file at path whose four fields are key, without
-// wildcards; a missing file holds none.
-func readPgpass(path string, key [4]string) (string, bool, error) {
+// wildcards, or nil when there is none; and the lines that are not for key. A missing file holds no line.
+func readPgpass(path string, key [4]string) (password *string, others []string, err error) {
 	b, err := os.ReadFile(path) // #nosec G304 -- the pgpass file of the user
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", false, nil
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, err
 	}
-	if err != nil {
-		return "", false, err
+	if len(b) == 0 {
+		return nil, nil, nil
 	}
-	for _, l := range strings.Split(string(b), "\n") {
-		if f := pgpassFields(strings.TrimSuffix(l, "\r")); len(f) == 5 && [4]string(f[:4]) == key && !strings.HasPrefix(l, "#") {
-			return f[4], true, nil
+	for _, l := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		f := pgpassFields(strings.TrimSuffix(l, "\r"))
+		if len(f) != 5 || [4]string(f[:4]) != key || strings.HasPrefix(l, "#") {
+			others = append(others, l)
+		} else if password == nil {
+			password = &f[4]
 		}
 	}
-	return "", false, nil
+	return password, others, nil
 }
 
 // pgpassKey returns the host, port, database and user under which the driver looks the password up for dsn:
@@ -104,32 +104,21 @@ func pgpassKey(dsn string) ([4]string, error) {
 // hide it; every other line is kept. The file is replaced atomically, through its symbolic link if it is one, and
 // left readable by its owner only, which libpq requires.
 func writePgpass(path string, key [4]string, password string) error {
+	var fields []string
 	for _, f := range append(key[:], password) {
-		if strings.ContainsAny(f, "\r\n") {
-			return errors.New("a pgpass line cannot hold a line break, and the host, database, user or password has one: use --inline")
-		}
+		fields = append(fields, strings.NewReplacer(`\`, `\\`, `:`, `\:`).Replace(f))
+	}
+	entry := strings.Join(fields, ":")
+	if strings.ContainsAny(entry, "\r\n") {
+		return errors.New("a pgpass line cannot hold a line break, and the host, database, user or password has one: use --inline")
 	}
 	// Writing through the link keeps a pgpass file that dotfiles manage as a link. A dangling link is replaced.
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		path = real
 	}
-	old, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	_, others, err := readPgpass(path, key)
+	if err != nil {
 		return err
-	}
-	fields := make([]string, 0, 5)
-	for _, f := range append(key[:], password) {
-		fields = append(fields, pgpassEscape(f))
-	}
-	entry := strings.Join(fields, ":")
-	lines := []string{entry}
-	if len(old) > 0 {
-		for _, l := range strings.Split(strings.TrimRight(string(old), "\n"), "\n") {
-			if f := pgpassFields(l); len(f) == 5 && [4]string(f[:4]) == key && !strings.HasPrefix(l, "#") {
-				continue
-			}
-			lines = append(lines, l)
-		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -141,22 +130,11 @@ func writePgpass(path string, key [4]string, password string) error {
 		return err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }() // fails harmlessly once renamed
-	if _, err := tmp.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmp.Name(), 0o600); err != nil {
+	_, err = tmp.WriteString(strings.Join(append([]string{entry}, others...), "\n") + "\n")
+	if err := cmp.Or(err, tmp.Chmod(0o600), tmp.Close()); err != nil { // the first error; the file is closed in any case
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
-}
-
-// pgpassEscape escapes \ and : as libpq expects in a pgpass field.
-func pgpassEscape(s string) string {
-	return strings.NewReplacer(`\`, `\\`, `:`, `\:`).Replace(s)
 }
 
 // pgpassFields splits a pgpass line on its unescaped colons and unescapes each field.

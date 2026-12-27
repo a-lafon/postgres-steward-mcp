@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -18,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -56,8 +58,6 @@ Flags:
   -h, --help        print this help and exit
 `
 
-const defaultName = "postgres-steward"
-
 var validName = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // critical is held while setup changes a file or a client entry in several steps; Ctrl-C waits for it.
@@ -65,7 +65,7 @@ var critical sync.Mutex
 
 // options are the flags and argument of the setup subcommand.
 type options struct {
-	clients       []string
+	clients       []*client
 	name          string
 	dsn           string
 	request       bool // setup generates the password and prints the line to send to the DBA
@@ -99,7 +99,7 @@ func Run(ctx context.Context, args []string, version string, getenv func(string)
 		return 2
 	}
 	s := &session{opts: opts, version: version, getenv: getenv, in: bufio.NewReader(stdin), out: stdout}
-	var restore func()
+	restore := func() {}
 	if f, ok := stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
 		s.interactive = true
 		s.readPassword = func() (string, error) {
@@ -124,9 +124,9 @@ func Run(ctx context.Context, args []string, version string, getenv func(string)
 	return 0
 }
 
-// onInterrupt waits for a first signal, then exits with code 130 after turning the terminal back (restore may be
-// nil). During a critical step it waits for the step to end, so that an entry is never left removed and not yet
-// replaced, nor a file half written; a second signal stops at once, for a client command that would hang.
+// onInterrupt waits for a first signal, then exits with code 130 after turning the terminal back. During a critical
+// step it waits for the step to end, so that an entry is never left removed and not yet replaced, nor a file half
+// written; a second signal stops at once, for a client command that would hang.
 func onInterrupt(sig <-chan os.Signal, restore func(), stderr io.Writer, exit func(int)) {
 	<-sig
 	if !critical.TryLock() {
@@ -141,21 +141,19 @@ func onInterrupt(sig <-chan os.Signal, restore func(), stderr io.Writer, exit fu
 			}
 		}
 	}
-	if restore != nil {
-		restore()
-	}
+	restore()
 	_, _ = fmt.Fprintln(stderr, "interrupted")
 	exit(130)
 }
 
 func parseArgs(args []string) (options, error) {
-	o := options{name: defaultName}
+	var o options
 	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var clients string
-	fs.StringVar(&clients, "client", "", "")
+	var names string
+	fs.StringVar(&names, "client", "", "")
 	fs.BoolVar(&o.request, "request", false, "")
-	fs.StringVar(&o.name, "name", defaultName, "")
+	fs.StringVar(&o.name, "name", "postgres-steward", "")
 	fs.BoolVar(&o.passwordStdin, "password-stdin", false, "")
 	fs.BoolVar(&o.inline, "inline", false, "")
 	fs.BoolVar(&o.noSkills, "no-skills", false, "")
@@ -163,39 +161,35 @@ func parseArgs(args []string) (options, error) {
 	fs.BoolVar(&o.yes, "yes", false, "")
 	// The flag package stops at the first argument: parse again after it, so flags may follow the URI.
 	var positional []string
-	for rest := args; ; {
-		if err := fs.Parse(rest); err != nil {
-			return o, err
-		}
-		if fs.NArg() == 0 {
-			break
-		}
+	err := fs.Parse(args)
+	for err == nil && fs.NArg() > 0 {
 		positional = append(positional, fs.Arg(0))
-		rest = fs.Args()[1:]
+		err = fs.Parse(fs.Args()[1:])
 	}
-	if len(positional) > 1 {
+	switch {
+	case err != nil:
+		return o, err
+	case len(positional) > 1:
 		return o, fmt.Errorf("unexpected argument %q", positional[1])
+	case o.request && o.passwordStdin:
+		return o, errors.New("--request generates the password: drop --password-stdin")
+	case o.request && o.inline:
+		return o, errors.New("--request stores the password in the pgpass file: drop --inline")
+	case !validName.MatchString(o.name):
+		return o, fmt.Errorf("--name: %q: use letters, digits, - and _ only", o.name)
 	}
 	if len(positional) == 1 {
 		o.dsn = positional[0]
 	}
-	if o.request && o.passwordStdin {
-		return o, errors.New("--request generates the password: drop --password-stdin")
-	}
-	if o.request && o.inline {
-		return o, errors.New("--request stores the password in the pgpass file: drop --inline")
-	}
-	if !validName.MatchString(o.name) {
-		return o, fmt.Errorf("--name: %q: use letters, digits, - and _ only", o.name)
-	}
-	for _, c := range strings.Split(clients, ",") {
-		if c = strings.TrimSpace(c); c == "" {
+	for _, name := range strings.Split(names, ",") {
+		if name = strings.TrimSpace(name); name == "" {
 			continue
 		}
-		if findClient(c) == nil {
-			return o, fmt.Errorf("--client: unknown client %q (valid: %s)", c, clientNames())
+		i := slices.IndexFunc(clients, func(c *client) bool { return c.name == name })
+		if i < 0 {
+			return o, fmt.Errorf("--client: unknown client %q (valid: %s)", name, clientNames())
 		}
-		o.clients = append(o.clients, c)
+		o.clients = append(o.clients, clients[i])
 	}
 	if o.print && len(o.clients) > 0 {
 		return o, errors.New("--print registers nothing: drop --client")
@@ -209,12 +203,12 @@ func (s *session) run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	bare := withPassword(u, "")
+	user, bare := u.User.Username(), withPassword(u, "")
 	if s.opts.request && password != "" {
 		return errors.New("--request generates the password: remove it from the URI")
 	}
-	if s.opts.request && !role.ValidName(u.User.Username()) {
-		return fmt.Errorf("--request: the user of the URI, %q, is the role the DBA creates: use lower-case letters, digits and _, starting with a letter or _", u.User.Username())
+	if s.opts.request && !role.ValidName(user) {
+		return fmt.Errorf("--request: the user of the URI, %q, is the role the DBA creates: use lower-case letters, digits and _, starting with a letter or _", user)
 	}
 	if err := validate(bare); err != nil {
 		return err
@@ -241,17 +235,15 @@ func (s *session) run(ctx context.Context) error {
 		}
 	}
 	rep, err := check(ctx, withPassword(u, password))
-	// The server says 28P01 for a role that does not exist too: the request waits for the DBA.
-	pending := s.opts.request && passwordRefused(err)
-	var verifier string
-	if pending {
+	var verifier string // of the password of a role that the DBA has not created yet
+	switch {
+	case s.opts.request && err == nil:
+		s.say("✓", "Role %s already works with this password: nothing to send to the DBA", user)
+	case s.opts.request && passwordRefused(err): // the server says 28P01 for a role that does not exist too
 		if verifier, err = scramVerifier(password); err != nil {
-			return fmt.Errorf("the password of %s in %s cannot be sent as a verifier (%w): remove its line to generate a new one", u.User.Username(), displayPath(pgpassPath(s.getenv)), err)
+			return fmt.Errorf("the password of %s in %s cannot be sent as a verifier (%w): remove its line to generate a new one", user, displayPath(pgpassPath(s.getenv)), err)
 		}
-	} else if s.opts.request && err == nil {
-		s.say("✓", "Role %s already works with this password: nothing to send to the DBA", u.User.Username())
-	}
-	if password == "" && s.interactive && passwordRefused(err) {
+	case password == "" && s.interactive && passwordRefused(err):
 		// Without a password, only the pgpass file or the server's trust rules could have provided one.
 		_, _ = fmt.Fprint(s.out, "Password: ")
 		if password, err = s.readPassword(); err != nil {
@@ -259,16 +251,16 @@ func (s *session) run(ctx context.Context) error {
 		}
 		rep, err = check(ctx, withPassword(u, password))
 	}
-	if err != nil && !pending {
+	if err != nil {
 		return err
 	}
-	if !pending {
+	if verifier == "" {
 		s.printReport(rep)
 	}
 
-	var clients []*client
+	var picked []*client
 	if !s.opts.print {
-		if clients, err = s.pickClients(); err != nil || clients == nil {
+		if picked, err = s.pickClients(); err != nil || picked == nil {
 			return err
 		}
 	}
@@ -282,26 +274,17 @@ func (s *session) run(ctx context.Context) error {
 	}
 	skills := !s.opts.noSkills
 	if skills && !s.opts.print {
-		if skills, err = s.confirm(fmt.Sprintf("Install the %d DBA skills? [Y/n] ", len(skillNames()))); err != nil {
+		if skills, err = s.confirm(fmt.Sprintf("Install the %d DBA skills? [Y/n] ", len(skillNames))); err != nil {
 			return err
 		}
 	}
 
 	env := map[string]string{"DATABASE_URI": bare}
-	if password != "" {
-		switch {
-		case inline:
-			env["DATABASE_URI"] = withPassword(u, password)
-		case pending: // no proof connection: the role does not log in yet
-			path, err := s.writePassword(bare, password)
-			if err != nil {
-				return err
-			}
-			s.say("✓", "Password stored in %s (readable by you only)", displayPath(path))
-		default:
-			if err := s.storePassword(ctx, bare, password); err != nil {
-				return err
-			}
+	if password != "" && inline {
+		env["DATABASE_URI"] = withPassword(u, password)
+	} else if password != "" {
+		if err := s.storePassword(ctx, bare, password, verifier != ""); err != nil {
+			return err
 		}
 	}
 	if p := s.getenv("PGPASSFILE"); p != "" && !inline {
@@ -315,15 +298,13 @@ func (s *session) run(ctx context.Context) error {
 		return err
 	}
 	if s.opts.print {
-		if err := s.printEntry(env, command, inline && password != "", skills); err != nil {
-			return err
-		}
+		s.printEntry(env, command, inline && password != "", skills)
 		s.printRequest(u, verifier)
 		return nil
 	}
 	var labels []string
-	for _, c := range clients {
-		if err := s.register(ctx, c, env, command); err != nil {
+	for _, c := range picked {
+		if err := s.register(ctx, c, env, bare, command); err != nil {
 			return err
 		}
 		if inline && password != "" {
@@ -336,11 +317,11 @@ func (s *session) run(ctx context.Context) error {
 		}
 		labels = append(labels, c.label)
 	}
-	if verifier != "" { // the question would only get a connection error
-		s.say("✓", "Done. Restart %s", strings.Join(labels, " and "))
-	} else {
-		s.say("✓", "Done. Restart %s, then ask: \"which queries cost the most on this database?\"", strings.Join(labels, " and "))
+	question := ", then ask: \"which queries cost the most on this database?\""
+	if verifier != "" { // it would only get a connection error
+		question = ""
 	}
+	s.say("✓", "Done. Restart %s%s", strings.Join(labels, " and "), question)
 	s.printRequest(u, verifier)
 	return nil
 }
@@ -352,12 +333,14 @@ func (s *session) requestPassword(bare string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if path := pgpassPath(s.getenv); path != "" {
-		if pw, ok, err := readPgpass(path, key); err != nil || ok {
-			return pw, err
-		}
+	password, _, err := readPgpass(pgpassPath(s.getenv), key)
+	if err != nil {
+		return "", err
 	}
-	return newPassword(), nil
+	if password == nil {
+		return rand.Text(), nil // 26 base32 characters, 128 random bits
+	}
+	return *password, nil
 }
 
 // printRequest prints, for a pending --request, the line to send to the DBA and what the DBA runs. It prints
@@ -374,19 +357,17 @@ func (s *session) printRequest(u *url.URL, verifier string) {
 	s.say("!", "Role %s cannot connect yet: the tools answer with a connection error until the DBA has run it; nothing more is to be done on this machine", u.User.Username())
 }
 
+// server is an entry of the configuration as most clients write it; a struct keeps command first in the output.
+type server struct {
+	Command string            `json:"command"`
+	Args    []string          `json:"args"`
+	Env     map[string]string `json:"env"`
+}
+
 // printEntry prints the server entry in the mcpServers form most clients read, and where the skills are.
-func (s *session) printEntry(env map[string]string, command []string, plainPassword, skills bool) error {
-	type server struct { // a struct keeps command first in the output
-		Command string            `json:"command"`
-		Args    []string          `json:"args"`
-		Env     map[string]string `json:"env"`
-	}
-	entry, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]server{
-		s.opts.name: {Command: command[0], Args: command[1:], Env: env},
-	}}, "", "  ")
-	if err != nil {
-		return err
-	}
+func (s *session) printEntry(env map[string]string, command []string, plainPassword, skills bool) {
+	servers := map[string]server{s.opts.name: {command[0], command[1:], env}}
+	entry, _ := json.MarshalIndent(map[string]any{"mcpServers": servers}, "", "  ") // strings always marshal
 	s.say("✓", "Nothing registered. Add this entry to the MCP configuration of your client:")
 	_, _ = fmt.Fprintln(s.out, string(entry))
 	if plainPassword {
@@ -399,7 +380,6 @@ func (s *session) printEntry(env map[string]string, command []string, plainPassw
 		}
 		s.say("✓", "Skills: copy each directory of https://github.com/a-lafon/postgres-steward-mcp/tree/%s/skills into the skills directory of your client, if it reads Agent Skills", ref)
 	}
-	return nil
 }
 
 // uri returns the database URI without its password, and that password. It asks for the URI when no argument
@@ -448,9 +428,8 @@ func passwordRefused(err error) bool {
 // withPassword returns u as a string with password, or without any password when it is empty.
 func withPassword(u *url.URL, password string) string {
 	c := *u
-	if password == "" {
-		c.User = url.User(u.User.Username())
-	} else {
+	c.User = url.User(u.User.Username())
+	if password != "" {
 		c.User = url.UserPassword(u.User.Username(), password)
 	}
 	return c.String()
@@ -472,17 +451,15 @@ func validate(dsn string) error {
 
 // pickClients returns the clients to configure, or nil when the user declines.
 func (s *session) pickClients() ([]*client, error) {
-	var found []*client
-	if len(s.opts.clients) > 0 {
-		for _, name := range s.opts.clients {
-			c := findClient(name)
-			if !c.installed() {
-				return nil, fmt.Errorf("%s: the %s command is not on the PATH", c.label, c.cli)
-			}
-			found = append(found, c)
+	for _, c := range s.opts.clients {
+		if !c.installed() {
+			return nil, fmt.Errorf("%s: the %s command is not on the PATH", c.label, c.name)
 		}
-		return found, nil
 	}
+	if len(s.opts.clients) > 0 {
+		return s.opts.clients, nil
+	}
+	var found []*client
 	var labels []string
 	for _, c := range clients {
 		if c.installed() {
@@ -494,13 +471,11 @@ func (s *session) pickClients() ([]*client, error) {
 		return nil, fmt.Errorf("found none of %s on the PATH; for another client, run setup with --print and add the entry it prints", clientNames())
 	}
 	ok, err := s.confirm(fmt.Sprintf("Configure %s? [Y/n] ", strings.Join(labels, " and ")))
-	if err != nil || !ok {
-		if err == nil {
-			s.say("", "Nothing was changed. Pick the clients with --client.")
-		}
-		return nil, err
+	if err == nil && !ok {
+		s.say("", "Nothing was changed. Pick the clients with --client.")
+		return nil, nil
 	}
-	return found, nil
+	return found, err
 }
 
 // confirm asks a yes/no question whose default is yes. Without a terminal, or with --yes, it answers yes.
@@ -525,17 +500,13 @@ func (s *session) confirm(question string) (bool, error) {
 // line reads one line of input without its line ending; an empty line, or the end of the input, gives def.
 func (s *session) line(def string) (string, error) {
 	l, err := s.in.ReadString('\n')
-	switch {
-	case err == nil, errors.Is(err, io.EOF) && (l != "" || def != ""):
-	case errors.Is(err, io.EOF):
+	if errors.Is(err, io.EOF) && l == "" && def == "" {
 		return "", errors.New("unexpected end of input")
-	default:
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	if l = strings.TrimRight(l, "\r\n"); l == "" {
-		return def, nil
-	}
-	return l, nil
+	return cmp.Or(strings.TrimRight(l, "\r\n"), def), nil
 }
 
 func (s *session) say(mark, format string, args ...any) {

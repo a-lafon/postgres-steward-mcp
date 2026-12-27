@@ -19,29 +19,18 @@ import (
 
 // client is an AI client that setup configures through its own command line.
 type client struct {
-	name, label, cli string
-	// home is the configuration directory: the environment variable that moves it, and its default under ~.
-	homeEnv, homeDefault string
-	// homeEnvIsHome is set when homeEnv replaces ~ rather than ~/<homeDefault>.
-	homeEnvIsHome bool
+	name, label string // name is also its command, and ~/.<name> its configuration directory
+	// homeEnv is the environment variable that moves that directory; skills is then the directory of the skills in it.
+	homeEnv, skills string
 	// register adds or replaces the server entry name, which runs command with env.
 	register func(ctx context.Context, getenv func(string) string, name string, env map[string]string, command []string) error
 }
 
 var clients = []*client{
-	{name: "claude", label: "Claude Code", cli: "claude", homeEnv: "CLAUDE_CONFIG_DIR", homeDefault: ".claude", register: registerClaude},
-	{name: "codex", label: "Codex", cli: "codex", homeEnv: "CODEX_HOME", homeDefault: ".codex", register: registerCodex},
-	{name: "copilot", label: "Copilot CLI", cli: "copilot", homeEnv: "COPILOT_HOME", homeDefault: ".copilot", register: registerCopilot},
-	{name: "gemini", label: "Gemini CLI", cli: "gemini", homeEnv: "GEMINI_CLI_HOME", homeDefault: ".gemini", homeEnvIsHome: true, register: registerGemini},
-}
-
-func findClient(name string) *client {
-	for _, c := range clients {
-		if c.name == name {
-			return c
-		}
-	}
-	return nil
+	{"claude", "Claude Code", "CLAUDE_CONFIG_DIR", "skills", registerClaude},
+	{"codex", "Codex", "CODEX_HOME", "skills", registerCodex},
+	{"copilot", "Copilot CLI", "COPILOT_HOME", "skills", registerCopilot},
+	{"gemini", "Gemini CLI", "GEMINI_CLI_HOME", ".gemini/skills", registerGemini}, // the variable replaces ~
 }
 
 func clientNames() string {
@@ -53,35 +42,29 @@ func clientNames() string {
 }
 
 func (c *client) installed() bool {
-	_, err := exec.LookPath(c.cli)
+	_, err := exec.LookPath(c.name)
 	return err == nil
 }
 
-// skillsDir returns the directory the client reads user skills from.
-func (c *client) skillsDir(getenv func(string) string) (string, error) {
-	d := getenv(c.homeEnv)
-	if d != "" && !c.homeEnvIsHome {
-		return filepath.Join(d, "skills"), nil
+// clientPath returns a path of the configuration of a client: moved in the directory that the variable homeEnv names,
+// or usual in the home directory. It returns "" with the error when there is none.
+func clientPath(getenv func(string) string, homeEnv, moved, usual string) (string, error) {
+	if dir := getenv(homeEnv); dir != "" {
+		return filepath.Join(dir, moved), nil
 	}
-	if d == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", fmt.Errorf("%s: no home directory for its skills: %w", c.label, err)
-		}
-		d = home
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
 	}
-	return filepath.Join(d, c.homeDefault, "skills"), nil
+	return filepath.Join(home, usual), nil
 }
 
-// register adds the server entry to c, or replaces it so that running setup again updates it.
-func (s *session) register(ctx context.Context, c *client, env map[string]string, command []string) error {
+// register adds the server entry to c, or replaces it so that running setup again updates it. bare is the URI of env
+// without its password.
+func (s *session) register(ctx context.Context, c *client, env map[string]string, bare string, command []string) error {
 	if err := c.register(ctx, s.getenv, s.opts.name, env, command); err != nil {
 		// The output of the client may repeat the URI: show it without the password.
-		msg := err.Error()
-		if dsn := env["DATABASE_URI"]; dsn != "" {
-			msg = redact(msg, dsn)
-		}
-		return fmt.Errorf("%s: %s", c.label, msg)
+		return fmt.Errorf("%s: %s", c.label, strings.ReplaceAll(err.Error(), env["DATABASE_URI"], bare))
 	}
 	s.say("✓", "%s: server %q registered (%s)", c.label, s.opts.name, strings.Join(command, " "))
 	return nil
@@ -104,26 +87,16 @@ func addArgs(name string, env map[string]string, command []string) []string {
 // registerCopilot replaces the entry in the user configuration the way registerClaude does, since copilot mcp add
 // refuses an existing name too. The previous entry is added back from its command, arguments and environment.
 func registerCopilot(ctx context.Context, getenv func(string) string, name string, env map[string]string, command []string) error {
-	dir := getenv("COPILOT_HOME")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return err
-		}
-		dir = filepath.Join(home, ".copilot")
+	config, err := clientPath(getenv, "COPILOT_HOME", "mcp-config.json", ".copilot/mcp-config.json")
+	if err != nil {
+		return err
 	}
-	critical.Lock()
-	defer critical.Unlock()
-	return replaceEntry(name, configEntry(filepath.Join(dir, "mcp-config.json"), name),
+	return replaceEntry(config, name,
 		func() error { return runCLI(ctx, "copilot", "mcp", "remove", name) },
 		func() error { return runCLI(ctx, "copilot", addArgs(name, env, command)...) },
 		func(old json.RawMessage) error {
 			// shortcut: drops the tools and timeout of the old entry; enough as long as setup writes neither.
-			var e struct {
-				Command string            `json:"command"`
-				Args    []string          `json:"args"`
-				Env     map[string]string `json:"env"`
-			}
+			var e server
 			if err := json.Unmarshal(old, &e); err != nil || e.Command == "" {
 				return errors.New("it is not a local server")
 			}
@@ -160,26 +133,25 @@ func registerGemini(ctx context.Context, _ func(string) string, name string, env
 // removed first; it is read beforehand and added back if the new one is refused, so that a failed run never leaves
 // the user without a server. The entry is an argument: claude refuses to read it from standard input inside a Claude
 // Code session, where an agent may run setup. Only --inline puts a password in it, as codex's --env does anyway.
-// Ctrl-C waits for the end of this section, so that it cannot fall between the removal and the add.
 func registerClaude(ctx context.Context, getenv func(string) string, name string, env map[string]string, command []string) error {
-	entry, err := json.Marshal(map[string]any{"type": "stdio", "command": command[0], "args": command[1:], "env": env})
-	if err != nil {
-		return err
-	}
-	add := func(entry []byte) error {
+	add := func(entry json.RawMessage) error {
 		return runCLI(ctx, "claude", "mcp", "add-json", "-s", "user", name, string(entry))
 	}
-	critical.Lock()
-	defer critical.Unlock()
-	return replaceEntry(name, claudeEntry(getenv, name),
+	// Strings always marshal, and without a home directory there is no entry to replace.
+	entry, _ := json.Marshal(map[string]any{"type": "stdio", "command": command[0], "args": command[1:], "env": env})
+	config, _ := clientPath(getenv, "CLAUDE_CONFIG_DIR", ".claude.json", ".claude.json")
+	return replaceEntry(config, name,
 		func() error { return runCLI(ctx, "claude", "mcp", "remove", "-s", "user", name) },
-		func() error { return add(entry) },
-		func(old json.RawMessage) error { return add(old) })
+		func() error { return add(entry) }, add)
 }
 
-// replaceEntry removes the entry name when old holds one, and adds the new one; if the add fails it adds old back,
-// so that a failed run never leaves the user without a server. The caller holds critical.
-func replaceEntry(name string, old json.RawMessage, remove, add func() error, addOld func(json.RawMessage) error) error {
+// replaceEntry removes the entry name when the configuration file config holds one, and adds the new one; if the add
+// fails it adds the old one back, so that a failed run never leaves the user without a server. Ctrl-C waits for the
+// end of this function, so that it cannot fall between the removal and the add.
+func replaceEntry(config, name string, remove, add func() error, addOld func(json.RawMessage) error) error {
+	critical.Lock()
+	defer critical.Unlock()
+	old := configEntry(config, name)
 	if old != nil {
 		if err := remove(); err != nil {
 			return err
@@ -195,27 +167,10 @@ func replaceEntry(name string, old json.RawMessage, remove, add func() error, ad
 	return fmt.Errorf("%w\nthe previous entry %q is unchanged", addErr, name)
 }
 
-// claudeEntry returns the user-scope entry name as Claude Code stores it in .claude.json, or nil when there is none
-// or the file cannot be read.
-func claudeEntry(getenv func(string) string, name string) json.RawMessage {
-	dir := getenv("CLAUDE_CONFIG_DIR")
-	if dir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil
-		}
-		dir = home
-	}
-	return configEntry(filepath.Join(dir, ".claude.json"), name)
-}
-
 // configEntry returns the entry name under mcpServers in the JSON file path, or nil when there is none or the file
 // cannot be read.
 func configEntry(path, name string) json.RawMessage {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil
-	}
+	b, _ := os.ReadFile(path) // empty after an error, which is not JSON either
 	var cfg struct {
 		MCPServers map[string]json.RawMessage `json:"mcpServers"`
 	}
@@ -233,15 +188,6 @@ func runCLI(ctx context.Context, cli string, args ...string) error {
 		return fmt.Errorf("%s %s failed: %v\n%s", cli, strings.Join(args[:2], " "), err, strings.TrimSpace(string(out)))
 	}
 	return nil
-}
-
-// redact replaces dsn in text with the same URI without its password.
-func redact(text, dsn string) string {
-	u, err := url.Parse(dsn)
-	if err != nil || u.User == nil {
-		return text
-	}
-	return strings.ReplaceAll(text, dsn, withPassword(u, ""))
 }
 
 // marker is the file setup puts in every skill directory it writes, holding the name of that directory and the version.
@@ -266,26 +212,16 @@ func ownedBySetup(dir, name string) bool {
 	return owner == name
 }
 
-func skillNames() []string {
-	entries, err := fs.ReadDir(skills.FS, ".")
-	if err != nil {
-		panic(err) // the embedded tree is fixed at build time
-	}
-	var names []string
-	for _, e := range entries {
-		names = append(names, e.Name())
-	}
-	return names
-}
+var skillNames, _ = fs.Glob(skills.FS, "*") // sorted; the error is for a malformed pattern
 
 // installSkills writes the embedded skills to the skills directory of c.
 func (s *session) installSkills(c *client) error {
-	dir, err := c.skillsDir(s.getenv)
+	dir, err := clientPath(s.getenv, c.homeEnv, c.skills, "."+c.name+"/skills")
 	if err != nil {
-		return err
+		return fmt.Errorf("%s: no home directory for its skills: %w", c.label, err)
 	}
 	var installed, kept []string
-	for _, name := range skillNames() {
+	for _, name := range skillNames {
 		dst := filepath.Join(dir, name)
 		if _, err := os.Stat(dst); err == nil {
 			if !ownedBySetup(dir, name) {
@@ -309,10 +245,7 @@ func (s *session) installSkills(c *client) error {
 	}
 	var removed []string
 	for _, e := range entries {
-		if !e.IsDir() || slices.Contains(skillNames(), e.Name()) {
-			continue
-		}
-		if !ownedBySetup(dir, e.Name()) {
+		if !e.IsDir() || slices.Contains(skillNames, e.Name()) || !ownedBySetup(dir, e.Name()) {
 			continue
 		}
 		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil {
@@ -332,25 +265,16 @@ func (s *session) installSkills(c *client) error {
 	return nil
 }
 
+// copySkill writes the skill name, its SKILL.md being the only file embedded, and the marker to the directory dst.
 func copySkill(name, dst, version string) error {
+	text, err := skills.FS.ReadFile(name + "/SKILL.md")
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dst, 0o750); err != nil {
 		return err
 	}
-	err := fs.WalkDir(skills.FS, name, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		b, err := skills.FS.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(dst, filepath.FromSlash(strings.TrimPrefix(p, name+"/")))
-		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
-			return err
-		}
-		return os.WriteFile(target, b, 0o600)
-	})
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(dst, "SKILL.md"), text, 0o600); err != nil {
 		return err
 	}
 	return os.WriteFile(filepath.Join(dst, marker), []byte(name+" "+version+"\n"), 0o600)

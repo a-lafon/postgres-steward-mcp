@@ -86,6 +86,11 @@ func check(ctx context.Context, dsn string) (report, error) {
 }
 
 func (s *session) printReport(r report) {
+	warn := func(when bool, format string, args ...any) {
+		if when {
+			s.say("!", format, args...)
+		}
+	}
 	s.say("✓", "Connected to PostgreSQL %s as %s", r.version, r.role)
 	if len(r.createIn) > 0 {
 		hint := ""
@@ -93,8 +98,7 @@ func (s *session) printReport(r report) {
 			hint = "; before PostgreSQL 15 every role can create in public, and REVOKE CREATE ON SCHEMA public FROM PUBLIC removes it"
 		}
 		s.say("!", "Role %s can create objects in schema %s%s", r.role, strings.Join(r.createIn, ", "), hint)
-	}
-	if !r.canWrite && len(r.createIn) == 0 {
+	} else if !r.canWrite {
 		s.say("✓", "Role %s can only read", r.role)
 	}
 	mark, why := "✓", ""
@@ -112,24 +116,14 @@ func (s *session) printReport(r report) {
 	for _, w := range r.warnings {
 		s.say("!", "%s", w)
 	}
-	if !r.readAllStats {
-		s.say("!", "Role %s does not have pg_read_all_stats: the tools will hide the query texts and session details of other roles", r.role)
-	}
+	warn(!r.readAllStats, "Role %s does not have pg_read_all_stats: the tools will hide the query texts and session details of other roles", r.role)
 	hint := ""
 	if !r.appGiven {
 		hint = ", after the system account; add ?application_name=<name> to the URI to choose the name"
 	}
 	s.say("✓", "PostgreSQL will show the server's sessions as %s%s", r.app, hint)
-	if !r.statements {
-		s.say("!", "pg_stat_statements is not installed: get_top_queries and analyze_workload_indexes will not work (skills pg-index-audit and pg-slow-query lose part of their steps)")
-	}
-	if r.statementsHiddenIn != "" {
-		s.say("!", "Role %s cannot read pg_stat_statements: get_top_queries and analyze_workload_indexes will not work; it needs USAGE on schema %s, which the script of postgres-steward-mcp role grants", r.role, r.statementsHiddenIn)
-	}
-	if r.hypopgHiddenIn != "" {
-		s.say("!", "Role %s cannot use hypopg: hypothetical indexes and index advice will not work; it needs USAGE on schema %s, which the script of postgres-steward-mcp role grants", r.role, r.hypopgHiddenIn)
-	}
-	if !r.hypopg {
-		s.say("!", "hypopg is not installed: hypothetical indexes and index advice will not work (skills pg-slow-query and pg-index-audit lose part of their steps)")
-	}
+	warn(!r.statements, "pg_stat_statements is not installed: get_top_queries and analyze_workload_indexes will not work (skills pg-index-audit and pg-slow-query lose part of their steps)")
+	warn(r.statementsHiddenIn != "", "Role %s cannot read pg_stat_statements: get_top_queries and analyze_workload_indexes will not work; it needs USAGE on schema %s, which the script of postgres-steward-mcp role grants", r.role, r.statementsHiddenIn)
+	warn(r.hypopgHiddenIn != "", "Role %s cannot use hypopg: hypothetical indexes and index advice will not work; it needs USAGE on schema %s, which the script of postgres-steward-mcp role grants", r.role, r.hypopgHiddenIn)
+	warn(!r.hypopg, "hypopg is not installed: hypothetical indexes and index advice will not work (skills pg-slow-query and pg-index-audit lose part of their steps)")
 }
