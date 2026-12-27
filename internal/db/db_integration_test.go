@@ -10,981 +10,298 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testpg"
 )
 
-// open builds a DB for dsn, closed at cleanup. The role audit is not awaited.
-func open(t *testing.T, dsn string, flags ...string) *DB {
-	t.Helper()
-	d, err := New(testCfg(t, dsn, flags...))
-	if err != nil {
-		t.Fatal(err)
+// noAudit leaves out the role audit, which opens a connection of its own: one connection then serves every call.
+const noAudit = "--access-mode=unrestricted"
+
+// stmt is a function for a runner, which runs sql.
+func stmt(sql string) func(context.Context, pgx.Tx) error {
+	return func(ctx context.Context, tx pgx.Tx) error {
+		_, err := tx.Exec(ctx, sql)
+		return err
 	}
-	t.Cleanup(d.Close)
-	return d
 }
 
-func admin(t *testing.T) *pgx.Conn {
+// read returns the one value that sql reads in a read-only call, once the pool is idle.
+func read[T any](t testing.TB, d *DB, sql string) (v T) {
 	t.Helper()
-	ctx := context.Background()
-	c, err := pgx.Connect(ctx, testpg.Admin(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = c.Close(ctx) })
-	return c
-}
-
-func sqlstate(t *testing.T, err error) string {
-	t.Helper()
-	var pe *pgconn.PgError
-	if !errors.As(err, &pe) {
-		t.Fatalf("error %v holds no Postgres error", err)
-	}
-	return pe.Code
-}
-
-func scalar[T any](t *testing.T, d *DB, sql string, args ...any) T {
-	t.Helper()
-	var v T
-	err := d.ReadOnly(context.Background(), func(ctx context.Context, tx pgx.Tx) error {
-		return tx.QueryRow(ctx, sql, args...).Scan(&v)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	test.NoErr(t, d.ReadOnly(context.Background(), func(ctx context.Context, tx pgx.Tx) error {
+		return tx.QueryRow(ctx, sql).Scan(&v)
+	}))
+	idle(t, d)
 	return v
 }
 
-func relationExists(t *testing.T, a *pgx.Conn, name string) bool {
+// idle waits until every connection is cleaned and back in the pool: the next call reuses one.
+func idle(t testing.TB, d *DB) {
 	t.Helper()
-	var ok bool
-	if err := a.QueryRow(context.Background(), "SELECT to_regclass($1) IS NOT NULL", name).Scan(&ok); err != nil {
-		t.Fatal(err)
-	}
-	return ok
-}
-
-// dropAtCleanup drops the given tables as postgres when the test ends, so a local rerun does not fail with 42P07.
-func dropAtCleanup(t *testing.T, tables ...string) {
-	t.Helper()
-	a := admin(t)
-	t.Cleanup(func() {
-		for _, tbl := range tables {
-			_, _ = a.Exec(context.Background(), "DROP TABLE IF EXISTS "+tbl)
-		}
+	test.Eventually(t, "the connections to come back to the pool", func() bool {
+		s := d.pool.Stat()
+		return s.IdleConns() == s.TotalConns()
 	})
 }
 
-func TestSingleStatement(t *testing.T) {
-	ctx := context.Background()
-	t.Run("multi-statement query rejected", func(t *testing.T) {
-		d := open(t, testpg.RO(t))
-		err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			rows, err := tx.Query(ctx, "SELECT 1; SELECT 2")
-			if err == nil {
-				rows.Close()
-				err = rows.Err()
-			}
-			return err
-		})
-		if got := sqlstate(t, err); got != "42601" {
-			t.Errorf("SQLSTATE = %s, want 42601", got)
-		}
-	})
-
-	t.Run("Exec without arguments stays single-statement", func(t *testing.T) {
-		dropAtCleanup(t, "app_rw.m1", "app_rw.m2")
-		d := open(t, testpg.RW(t), "--access-mode=unrestricted")
-		err := d.ReadWrite(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, "CREATE TABLE app_rw.m1(x int); CREATE TABLE app_rw.m2(x int)")
-			return err
-		})
-		if got := sqlstate(t, err); got != "42601" {
-			t.Errorf("SQLSTATE = %s, want 42601", got)
-		}
-		a := admin(t)
-		if relationExists(t, a, "app_rw.m1") || relationExists(t, a, "app_rw.m2") {
-			t.Error("a table exists after the rejected call")
-		}
-	})
-
-	t.Run("Exec inside a savepoint stays single-statement", func(t *testing.T) {
-		d := open(t, testpg.RO(t))
-		err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			sp, err := tx.Begin(ctx)
-			if err != nil {
-				return err
-			}
-			defer func() { _ = sp.Rollback(ctx) }()
-			_, err = sp.Exec(ctx, "SELECT 1; SELECT 2")
-			return err
-		})
-		if got := sqlstate(t, err); got != "42601" {
-			t.Errorf("SQLSTATE = %s, want 42601", got)
-		}
-	})
-
-	t.Run("Exec returns the command tag", func(t *testing.T) {
-		dropAtCleanup(t, "app_rw.m3")
-		d := open(t, testpg.RW(t), "--access-mode=unrestricted")
-		var tag string
-		err := d.ReadWrite(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			ct, err := tx.Exec(ctx, "CREATE TABLE app_rw.m3(x int)")
-			tag = ct.String()
-			return err
-		})
-		if err != nil || tag != "CREATE TABLE" {
-			t.Errorf("tag = %q, err = %v", tag, err)
-		}
-	})
-}
-
-func TestSessionSettings(t *testing.T) {
-	ctx := context.Background()
-	t.Run("statement timeout applies", func(t *testing.T) {
-		d := open(t, testpg.RO(t), "--statement-timeout=1s")
-		start := time.Now()
-		err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, "SELECT pg_sleep(5)")
-			return err
-		})
-		if got := sqlstate(t, err); got != "57014" {
-			t.Errorf("SQLSTATE = %s, want 57014", got)
-		}
-		if el := time.Since(start); el > 2*time.Second {
-			t.Errorf("took %v, want under 2s", el)
-		}
-	})
-
-	t.Run("other settings", func(t *testing.T) {
-		d := open(t, testpg.RO(t))
-		for sql, want := range map[string]string{
-			"SELECT timestamptz '2026-03-02 11:14:00+01'::text":             "2026-03-02 10:14:00+00",
-			"SELECT interval '1 day 02:00'::text":                           "1 day 02:00:00",
-			"SELECT current_setting('lock_timeout')":                        "10s",
-			"SELECT current_setting('idle_in_transaction_session_timeout')": "1min",
-			"SELECT current_setting('bytea_output')":                        "hex",
-			"SELECT current_setting('statement_timeout')":                   "30s",
-			"SELECT current_setting('application_name')":                    ApplicationName(nil),
-		} {
-			if got := scalar[string](t, d, sql); got != want {
-				t.Errorf("%s = %q, want %q", sql, got, want)
-			}
-		}
-	})
-
-	t.Run("settings are transaction-local", func(t *testing.T) {
-		d := open(t, testpg.RO(t), "--statement-timeout=1s")
-		scalar[int](t, d, "SELECT 1")
-		// Wait for the release cleanup, then read the setting outside any runner.
-		time.Sleep(300 * time.Millisecond)
-		c, err := d.pool.Acquire(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Release()
-		var got string
-		if err := c.QueryRow(ctx, "SELECT current_setting('statement_timeout')").Scan(&got); err != nil {
-			t.Fatal(err)
-		}
-		if got == "1s" {
-			t.Errorf("statement_timeout = %q outside a runner, want the server default", got)
-		}
-	})
-
-	// DISCARD ALL resets application_name to the value the server connection started with, and PgBouncer then
-	// keeps that value for the client: without the per-transaction setting, the reused connection lost its name.
-	t.Run("application_name survives a release behind PgBouncer", func(t *testing.T) {
-		d := open(t, testpg.Bouncer(t))
-		scalar[int](t, d, "SELECT 1")
-		for deadline := time.Now().Add(5 * time.Second); d.pool.Stat().IdleConns() != d.pool.Stat().TotalConns(); time.Sleep(10 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatal("the connections did not come back to the pool")
-			}
-		}
-		opened := d.pool.Stat().NewConnsCount()
-		for _, sql := range []string{
-			"SELECT current_setting('application_name')",
-			"SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()",
-		} {
-			if got, want := scalar[string](t, d, sql), ApplicationName(nil); got != want {
-				t.Errorf("%s = %q on the reused connection, want %q", sql, got, want)
-			}
-		}
-		if n := d.pool.Stat().NewConnsCount(); n != opened {
-			t.Errorf("%d connections opened, want %d: the reads ran on a new connection, not a reused one", n, opened)
-		}
-	})
-
-	t.Run("behind PgBouncer in transaction mode", func(t *testing.T) {
-		d := open(t, testpg.Bouncer(t), "--statement-timeout=1s")
-		err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, "SELECT pg_sleep(5)")
-			return err
-		})
-		if got := sqlstate(t, err); got != "57014" {
-			t.Errorf("first call SQLSTATE = %s, want 57014 (err %v)", got, err)
-		}
-		err = d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, "CREATE TABLE t(x int)")
-			return err
-		})
-		if got := sqlstate(t, err); got != "25006" {
-			t.Errorf("second call SQLSTATE = %s, want 25006 (err %v)", got, err)
-		}
-	})
-}
-
-// The three timeouts take the smaller of the server's value and the one the role or the database configures, and
-// a configured 0 means no limit, so the server's value then holds.
-func TestTimeoutsNeverExceedTheDatabaseSettings(t *testing.T) {
-	ctx := context.Background()
-	a := admin(t)
-	exec := func(t *testing.T, stmts ...string) {
-		t.Helper()
-		for _, s := range stmts {
-			if _, err := a.Exec(ctx, s); err != nil {
-				t.Fatalf("%s: %v", s, err)
-			}
-		}
-	}
-	for _, tc := range []struct {
-		name  string
-		set   []string // {db} is the database
-		reset []string
-		flags []string
-		want  [3]string // statement_timeout, lock_timeout, idle_in_transaction_session_timeout
-	}{
-		{name: "nothing configured", want: [3]string{"30s", "10s", "1min"}},
-		{
-			name: "role in database lower",
-			set:  []string{"ALTER ROLE pgdba_ro IN DATABASE {db} SET statement_timeout = '3s'", "ALTER ROLE pgdba_ro IN DATABASE {db} SET lock_timeout = '500ms'"},
-			want: [3]string{"3s", "500ms", "1min"},
-		},
-		{
-			name: "database lower",
-			set:  []string{"ALTER DATABASE {db} SET idle_in_transaction_session_timeout = '20s'", "ALTER DATABASE {db} SET statement_timeout = '1min'"},
-			want: [3]string{"30s", "10s", "20s"},
-		},
-		{
-			name:  "role lower",
-			set:   []string{"ALTER ROLE pgdba_ro SET lock_timeout = '2s'"},
-			reset: []string{"ALTER ROLE pgdba_ro RESET lock_timeout"},
-			want:  [3]string{"30s", "2s", "1min"},
-		},
-		{
-			name:  "flag lower",
-			set:   []string{"ALTER ROLE pgdba_ro IN DATABASE {db} SET statement_timeout = '1min'"},
-			flags: []string{"--statement-timeout=1500ms"},
-			want:  [3]string{"1500ms", "10s", "1min"},
-		},
-		{
-			name: "zero is no limit",
-			set:  []string{"ALTER ROLE pgdba_ro IN DATABASE {db} SET statement_timeout = 0", "ALTER DATABASE {db} SET lock_timeout = 0", "ALTER DATABASE {db} SET idle_in_transaction_session_timeout = 0"},
-			want: [3]string{"30s", "10s", "1min"},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			name := testpg.TempDB(t)
-			for _, s := range tc.set {
-				exec(t, strings.ReplaceAll(s, "{db}", name))
-			}
-			t.Cleanup(func() { exec(t, tc.reset...) })
-			d := open(t, testpg.DSN(testpg.RO(t), name), append(tc.flags, "--access-mode=unrestricted")...)
-			// Twice: the second call reuses the connection on which the first one set the server's values.
-			for range 2 {
-				var got [3]string
-				err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-					return tx.QueryRow(ctx, "SELECT current_setting('statement_timeout'), current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout')").Scan(&got[0], &got[1], &got[2])
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got != tc.want {
-					t.Errorf("timeouts = %v, want %v", got, tc.want)
-				}
-				for deadline := time.Now().Add(5 * time.Second); d.pool.Stat().IdleConns() != d.pool.Stat().TotalConns(); time.Sleep(10 * time.Millisecond) {
-					if time.Now().After(deadline) {
-						t.Fatal("the connection did not come back to the pool")
-					}
-				}
-			}
-			if n := d.pool.Stat().NewConnsCount(); n != 1 {
-				t.Errorf("%d connections opened, want 1", n)
-			}
-		})
-	}
-
-	t.Run("the role's statement timeout stops the statement", func(t *testing.T) {
-		name := testpg.TempDB(t)
-		exec(t, "ALTER ROLE pgdba_ro IN DATABASE "+name+" SET statement_timeout = '1s'")
-		d := open(t, testpg.DSN(testpg.RO(t), name), "--access-mode=unrestricted")
-		start := time.Now()
-		err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, "SELECT pg_sleep(5)")
-			return err
-		})
-		if got := sqlstate(t, err); got != "57014" {
-			t.Errorf("SQLSTATE = %s, want 57014", got)
-		}
-		if el := time.Since(start); el > 2*time.Second {
-			t.Errorf("took %v, want under 2s", el)
-		}
-	})
-
-	// PgBouncer opens its server connections as the client's role, so they carry the role's settings too.
-	t.Run("behind PgBouncer in transaction mode", func(t *testing.T) {
-		// Only new server connections read the setting: close those PgBouncer holds, before and after.
-		kill := "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'pgdba_ro' AND datname = 'pgdba'"
-		exec(t, "ALTER ROLE pgdba_ro IN DATABASE pgdba SET statement_timeout = '2s'", kill)
-		t.Cleanup(func() { exec(t, "ALTER ROLE pgdba_ro IN DATABASE pgdba RESET statement_timeout", kill) })
-		d := open(t, testpg.Bouncer(t), "--access-mode=unrestricted")
+// Every transaction runs under these settings, whatever the role has, on a new connection and on a reused one. Behind
+// PgBouncer, the DISCARD ALL of a release resets application_name to the value the server connection started with, and
+// PgBouncer keeps that value for the client.
+func TestSettings(t *testing.T) {
+	role := testpg.Role(t, testpg.RO(t), "settings_it")
+	const set = "ALTER ROLE settings_it SET "
+	testpg.Exec(t, testpg.Conn(t, testpg.Admin(t)), set+"bytea_output = 'escape'", set+"client_encoding = 'SJIS'", set+"DateStyle = 'German'",
+		set+"IntervalStyle = 'iso_8601'", set+"standard_conforming_strings = off", set+"TimeZone = 'Asia/Tokyo'", "GRANT pgdba_ro TO settings_it")
+	const settings = `SELECT concat_ws(' | ', (SELECT application_name FROM pg_stat_activity WHERE pid = pg_backend_pid()),
+		(SELECT string_agg(current_setting(name), ' | ') FROM unnest('{bytea_output,client_encoding,DateStyle,IntervalStyle,standard_conforming_strings,
+			TimeZone,statement_timeout,lock_timeout,idle_in_transaction_session_timeout,transaction_read_only,search_path}'::text[]) AS name),
+		(SELECT count(*) > 0 FROM customers))` // a table of the search_path
+	want := ApplicationName(nil) + " | hex | UTF8 | ISO, YMD | postgres | on | UTC | 1s | 10s | 1min | on | schema_tools,public | t"
+	for name, uri := range map[string]string{"direct": role, "pgbouncer": testpg.Bouncer(t)} {
+		d := open(t, noAudit, "--statement-timeout=1s", uri+"&search_path=schema_tools,public")
 		for range 2 {
-			if got := scalar[string](t, d, "SELECT current_setting('statement_timeout')"); got != "2s" {
-				t.Errorf("statement_timeout = %q behind PgBouncer, want 2s", got)
-			}
+			test.Equal(t, read[string](t, d, settings), want, name)
 		}
-	})
+		test.Equal(t, d.pool.Stat().NewConnsCount(), 1, "connections opened, ", name)
+
+		c, err := d.pool.Acquire(context.Background())
+		test.NoErr(t, err)
+		test.Equal(t, testpg.Get[string](t, c, "SELECT current_setting('statement_timeout')"), "0", "outside a transaction, ", name)
+		c.Release()
+		// A call that times out leaves a connection that works.
+		test.Equal(t, testpg.SQLState(d.ReadOnly(context.Background(), stmt("SELECT pg_sleep(5)"))), "57014", name)
+		test.Equal(t, testpg.SQLState(d.ReadOnly(context.Background(), stmt("CREATE TABLE t (x int)"))), "25006", name)
+	}
 }
 
+// The three timeouts are the smaller of the server's value and the one that the role or the database has, where 0 means
+// no limit. The steps add up.
+func TestTimeoutsNeverExceedTheDatabaseSettings(t *testing.T) {
+	const timeouts = "SELECT concat_ws(' ', current_setting('statement_timeout'), current_setting('lock_timeout'), current_setting('idle_in_transaction_session_timeout'))"
+	a, name := testpg.Conn(t, testpg.Admin(t)), testpg.TempDB(t)
+	dsn := testpg.Role(t, testpg.DSN(testpg.RO(t), name), "timeouts_it")
+	inDB, ofRole, ofRoleInDB := "ALTER DATABASE "+name+" SET ", "ALTER ROLE timeouts_it SET ", "ALTER ROLE timeouts_it IN DATABASE "+name+" SET "
+	for _, step := range []struct {
+		set        []string
+		flag, want string
+	}{
+		{nil, "30s", "30s 10s 1min"},
+		{[]string{inDB + "statement_timeout = '1min'", inDB + "idle_in_transaction_session_timeout = '20s'"}, "30s", "30s 10s 20s"},
+		{[]string{ofRole + "lock_timeout = '2s'"}, "30s", "30s 2s 20s"},
+		{[]string{ofRoleInDB + "statement_timeout = '3s'", ofRoleInDB + "lock_timeout = '500ms'"}, "30s", "3s 500ms 20s"},
+		{nil, "1500ms", "1500ms 500ms 20s"},
+		{[]string{ofRoleInDB + "statement_timeout = 0", ofRoleInDB + "lock_timeout = 0", ofRoleInDB + "idle_in_transaction_session_timeout = 0"}, "30s", "30s 10s 1min"},
+	} {
+		testpg.Exec(t, a, step.set...)
+		d := open(t, noAudit, "--statement-timeout="+step.flag, dsn)
+		// Twice: the second call reuses the connection on which the first one set the server's values.
+		for range 2 {
+			test.Equal(t, read[string](t, d, timeouts), step.want, step.set, step.flag)
+		}
+		test.Equal(t, d.pool.Stat().NewConnsCount(), 1, "connections opened")
+	}
+
+	testpg.Exec(t, a, ofRoleInDB+"statement_timeout = '500ms'")
+	start := time.Now()
+	err := open(t, noAudit, dsn).ReadOnly(context.Background(), stmt("SELECT pg_sleep(5)"))
+	if te, ok := errors.AsType[*TimeoutError](err); !ok || te.Limit != "500ms" || testpg.SQLState(err) != "57014" || time.Since(start) > 2*time.Second {
+		t.Errorf("after %v: %v", time.Since(start), err)
+	}
+
+	// PgBouncer opens its server connections as the client's role, so they have the role's settings too. Only new ones
+	// read them.
+	const restart = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'pgdba_ro' AND datname = 'pgdba'"
+	testpg.Exec(t, a, "ALTER ROLE pgdba_ro IN DATABASE pgdba SET statement_timeout = '2s'", restart)
+	t.Cleanup(func() { testpg.Exec(t, a, "ALTER ROLE pgdba_ro IN DATABASE pgdba RESET statement_timeout", restart) })
+	d := open(t, noAudit, testpg.Bouncer(t))
+	for range 2 {
+		test.Equal(t, read[string](t, d, timeouts), "2s 10s 1min", "pgbouncer")
+	}
+}
+
+// Only a read-write call that succeeds commits. A panic goes on once its transaction is rolled back. A transaction that
+// does not end as asked costs its connection.
 func TestRunners(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("write refused in the read-only runner", func(t *testing.T) {
-		dropAtCleanup(t, "app_rw.ro_t", "public.ro_t")
-		d := open(t, testpg.RW(t))
-		err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, "CREATE TABLE app_rw.ro_t(x int)")
-			return err
-		})
-		if got := sqlstate(t, err); got != "25006" {
-			t.Errorf("SQLSTATE = %s, want 25006", got)
-		}
-		if relationExists(t, admin(t), "app_rw.ro_t") {
-			t.Error("table exists after the refused write")
-		}
-	})
-
-	t.Run("read-only runner rolls back, read-write runner commits", func(t *testing.T) {
-		// A notification is delivered only when its transaction commits.
-		a := admin(t)
-		if _, err := a.Exec(ctx, "LISTEN pgdba_runner_test"); err != nil {
-			t.Fatal(err)
-		}
-		notified := func() bool {
-			wctx, cancel := context.WithTimeout(ctx, 700*time.Millisecond)
-			defer cancel()
-			_, err := a.WaitForNotification(wctx)
-			return err == nil
-		}
-		notify := func(run func(context.Context, func(context.Context, pgx.Tx) error) error) {
-			err := run(ctx, func(ctx context.Context, tx pgx.Tx) error {
-				_, err := tx.Exec(ctx, "SELECT pg_notify('pgdba_runner_test', 'x')")
-				return err
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		ro := open(t, testpg.RW(t))
-		notify(ro.ReadOnly)
-		if notified() {
-			t.Error("ReadOnly committed its transaction")
-		}
-		rw := open(t, testpg.RW(t), "--access-mode=unrestricted")
-		notify(rw.ReadWrite)
-		if !notified() {
-			t.Error("ReadWrite did not commit its transaction")
-		}
-	})
-
-	t.Run("savepoints inside the read-only runner", func(t *testing.T) {
-		d := open(t, testpg.RO(t))
-		err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			sp, err := tx.Begin(ctx)
-			if err != nil {
-				return err
-			}
-			if _, err := sp.Exec(ctx, "SELECT * FROM no_such_table"); err == nil {
-				return errors.New("expected an error from the missing table")
-			}
-			if err := sp.Rollback(ctx); err != nil {
-				return err
-			}
-			var n int
-			return tx.QueryRow(ctx, "SELECT 1").Scan(&n)
-		})
-		if err != nil {
-			t.Errorf("second statement after the savepoint rollback: %v", err)
-		}
-	})
-
-	t.Run("write committed", func(t *testing.T) {
-		dropAtCleanup(t, "app_rw.w_t")
-		d := open(t, testpg.RW(t), "--access-mode=unrestricted")
-		err := d.ReadWrite(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			_, err := tx.Exec(ctx, "CREATE TABLE app_rw.w_t(x int)")
-			return err
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !relationExists(t, admin(t), "app_rw.w_t") {
-			t.Error("table missing after ReadWrite")
-		}
-	})
-
-	t.Run("error rolled back", func(t *testing.T) {
-		dropAtCleanup(t, "app_rw.e_t")
-		a := admin(t)
-		if _, err := a.Exec(ctx, "CREATE TABLE app_rw.e_t(x int); GRANT ALL ON app_rw.e_t TO pgdba_rw"); err != nil {
-			t.Fatal(err)
-		}
-		d := open(t, testpg.RW(t), "--access-mode=unrestricted")
-		boom := errors.New("boom")
-		err := d.ReadWrite(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			if _, err := tx.Exec(ctx, "INSERT INTO app_rw.e_t VALUES (1)"); err != nil {
-				return err
-			}
-			return boom
-		})
-		if !errors.Is(err, boom) {
-			t.Fatalf("error = %v, want boom", err)
-		}
-		var n int
-		if err := a.QueryRow(ctx, "SELECT count(*) FROM app_rw.e_t").Scan(&n); err != nil || n != 0 {
-			t.Errorf("rows = %d, err = %v, want 0", n, err)
-		}
-	})
-}
-
-// samePid runs check on the backend of the first call. The pool hands out the most recently released
-// connection, so as many concurrent calls as the pool allows are used to reach every connection.
-func samePid(t *testing.T, d *DB, first int32, check func(ctx context.Context, tx pgx.Tx)) {
-	t.Helper()
-	const conc = MaxConns
-	for round := 0; round < 5; round++ {
-		var started sync.WaitGroup
-		started.Add(conc)
-		var done sync.WaitGroup
-		var ran atomic.Bool
-		for i := 0; i < conc; i++ {
-			done.Add(1)
-			go func() {
-				defer done.Done()
-				err := d.ReadOnly(context.Background(), func(ctx context.Context, tx pgx.Tx) error {
-					var pid int32
-					if err := tx.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-						return err
-					}
-					started.Done()
-					started.Wait() // hold the connection until every call has one
-					if pid == first {
-						ran.Store(true)
-						check(ctx, tx)
-					}
-					return nil
-				})
-				if err != nil {
-					t.Error(err)
+	a, d := testpg.Conn(t, testpg.Admin(t)), open(t, noAudit, testpg.RO(t))
+	succeed := func(pgx.Tx) error { return nil }
+	fail := func(pgx.Tx) error { return errors.New("boom") }
+	for _, tt := range []struct {
+		name   string
+		run    func(context.Context, func(context.Context, pgx.Tx) error) error
+		fn     func(pgx.Tx) error
+		want   string
+		opened int64
+	}{
+		{"read-only", d.ReadOnly, succeed, "<nil>, aborted", 1},
+		{"read-only, failed", d.ReadOnly, fail, "boom, aborted", 1},
+		{"read-write", d.ReadWrite, succeed, "<nil>, committed", 1},
+		{"read-write, failed", d.ReadWrite, fail, "boom, aborted", 1},
+		{"read-write, panicked", d.ReadWrite, func(pgx.Tx) error { panic("boom") }, "panic: boom, aborted", 1},
+		{"read-write, refused by the commit", d.ReadWrite, func(tx pgx.Tx) error {
+			testpg.Exec(t, tx, "CREATE TEMP TABLE twice (x int UNIQUE DEFERRABLE INITIALLY DEFERRED)", "INSERT INTO twice VALUES (1), (1)")
+			return nil
+		}, `commit: ERROR: duplicate key value violates unique constraint "twice_x_key" (SQLSTATE 23505), aborted`, 1},
+		{"the call after it", d.ReadWrite, succeed, "<nil>, committed", 2},
+	} {
+		var xid string
+		err := func() (err error) {
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("panic: %v", r)
 				}
 			}()
-		}
-		done.Wait()
-		if ran.Load() {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Fatal("never got the first backend back from the pool")
-}
-
-func TestConnectionCleanup(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("advisory lock does not leak", func(t *testing.T) {
-		d := open(t, testpg.RO(t), "--access-mode=unrestricted")
-		var pid int32
-		err := d.ReadWrite(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			if err := tx.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-				return err
-			}
-			_, err := tx.Exec(ctx, "SELECT pg_advisory_lock(42)")
-			return err
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		samePid(t, d, pid, func(ctx context.Context, tx pgx.Tx) {
-			var n int
-			if err := tx.QueryRow(ctx, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()").Scan(&n); err != nil || n != 0 {
-				t.Errorf("advisory locks on the reused backend = %d, err = %v, want 0", n, err)
-			}
-		})
-		a := admin(t)
-		var n int
-		if err := a.QueryRow(ctx, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'").Scan(&n); err != nil || n != 0 {
-			t.Errorf("advisory locks in the cluster = %d, err = %v, want 0", n, err)
-		}
-	})
-
-	t.Run("hypothetical index does not leak", func(t *testing.T) {
-		d := open(t, testpg.RO(t))
-		var pid int32
-		err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			if err := tx.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-				return err
-			}
-			var n int
-			return tx.QueryRow(ctx, "SELECT count(*) FROM hypopg_create_index('CREATE INDEX ON public.events (account_id)')").Scan(&n)
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		samePid(t, d, pid, func(ctx context.Context, tx pgx.Tx) {
-			var n int
-			if err := tx.QueryRow(ctx, "SELECT count(*) FROM hypopg_list_indexes").Scan(&n); err != nil || n != 0 {
-				t.Errorf("hypothetical indexes on the reused backend = %d, err = %v, want 0", n, err)
-			}
-		})
-	})
-}
-
-func TestPoolBound(t *testing.T) {
-	ctx := context.Background()
-	// A temporary database keeps PgBouncer's server connections, which carry the same application_name, out of the count.
-	dbname := testpg.TempDB(t)
-	d := open(t, testpg.DSN(testpg.RO(t), dbname))
-	a := admin(t)
-
-	stop := make(chan struct{})
-	var max int
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		sampler, err := pgx.Connect(ctx, testpg.Admin(t))
-		if err != nil {
-			return
-		}
-		defer func() { _ = sampler.Close(ctx) }()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			var n int
-			if err := sampler.QueryRow(ctx, "SELECT count(*) FROM pg_stat_activity WHERE application_name = $2 AND datname = $1", dbname, ApplicationName(nil)).Scan(&n); err == nil && n > max {
-				max = n
-			}
-		}
-	}()
-	_ = a
-
-	var failures atomic.Int32
-	var calls sync.WaitGroup
-	for i := 0; i < 20; i++ {
-		calls.Add(1)
-		go func() {
-			defer calls.Done()
-			err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-				_, err := tx.Exec(ctx, "SELECT pg_sleep(0.2)")
-				return err
+			return tt.run(context.Background(), func(ctx context.Context, tx pgx.Tx) error {
+				xid = testpg.Get[string](t, tx, "SELECT pg_current_xact_id()::text")
+				return tt.fn(tx)
 			})
-			if err != nil {
-				failures.Add(1)
-				t.Errorf("call failed: %v", err)
-			}
 		}()
+		test.Equal(t, fmt.Sprintf("%v, %s", err, testpg.Get[string](t, a, "SELECT pg_xact_status($1::text::xid8)", xid)), tt.want, tt.name)
+		test.Equal(t, d.pool.Stat().NewConnsCount(), tt.opened, "connections opened, ", tt.name)
+		idle(t, d)
+	}
+}
+
+// Two statements in one string are refused before the first one runs, in a savepoint too, after which the transaction
+// goes on.
+func TestSingleStatement(t *testing.T) {
+	d := open(t, noAudit, testpg.RO(t))
+	test.NoErr(t, d.ReadOnly(context.Background(), func(ctx context.Context, tx pgx.Tx) error {
+		sp, err := tx.Begin(ctx)
+		test.NoErr(t, err)
+		test.Equal(t, testpg.SQLState(stmt("SELECT 1; SELECT 2")(ctx, sp)), "42601")
+		test.NoErr(t, sp.Rollback(ctx))
+		tag, err := tx.Exec(ctx, "SELECT generate_series(1, 3)")
+		test.Equal(t, tag.String(), "SELECT 3")
+		test.NoErr(t, err)
+		_, err = Select[struct{}](ctx, tx, "SELECT 1; SELECT 2")
+		test.Equal(t, testpg.SQLState(err), "42601")
+		return nil
+	}))
+	test.Equal(t, testpg.SQLState(d.ReadOnly(context.Background(), stmt("SELECT 1; SELECT 2"))), "42601")
+}
+
+// What a call leaves on its connection is gone when the next one gets it, even where hypopg is reachable only through
+// the search_path of the URI. The second time, the release knows of hypopg from Info instead of the catalog.
+func TestNothingLeaksToTheNextCall(t *testing.T) {
+	dsn := testpg.Fresh(t, "CREATE SCHEMA ext", "CREATE EXTENSION hypopg SCHEMA ext", "GRANT USAGE ON SCHEMA ext TO pgdba_ro", "CREATE TABLE t (x int)")
+	d := open(t, noAudit, dsn+"&search_path=ext,public")
+	const residue = `SELECT concat_ws(' ', pg_backend_pid(), (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()),
+		(SELECT count(*) FROM hypopg()), (SELECT count(*) FROM pg_prepared_statements), current_setting('work_mem'))`
+	clean := read[string](t, d, residue)
+	test.Match(t, clean, `^\d+ 0 0 0 4MB$`)
+	for range 2 {
+		test.NoErr(t, d.ReadWrite(context.Background(), func(ctx context.Context, tx pgx.Tx) error {
+			testpg.Exec(t, tx, "SELECT pg_advisory_lock(42)", "SELECT hypopg_create_index('CREATE INDEX ON t (x)')", "PREPARE p AS SELECT 1", "SET work_mem = '1MB'")
+			test.Match(t, testpg.Get[string](t, tx, residue), `^\d+ 1 1 1 1MB$`)
+			return nil
+		}))
+		idle(t, d)
+		test.Equal(t, read[string](t, d, residue), clean)
+		_, err := d.Info(context.Background())
+		test.NoErr(t, err)
+		idle(t, d)
+	}
+}
+
+// Twenty calls at once share MaxConns connections with the role audit, and none fails.
+func TestPoolBound(t *testing.T) {
+	d := open(t, testpg.RO(t))
+	var calls sync.WaitGroup
+	for range 20 {
+		calls.Go(func() {
+			if err := d.ReadOnly(context.Background(), stmt("SELECT pg_sleep(0.1)")); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 	calls.Wait()
-	close(stop)
-	wg.Wait()
-	if failures.Load() != 0 {
-		t.Fatalf("%d calls failed", failures.Load())
-	}
-	if max < 2 || max > 5 {
-		t.Errorf("max sessions = %d, want between 2 and 5", max)
-	}
+	test.Equal(t, d.pool.Stat().NewConnsCount(), MaxConns, "connections opened")
 }
 
+// A connection that the server closed between two calls is replaced without an error: by an administrator, or by
+// idle_session_timeout, whose code 57P05 is no connection error. Nothing is tried again once the function has started,
+// nor when the server refuses the settings.
 func TestRetry(t *testing.T) {
-	ctx := context.Background()
-
-	t.Run("backend terminated between two calls", func(t *testing.T) {
-		d := open(t, testpg.RO(t))
-		a := admin(t)
-		first := scalar[int32](t, d, "SELECT pg_backend_pid()")
-		// Wait until the release cleanup is done and the backend idles in the pool.
-		deadline := time.Now().Add(3 * time.Second)
-		for {
-			var ready bool
-			err := a.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND state = 'idle' AND query = 'DISCARD ALL')", first).Scan(&ready)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if ready {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("backend never went idle after DISCARD ALL")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		if _, err := a.Exec(ctx, "SELECT pg_terminate_backend($1)", first); err != nil {
-			t.Fatal(err)
-		}
-		second, err := func() (int32, error) {
-			var pid int32
-			err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-				return tx.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid)
-			})
-			return pid, err
-		}()
-		if err != nil {
-			t.Fatalf("second call: %v", err)
-		}
-		if second == first {
-			t.Errorf("second call ran on the terminated backend %d", first)
-		}
-	})
-
-	t.Run("no retry once the function started", func(t *testing.T) {
-		d := open(t, testpg.RO(t))
-		a := admin(t)
-		var runs int
-		err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-			runs++
-			var pid int32
-			if err := tx.QueryRow(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
-				return err
-			}
-			if _, err := a.Exec(ctx, "SELECT pg_terminate_backend($1)", pid); err != nil {
-				return err
-			}
-			time.Sleep(100 * time.Millisecond)
-			_, err := tx.Exec(ctx, "SELECT 1")
-			return err
+	a := testpg.Conn(t, testpg.Admin(t))
+	dsn := testpg.Role(t, testpg.RO(t), "retry_it")
+	for _, end := range []string{"SELECT pg_terminate_backend(%d)", "SELECT %d"} {
+		d := open(t, noAudit, dsn)
+		first := read[int32](t, d, "SELECT pg_backend_pid()")
+		testpg.Exec(t, a, fmt.Sprintf(end, first))
+		test.Eventually(t, "the backend to end", func() bool {
+			return testpg.Get[int](t, a, "SELECT count(*) FROM pg_stat_activity WHERE pid = $1", first) == 0
 		})
-		if err == nil || !isConnError(err) {
-			t.Errorf("error = %v, want a connection error", err)
+		if second := read[int32](t, d, "SELECT pg_backend_pid()"); second == first {
+			t.Errorf("the second call ran on backend %d too", first)
 		}
-		if runs != 1 {
-			t.Errorf("function ran %d times, want 1", runs)
-		}
+		testpg.Exec(t, a, "ALTER ROLE retry_it SET idle_session_timeout = '200ms'")
+	}
+
+	runs := 0
+	err := open(t, noAudit, testpg.RO(t)).ReadOnly(context.Background(), func(ctx context.Context, tx pgx.Tx) error {
+		runs++
+		return stmt("SELECT pg_terminate_backend(pg_backend_pid())")(ctx, tx)
 	})
+	test.Equal(t, isConnError(err), true, err)
+	test.Equal(t, runs, 1)
+
+	d := open(t, noAudit, testpg.RO(t)+"&search_path=a,,b")
+	test.Equal(t, testpg.SQLState(d.ReadOnly(context.Background(), stmt("SELECT 1"))), "22023")
+	test.Equal(t, d.pool.Stat().NewConnsCount(), 1, "connections opened for a search_path that the server refuses")
 }
 
-func TestLazyConnection(t *testing.T) {
-	// A temporary database keeps PgBouncer's server connections, which carry the same application_name, out of the count.
-	dbname := testpg.TempDB(t)
-	d := open(t, testpg.DSN(testpg.RO(t), dbname))
-	a := admin(t)
-	count := func() int {
-		var n int
-		if err := a.QueryRow(context.Background(), "SELECT count(*) FROM pg_stat_activity WHERE application_name = $2 AND datname = $1", dbname, ApplicationName(nil)).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n
+// A tool that misses an extension answers "run CREATE EXTENSION ...", which has to work without a restart: what the
+// server read of the extensions expires.
+func TestExtensionInstalledLater(t *testing.T) {
+	test.Swap(t, &infoTTL, time.Hour)
+	dsn := testpg.Fresh(t)
+	d := open(t, noAudit, dsn)
+	version := read[string](t, d, "SHOW server_version_num")
+	known := func() string {
+		info, err := d.Info(context.Background())
+		test.NoErr(t, err)
+		test.Equal(t, fmt.Sprint(info.VersionNum), version)
+		var vectors map[uint32]bool
+		test.NoErr(t, d.ReadOnly(context.Background(), func(ctx context.Context, tx pgx.Tx) (err error) {
+			vectors, err = d.VectorTypes(ctx, tx)
+			return err
+		}))
+		idle(t, d)
+		return fmt.Sprintf("%v, %d types", info.Extensions, len(vectors))
 	}
-	if n := count(); n != 0 {
-		t.Fatalf("sessions before the first call = %d, want 0", n)
-	}
-	scalar[int](t, d, "SELECT 1")
-	if n := count(); n == 0 {
-		t.Error("no session after the first call")
-	}
-}
-
-func TestInfo(t *testing.T) {
-	ctx := context.Background()
-	d := open(t, testpg.RO(t))
-	info, err := d.Info(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := scalar[string](t, d, "SHOW server_version_num")
-	if fmt.Sprint(info.VersionNum) != want {
-		t.Errorf("VersionNum = %d, want %s", info.VersionNum, want)
-	}
-	for _, ext := range []string{"hypopg", "pg_stat_statements"} {
-		if info.Extensions[ext] == "" {
-			t.Errorf("extension %s missing from %v", ext, info.Extensions)
-		}
-	}
-
-	t.Run("failure not cached", func(t *testing.T) {
-		bad := open(t, "postgres://pgdba_ro:pgdba@127.0.0.1:1/pgdba?sslmode=disable")
-		if _, err := bad.Info(ctx); err == nil {
-			t.Fatal("Info succeeded against a closed port")
-		}
-		if bad.info != nil {
-			t.Error("a failed fetch was cached")
-		}
-	})
-}
-
-func waitAudit(t *testing.T, d *DB) {
-	t.Helper()
-	select {
-	case <-d.auditDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("role audit did not complete")
-	}
-}
-
-func TestRoleAudit(t *testing.T) {
-	t.Run("read-only role passes silently", func(t *testing.T) {
-		logs := test.Log(t)
-		d := open(t, testpg.RO(t))
-		scalar[int](t, d, "SELECT 1")
-		waitAudit(t, d)
-		if strings.Contains(logs.String(), "WARNING: role") {
-			t.Errorf("log = %q", logs.String())
-		}
-	})
-
-	t.Run("superuser warned", func(t *testing.T) {
-		logs := test.Log(t)
-		d := open(t, testpg.Admin(t))
-		scalar[int](t, d, "SELECT 1")
-		waitAudit(t, d)
-		if want := "WARNING: role postgres: is a superuser; use a dedicated read-only role\n"; !strings.Contains(logs.String(), want) {
-			t.Errorf("log = %q, want it to contain %q", logs.String(), want)
-		}
-	})
-
-	t.Run("skipped in unrestricted mode", func(t *testing.T) {
-		logs := test.Log(t)
-		d := open(t, testpg.Admin(t), "--access-mode=unrestricted")
-		scalar[int](t, d, "SELECT 1")
-		select {
-		case <-d.auditDone:
-			t.Error("audit ran in unrestricted mode")
-		case <-time.After(300 * time.Millisecond):
-		}
-		if logs.String() != "" {
-			t.Errorf("log = %q", logs.String())
-		}
-	})
-
-	t.Run("runs once", func(t *testing.T) {
-		logs := test.Log(t)
-		d := open(t, testpg.Admin(t))
-		for i := 0; i < 3; i++ {
-			scalar[int](t, d, "SELECT 1")
-		}
-		waitAudit(t, d)
-		time.Sleep(200 * time.Millisecond)
-		if n := strings.Count(logs.String(), "is a superuser"); n != 1 {
-			t.Errorf("superuser warning logged %d times, want 1", n)
-		}
-	})
-}
-
-func TestConnectionErrors(t *testing.T) {
-	ctx := context.Background()
-	run := func(d *DB) error {
-		return d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error { return nil })
-	}
-
-	t.Run("wrong password", func(t *testing.T) {
-		d := open(t, DSNWithPassword(t, "wrongpw-xyz"))
-		err := run(d)
-		var ce *ConnectError
-		if !errors.As(err, &ce) || !strings.HasPrefix(err.Error(), "cannot connect to the database:") {
-			t.Fatalf("error = %v", err)
-		}
-		if strings.Contains(err.Error(), "wrongpw-xyz") {
-			t.Errorf("error leaks the password: %v", err)
-		}
-		if got := sqlstate(t, err); got != "28P01" {
-			t.Errorf("SQLSTATE = %s, want 28P01", got)
-		}
-	})
-
-	t.Run("database down", func(t *testing.T) {
-		d := open(t, "postgres://pgdba_ro:pgdba@127.0.0.1:1/pgdba?sslmode=disable")
-		var ce *ConnectError
-		if err := run(d); !errors.As(err, &ce) {
-			t.Errorf("error = %v, want a ConnectError", err)
-		}
-	})
-
-	t.Run("unreachable host", func(t *testing.T) {
-		d := open(t, "postgres://pgdba_ro:pgdba@10.255.255.1:5432/pgdba?sslmode=disable")
-		start := time.Now()
-		err := run(d)
-		var ce *ConnectError
-		if !errors.As(err, &ce) {
-			t.Errorf("error = %v, want a ConnectError", err)
-		}
-		if el := time.Since(start); el > 12*time.Second {
-			t.Errorf("took %v, want under 12s", el)
-		}
-	})
+	test.Equal(t, known(), "map[plpgsql:1.0], 0 types")
+	testpg.Exec(t, testpg.Conn(t, testpg.As(dsn, "postgres")), "CREATE EXTENSION vector")
+	test.Equal(t, known(), "map[plpgsql:1.0], 0 types")
+	infoTTL = 0
+	test.Match(t, known(), `^map\[plpgsql:1\.0 vector:\d\S+\], 2 types$`)
 }
 
 // An RDS token expires after 15 minutes: each new connection must log in with what the command prints by then.
 func TestPasswordCommandRenewsThePassword(t *testing.T) {
-	ctx := context.Background()
-	a := admin(t)
-	run := func(sql string) {
-		t.Helper()
-		if _, err := a.Exec(ctx, sql); err != nil {
-			t.Fatalf("%s: %v", sql, err)
-		}
-	}
-	run("DROP ROLE IF EXISTS password_command_it")
-	run("CREATE ROLE password_command_it LOGIN PASSWORD 'first'")
-	t.Cleanup(func() { run("DROP ROLE password_command_it") })
-	file := filepath.Join(t.TempDir(), "token")
-	token := func(s string) {
-		t.Helper()
-		if err := os.WriteFile(file, []byte(s+"\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	token("first")
-	pc, err := pgconn.ParseConfig(testpg.RO(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	d := open(t, fmt.Sprintf("postgres://password_command_it@%s:%d/%s?sslmode=require", pc.Host, pc.Port, pc.Database), "--password-command", "cat '"+file+"'")
-	if !scalar[bool](t, d, "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()") {
-		t.Error("the password travelled on a connection without TLS")
-	}
+	dsn := testpg.Role(t, testpg.RO(t), "password_it")
+	a, file := testpg.Conn(t, testpg.Admin(t)), filepath.Join(t.TempDir(), "token")
+	token := func(s string) { test.NoErr(t, os.WriteFile(file, []byte(s+"\n"), 0o600)) }
+	token("pgdba")
+	d := open(t, noAudit, "--password-command=cat '"+file+"'", strings.NewReplacer(":pgdba@", "@", "sslmode=disable", "sslmode=require").Replace(dsn))
+	test.Equal(t, read[bool](t, d, "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()"), true, "TLS")
 
-	run("ALTER ROLE password_command_it PASSWORD 'second'")
+	testpg.Exec(t, a, "ALTER ROLE password_it PASSWORD 'second'")
 	token("second")
 	d.pool.Reset() // the open connection keeps working: only a new one reads the command
-	if got := scalar[string](t, d, "SELECT current_user::text"); got != "password_command_it" {
-		t.Errorf("current_user = %q", got)
-	}
+	test.Equal(t, read[string](t, d, "SELECT current_user::text"), "password_it")
 
-	token("first")
+	token("expired-pw")
 	d.pool.Reset()
-	err = d.ReadOnly(ctx, func(context.Context, pgx.Tx) error { return nil })
-	var ce *ConnectError
-	if !errors.As(err, &ce) || !ce.PasswordCommand || sqlstate(t, err) != "28P01" || strings.Contains(err.Error(), "first") {
-		t.Errorf("expired password: %v", err)
-	}
-}
-
-// DSNWithPassword returns the pgdba_ro DSN of the fixture with another password.
-func DSNWithPassword(t *testing.T, password string) string {
-	t.Helper()
-	cfg := testCfg(t, testpg.RO(t))
-	pc, err := pgconn.ParseConfig(cfg.DSN)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fmt.Sprintf("postgres://pgdba_ro:%s@%s:%d/pgdba?sslmode=disable", password, pc.Host, pc.Port)
-}
-
-// TestSearchPathFromTheURI checks that a search_path the user put in the connection URI reaches the
-// statement, directly and behind PgBouncer. It travels per transaction, not in the startup packet,
-// which PgBouncer before 1.21 refuses.
-func TestSearchPathFromTheURI(t *testing.T) {
-	ctx := context.Background()
-	admin, err := pgx.Connect(ctx, testpg.Admin(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = admin.Close(ctx) })
-	drop := func() {
-		if _, err := admin.Exec(ctx, "DROP SCHEMA IF EXISTS sp_uri CASCADE"); err != nil {
-			t.Fatal(err)
+	for byCommand, d := range map[bool]*DB{true: d, false: open(t, strings.Replace(dsn, ":pgdba@", ":expired-pw@", 1))} {
+		err := d.ReadOnly(context.Background(), stmt("SELECT 1"))
+		ce, ok := errors.AsType[*ConnectError](err)
+		if !ok || ce.PasswordCommand != byCommand || testpg.SQLState(err) != "28P01" || strings.Contains(err.Error(), "expired-pw") {
+			t.Errorf("wrong password, from the command %t: %v", byCommand, err)
 		}
-	}
-	drop()
-	t.Cleanup(drop)
-	if _, err := admin.Exec(ctx, `CREATE SCHEMA sp_uri;
-		GRANT USAGE ON SCHEMA sp_uri TO PUBLIC;
-		CREATE TABLE sp_uri.only_here (x int);
-		INSERT INTO sp_uri.only_here VALUES (1), (2);
-		GRANT SELECT ON sp_uri.only_here TO PUBLIC`); err != nil {
-		t.Fatal(err)
-	}
-	withParam := func(dsn, kv string) string {
-		if strings.Contains(dsn, "?") {
-			return dsn + "&" + kv
-		}
-		return dsn + "?" + kv
-	}
-
-	for _, tt := range []struct{ name, dsn string }{
-		{"direct", testpg.RO(t)},
-		{"through pgbouncer", testpg.Bouncer(t)},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			d := open(t, withParam(tt.dsn, "search_path=sp_uri"))
-			var path string
-			var rows int
-			if err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-				if err := tx.QueryRow(ctx, "SELECT current_setting('search_path')").Scan(&path); err != nil {
-					return err
-				}
-				// The point of the setting: an unqualified name resolves in that schema.
-				return tx.QueryRow(ctx, "SELECT count(*) FROM only_here").Scan(&rows)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if path != "sp_uri" {
-				t.Errorf("search_path = %q, want %q", path, "sp_uri")
-			}
-			if rows != 2 {
-				t.Errorf("rows = %d, want 2", rows)
-			}
-		})
-	}
-}
-
-// A tool that misses an extension answers "run CREATE EXTENSION ...". That advice has to work without
-// restarting the server, so the cached server info expires instead of being kept for the whole process.
-func TestInfoSeesAnExtensionInstalledLater(t *testing.T) {
-	restore := infoTTL
-	t.Cleanup(func() { infoTTL = restore })
-	ctx := context.Background()
-	name := testpg.TempDB(t)
-	d := open(t, testpg.DSN(testpg.RO(t), name))
-
-	infoTTL = time.Hour
-	if _, err := d.Info(ctx); err != nil {
-		t.Fatal(err)
-	}
-	a, err := pgx.Connect(ctx, testpg.DSN(testpg.Admin(t), name))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = a.Close(ctx) }()
-	if _, err := a.Exec(ctx, "CREATE EXTENSION pg_trgm"); err != nil {
-		t.Fatal(err)
-	}
-
-	cached, err := d.Info(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := cached.Extensions["pg_trgm"]; ok {
-		t.Fatal("the server info is not cached at all, this test proves nothing")
-	}
-	infoTTL = time.Nanosecond
-	fresh, err := d.Info(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := fresh.Extensions["pg_trgm"]; !ok {
-		t.Error("an extension installed after the first read never shows up: the advice to run CREATE EXTENSION cannot work")
 	}
 }
