@@ -132,9 +132,10 @@ func TestArgs(t *testing.T) {
 		}
 	}
 	for args, want := range map[string]options{ // flags may follow the URI
-		"postgres://u@h/d --client codex,,gemini --no-skills --name=prod": {dsn: "postgres://u@h/d", clients: []string{"codex", "gemini"}, noSkills: true, name: "prod"},
-		"--request postgres://u@h/d --print --yes":                        {dsn: "postgres://u@h/d", request: true, print: true, yes: true, name: "postgres-steward"},
-		"--inline --password-stdin":                                       {inline: true, passwordStdin: true, name: "postgres-steward"},
+		"postgres://u@h/d --client codex,,gemini --no-skills --name=prod": {
+			dsn: "postgres://u@h/d", clients: []*client{findClient("codex"), findClient("gemini")}, noSkills: true, name: "prod"},
+		"--request postgres://u@h/d --print --yes": {dsn: "postgres://u@h/d", request: true, print: true, yes: true, name: "postgres-steward"},
+		"--inline --password-stdin":                {inline: true, passwordStdin: true, name: "postgres-steward"},
 	} {
 		o, err := parseArgs(strings.Fields(args))
 		test.NoErr(t, err)
@@ -255,11 +256,11 @@ func TestPrintEntry(t *testing.T) {
 	const plain = "! the password is in plain text in this entry\n"
 	for version, ref := range map[string]string{"0.5.0": "v0.5.0", "v0.5.0": "v0.5.0", "dev": "main", "v0.5.1-0.20261201-abcdef": "main"} {
 		var out bytes.Buffer
-		test.NoErr(t, (&session{version: version, out: &out}).printEntry(nil, []string{"/bin/pg"}, true, true))
+		(&session{version: version, out: &out}).printEntry(nil, []string{"/bin/pg"}, true, true)
 		test.Contains(t, out.String(), "\n}\n"+plain+"✓ Skills: copy each directory of https://github.com/a-lafon/postgres-steward-mcp/tree/"+ref+"/skills into ")
 	}
 	var out bytes.Buffer
-	test.NoErr(t, (&session{out: &out}).printEntry(nil, []string{"/bin/pg"}, false, false))
+	(&session{out: &out}).printEntry(nil, []string{"/bin/pg"}, false, false)
 	test.Lacks(t, out.String(), plain, "Skills")
 }
 
@@ -273,12 +274,17 @@ func TestPrintRequest(t *testing.T) {
 	test.Contains(t, out.String(), "\nalice <verifier>\n", " -d alice\n")
 }
 
+func findClient(name string) *client {
+	return clients[slices.IndexFunc(clients, func(c *client) bool { return c.name == name })]
+}
+
 // register registers the command /new -x under the name pg and returns what setup says, or its error.
 func register(t *testing.T, client string, env map[string]string) string {
 	t.Helper()
 	var out bytes.Buffer
 	s := &session{opts: options{name: "pg"}, getenv: os.Getenv, out: &out}
-	if err := s.register(context.Background(), findClient(client), env, []string{"/new", "-x"}); err != nil {
+	bare := strings.Replace(env["DATABASE_URI"], ":hunter2@", "@", 1)
+	if err := s.register(context.Background(), findClient(client), env, bare, []string{"/new", "-x"}); err != nil {
 		return out.String() + err.Error()
 	}
 	return out.String()
