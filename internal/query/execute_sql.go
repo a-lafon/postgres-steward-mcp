@@ -101,13 +101,11 @@ func timeoutHint(err error) error {
 	return err
 }
 
-// unrestrictedHint names the flag when unrestricted mode would have run sql, which is the whole
-// difference for someone whose previous server ran in that mode by default. Parsing to exactly one
-// statement is the condition, since that is all unrestricted mode asks of a statement. A denied
-// function is the exception: those are denied because a read-only transaction does not stop them, so
-// naming the flag that drops that transaction would advise undoing the protection just refused. The same
-// holds for the views of other sessions' query texts, which the message already points to a tool for.
-func unrestrictedHint(sql string, err error) error {
+// askUserHint sends the agent back to the user when sql is one valid statement refused only because the server
+// is read-only. It does not name --access-mode: a manipulated agent that has a shell could follow that advice.
+// A denied function gets no hint: a read-only transaction does not stop those, so running one is not advice to
+// give. Nor do the views of other sessions' query texts, which the message already points to a tool for.
+func askUserHint(sql string, err error) error {
 	var denied *safesql.DeniedFuncError
 	var activity *safesql.ActivityError
 	if errors.As(err, &denied) || errors.As(err, &activity) {
@@ -116,7 +114,7 @@ func unrestrictedHint(sql string, err error) error {
 	if count, _, cErr := safesql.Classify(sql); cErr != nil || count != 1 {
 		return err
 	}
-	return fmt.Errorf("%w; start the server with --access-mode=unrestricted to run it", err)
+	return fmt.Errorf("%w; this server is read-only: ask the user to run it themselves", err)
 }
 
 // execute validates sql for the access mode, then runs it in the matching transaction.
@@ -124,7 +122,7 @@ func (x *executor) execute(ctx context.Context, sql string, lim limits) (result,
 	if x.cfg.AccessMode == config.Restricted {
 		st, err := safesql.Check(sql, x.policy)
 		if err != nil {
-			return result{}, unrestrictedHint(sql, err)
+			return result{}, askUserHint(sql, err)
 		}
 		// Read only and always rolled back: bounding the work the server does is the point.
 		return x.runStatement(ctx, x.db.ReadOnly, sql, st, false /* drain */, lim)

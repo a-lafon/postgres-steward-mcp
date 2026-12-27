@@ -39,7 +39,7 @@ func TestRefusals(t *testing.T) {
 		{"unrestricted", `{"sql":"UPDATE orders SET status = 'x'","analyze":true}`,
 			"ERROR: analyze is only allowed on SELECT, VALUES, TABLE or WITH … SELECT queries"},
 		{"restricted", `{"sql":"DELETE FROM orders"}`,
-			"ERROR: restricted mode: DELETE statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW); start the server with --access-mode=unrestricted to explain it"},
+			"ERROR: restricted mode: DELETE statements are not allowed (allowed: SELECT, VALUES, TABLE, WITH, EXPLAIN, SHOW); this server is read-only: ask the user to run the EXPLAIN themselves"},
 		{"restricted", `{"sql":"SHOW work_mem"}`, "ERROR: restricted mode: only SELECT, VALUES, TABLE or WITH … SELECT queries can be explained"},
 		{"restricted", `{"sql":"SELECT * FROM pg_read_file('/etc/passwd')"}`, "ERROR: restricted mode: function pg_read_file() is not allowed"},
 		{"restricted", `{"sql":"SELECT query FROM pg_stat_activity"}`,
@@ -53,10 +53,10 @@ func TestRefusals(t *testing.T) {
 	}
 }
 
-// The flag is named only when unrestricted mode would explain the statement: EXPLAIN takes it, and neither a
-// denied function nor a read of other sessions' query texts is what was refused.
-func TestValidateUnrestrictedHint(t *testing.T) {
-	const hint = "; start the server with --access-mode=unrestricted to explain it"
+// The agent is sent back to the user only when EXPLAIN takes the statement, and neither a denied function nor a read of
+// other sessions' query texts is what was refused.
+func TestValidateAskUserHint(t *testing.T) {
+	const hint = "; this server is read-only: ask the user to run the EXPLAIN themselves"
 	c := testmcp.New(t, Register, testmcp.NoDB)
 	for args, want := range map[string]bool{
 		`{"sql":"DELETE FROM orders"}`:                                         true,
