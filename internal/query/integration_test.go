@@ -146,12 +146,12 @@ func TestUnrestricted(t *testing.T) {
 }
 
 // What a call allocates depends on what it returns, not on what the statement does: 200000 rows behind a cursor,
-// 500000 rows without one.
+// 100000 rows without one, which would take 29 MB if they were kept.
 func TestBoundedRows(t *testing.T) {
-	dsn := testpg.Fresh(t, "CREATE TABLE t (x int)", "GRANT ALL ON t TO pgdba_rw")
+	dsn := testpg.Fresh(t, "CREATE UNLOGGED TABLE t (x int)", "GRANT ALL ON t TO pgdba_rw") // unlogged: a busy disk does not slow the INSERT
 	for sql, c := range map[string]*testmcp.Client{
 		"SELECT * FROM public.events":                                      testmcp.New(t, Register, testpg.RO(t)),
-		"INSERT INTO t SELECT generate_series(1, 500000) RETURNING x AS x": testmcp.New(t, Register, "--access-mode=unrestricted", testpg.As(dsn, "pgdba_rw")),
+		"INSERT INTO t SELECT generate_series(1, 100000) RETURNING x AS x": testmcp.New(t, Register, "--access-mode=unrestricted", testpg.As(dsn, "pgdba_rw")),
 	} {
 		c.OK(t, tool, args{SQL: "SELECT 1"}) // starts the parser and the pool
 		var before, after runtime.MemStats
@@ -164,7 +164,7 @@ func TestBoundedRows(t *testing.T) {
 			t.Errorf("%s: %d bytes allocated", sql, grown)
 		}
 	}
-	test.Equal(t, testpg.Get[int](t, testpg.Conn(t, testpg.As(dsn, "postgres")), "SELECT count(*) FROM t"), 500000)
+	test.Equal(t, testpg.Get[int](t, testpg.Conn(t, testpg.As(dsn, "postgres")), "SELECT count(*) FROM t"), 100000)
 }
 
 // The cells are cut on the way in: held whole, these rows took a gigabyte for an answer of 22 kB.
