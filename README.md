@@ -79,6 +79,14 @@ npx -y postgres-steward-mcp setup
 
 [Setup](#setup) says what it asks and what it writes.
 
+Or install it as a plugin: it asks for the database URI, stores it as a secret and brings the same skills, but does not check the role as `setup` does. In Claude Code:
+
+```
+/plugin install postgres-steward --marketplace a-lafon/postgres-steward-mcp
+```
+
+Use `setup` or the plugin, not both: the client would see each tool twice.
+
 <details>
 <summary>Install the server only: npm, Homebrew, install script, Docker, release archive or Go</summary>
 
