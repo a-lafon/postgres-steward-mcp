@@ -33,6 +33,7 @@ func TestObserverScript(t *testing.T) {
 		"\n  ALTER ROLE steward_observer SET default_transaction_read_only = on;\n",
 		"\n  ALTER ROLE steward_observer SET statement_timeout = '30s';\n",
 		"\n    ALTER ROLE steward_observer SET log_statement = 'all';\n  EXCEPTION WHEN insufficient_privilege THEN\n    RAISE WARNING 'log_statement not set: %;",
+		"\n  BEGIN\n    ALTER ROLE steward_observer SET temp_file_limit = '1GB';\n  EXCEPTION WHEN insufficient_privilege THEN\n    RAISE WARNING 'temp_file_limit not set: %;",
 		"format('GRANT SELECT ON SEQUENCE %s TO steward_observer', s)",
 		"EXCEPTION WHEN insufficient_privilege THEN",
 		"ALTER DEFAULT PRIVILEGES FOR ROLE %I GRANT SELECT ON SEQUENCES TO steward_observer",
@@ -91,6 +92,7 @@ func TestSeveralNames(t *testing.T) {
 			"rolname = '" + n + "') THEN\n    RAISE NOTICE 'role " + n + " already exists",
 			"  CREATE ROLE " + n + " LOGIN",
 			"  ALTER ROLE " + n + " SET log_statement = 'all';",
+			"  ALTER ROLE " + n + " SET temp_file_limit = '1GB';",
 		} {
 			if strings.Count(out, want) != 1 {
 				t.Errorf("script holds %q %d times, want once:\n%s", want, strings.Count(out, want), out)
