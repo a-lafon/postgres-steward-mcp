@@ -147,6 +147,10 @@ func TestRunners(t *testing.T) {
 		{"read-only", d.ReadOnly, succeed, "<nil>, aborted", 1},
 		{"read-only, failed", d.ReadOnly, fail, "boom, aborted", 1},
 		{"read-write", d.ReadWrite, succeed, "<nil>, committed", 1},
+		{"read-write, longer than the cleanup may take", d.ReadWrite, func(pgx.Tx) error {
+			time.Sleep(cleanupTimeout + 100*time.Millisecond)
+			return nil
+		}, "<nil>, committed", 1},
 		{"read-write, failed", d.ReadWrite, fail, "boom, aborted", 1},
 		{"read-write, panicked", d.ReadWrite, func(pgx.Tx) error { panic("boom") }, "panic: boom, aborted", 1},
 		{"read-write, refused by the commit", d.ReadWrite, func(tx pgx.Tx) error {
