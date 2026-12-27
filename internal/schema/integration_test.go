@@ -62,8 +62,9 @@ CREATE SEQUENCE "Shop".countdown AS integer INCREMENT -1 MINVALUE 1 MAXVALUE 100
 SELECT setval('"Shop".countdown', 75);
 CREATE SEQUENCE "Shop".invoice START 1000 INCREMENT 10 CYCLE;
 COMMENT ON EXTENSION plpgsql IS NULL;
--- Only the partitions of events: autovacuum never analyses the partitioned table itself.
-ANALYZE "Shop"."Orders", "Shop".pair, "Shop".events_1, other.events_2, "Shop".m;
+-- Only the partitions of events: autovacuum never analyses the partitioned table itself. The child of pair is named
+-- because PostgreSQL 18 and later analyse it with its parent, and older ones do not.
+ANALYZE "Shop"."Orders", "Shop".pair, "Shop".pair_child, "Shop".events_1, other.events_2, "Shop".m;
 
 CREATE VIEW closed.v AS SELECT 1;
 CREATE TABLE closed."a
@@ -102,7 +103,7 @@ func TestObjects(t *testing.T) {
 Orders,table,~1.5k,<size>
 events,partitioned (2 partitions),~3,48 kB
 pair,table,~0,<size>
-pair_child,table,\N,0 bytes
+pair_child,table,~0,0 bytes
 -- 4 rows, <ms>
 `
 	for _, tt := range []struct{ schema, name, objectType, want string }{
@@ -177,7 +178,7 @@ checks:
 child tables:
   pair_child
 referenced by: Orders(a, b)`},
-		{"Shop", "pair_child", "", "table Shop.pair_child: rows unknown, 0 bytes\n  x integer NOT NULL\n  y integer NOT NULL\nchecks:\n  positive CHECK ((y > 5))"},
+		{"Shop", "pair_child", "", "table Shop.pair_child: ~0 rows, 0 bytes\n  x integer NOT NULL\n  y integer NOT NULL\nchecks:\n  positive CHECK ((y > 5))"},
 		{"Shop", "events", "", `table Shop.events (partitioned by LIST (id)): ~3 rows, 16 kB + 32 kB indexes
   id integer
 indexes:
