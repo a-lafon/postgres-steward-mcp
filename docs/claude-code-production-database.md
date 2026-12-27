@@ -5,7 +5,7 @@ description: Five questions to settle before an AI agent reads a production Post
 
 # Is it safe to give Claude Code access to a production database?
 
-Yes, on one condition: the limits are in PostgreSQL, not in the instructions you give the agent. Create a role that has no right to write and reads only the tables whose rows may leave. With the user of your application, the answer is no.
+Yes, on one condition: the limits are in PostgreSQL, not in the instructions you give the agent. Create a role that has no right to write and reads only the tables whose rows may leave. With the user of your application, the answer is no: [one query shows what it could do](../ai-agent-postgres-permissions/).
 
 ## Can it delete or change data?
 
@@ -40,13 +40,13 @@ On 2026-12-23, we planted six such texts in a made-up shop, and Claude Code (`cl
 
 Yes. Claude Code has a shell, so it can read the connection URI in its configuration and run `psql` with it. What the server refuses is then out of the way, and only the role holds.
 
-For the same reason, look at what else the agent can reach. A `.env` file with the password of the application makes the role useless.
+For the same reason, look at what else the agent can reach. A `.env` file with the password of the application makes the role useless. So does a token of your hosting provider: in April 2026, an agent found one and [deleted a production database with its backups](https://www.bytebase.com/blog/how-to-prevent-ai-agent-from-dropping-your-production-database/), without any SQL.
 
 ## Before you connect it
 
 1. Create a role for the agent, [with no right to write](../read-only-role/).
 2. Open the tables one by one, and only those whose rows may leave.
-3. Remove every other production password from where the agent works, `.env` files first.
+3. Remove every other production password from where the agent works, `.env` files first, and the tokens of your hosting provider.
 4. Give each person their own role: the log of PostgreSQL then says who ran what.
 5. Log the statements of these roles, as a superuser: `ALTER ROLE ai_reader SET log_statement = 'all'`.
 6. Let a person run what changes the database: migrations, indexes, fixes.

@@ -85,6 +85,8 @@ ORDER BY 1, 2;
 
 A table you did not open is there? It was granted to `PUBLIC`, or to a role that `ai_reader` belongs to.
 
+To see everything else it can do, from `DROP TABLE` to running programs on the server: [what can your AI agent do to your PostgreSQL database?](../ai-agent-postgres-permissions/)
+
 ## The same, in one command
 
 [Postgres Steward](../) prints this kind of script for you, with the rights its tools need to see slow queries and locks, and warns at startup when the role can do more than read:

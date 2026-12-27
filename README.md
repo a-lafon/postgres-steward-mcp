@@ -305,6 +305,8 @@ npx skills add a-lafon/postgres-steward-mcp
 
 [This tool](https://github.com/vercel-labs/skills) needs Node.js 22.20 or later and sends anonymous usage data, unless you set `DISABLE_TELEMETRY=1`. The skills need this server to be configured; none of them writes to the database.
 
+[What Claude Code answers with them](https://a-lafon.github.io/postgres-steward-mcp/postgres-skills/), on a blocked database and on an index audit.
+
 ## Quick start with Claude Code
 
 [`setup`](#setup) does what follows for you.
