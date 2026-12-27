@@ -3,12 +3,13 @@ package health
 import (
 	"context"
 	_ "embed"
-	"fmt"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 )
 
 //go:embed indexes.sql
@@ -43,7 +44,9 @@ type bloatedIndex struct {
 type unusedIndex struct {
 	Schema, Name string
 	Size, Scans  int64
-	Table, Root  string // Root as in indexInfo
+	Table, Root  string    // Root as in indexInfo
+	Since        time.Time // start of the window Scans counts over, the same for every index
+	Days         int       // whole days from Since to the check, by the database clock
 }
 
 // indexResult is what the index check found.
@@ -52,8 +55,6 @@ type indexResult struct {
 	Duplicates []dupPair
 	Bloated    []bloatedIndex
 	Unused     []unusedIndex // largest first
-	StatsSince time.Time     // start of the window Unused[].Scans counts over, zero when Unused is empty
-	StatsDays  int           // whole days from StatsSince to the check, by the database clock, zero when Unused is empty
 
 	Large int64 // btree indexes above the bloat threshold, the only ones the bloat check looks at
 
@@ -66,67 +67,21 @@ type indexResult struct {
 }
 
 func checkIndex(ctx context.Context, tx pgx.Tx) (result, error) {
-	var res indexResult
-	indexes, err := listIndexes(ctx, tx)
-	if err != nil {
-		return nil, fmt.Errorf("list indexes: %w", err)
-	}
-	for _, ix := range indexes {
-		if !ix.Valid {
-			res.Invalid = append(res.Invalid, ix)
-		}
-	}
-	res.Duplicates = duplicateIndexes(indexes)
-
-	// The bloat estimate runs under its own savepoint: its failure is reported with the other findings, not instead.
-	if _, err := runOne(ctx, tx, check{"bloat", func(ctx context.Context, tx pgx.Tx) (result, error) {
-		return nil, indexBloat(ctx, tx, &res)
-	}}); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		res.BloatErr = err
-	}
-
-	rows, err := tx.Query(ctx, unusedIndexesSQL, unusedMaxScans)
-	if err != nil {
-		return nil, fmt.Errorf("unused indexes: %w", err)
-	}
-	res.Unused, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (u unusedIndex, err error) {
-		err = r.Scan(&u.Schema, &u.Name, &u.Size, &u.Scans, &u.Table, &u.Root, &res.StatsSince, &res.StatsDays)
-		return
-	})
-	if err != nil {
-		return nil, fmt.Errorf("unused indexes: %w", err)
-	}
-	return res, nil
-}
-
-// indexBloat fills the bloated indexes of res, and the counts of those looked at and of those not estimated.
-func indexBloat(ctx context.Context, tx pgx.Tx, res *indexResult) error {
-	rows, err := tx.Query(ctx, indexBloatSQL, bloatMinBytes)
-	if err != nil {
-		return err
-	}
-	res.Bloated, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (b bloatedIndex, err error) {
-		err = r.Scan(&b.Schema, &b.Table, &b.Name, &b.Wasted, &b.Size)
-		return
-	})
-	if err != nil {
-		return err
-	}
-	return tx.QueryRow(ctx, indexUnestimatedSQL, bloatMinBytes).Scan(&res.Large, &res.Unreadable, &res.Unanalysed, &res.Role, &res.Expression)
-}
-
-func listIndexes(ctx context.Context, tx pgx.Tx) ([]indexInfo, error) {
-	rows, err := tx.Query(ctx, indexesSQL)
+	indexes, err := read[indexInfo](ctx, tx, "list indexes", indexesSQL)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (ix indexInfo, err error) {
-		err = r.Scan(&ix.Schema, &ix.Table, &ix.Name, &ix.Using, &ix.Columns, &ix.KeyOpts, &ix.Unique, &ix.Primary, &ix.Valid, &ix.Exprs, &ix.Pred, &ix.Root)
-		return
+	res := indexResult{Duplicates: duplicateIndexes(indexes)}
+	res.Invalid = slices.DeleteFunc(indexes, func(ix indexInfo) bool { return ix.Valid })
+	// The bloat estimate runs under its own savepoint: its failure is reported with the other findings, not instead.
+	res.BloatErr = savepoint(ctx, tx, func(tx pgx.Tx) (err error) {
+		if res.Bloated, err = db.Select[bloatedIndex](ctx, tx, indexBloatSQL, bloatMinBytes); err != nil {
+			return err
+		}
+		return tx.QueryRow(ctx, indexUnestimatedSQL, bloatMinBytes).Scan(&res.Large, &res.Unreadable, &res.Unanalysed, &res.Role, &res.Expression)
 	})
+	res.Unused, err = read[unusedIndex](ctx, tx, "unused indexes", unusedIndexesSQL, unusedMaxScans)
+	return res, err
 }
 
 // duplicateIndexes applies crystaldba's algorithm: a valid, non-unique, non-primary index is unneeded when another
@@ -134,23 +89,20 @@ func listIndexes(ctx context.Context, tx pgx.Tx) ([]indexInfo, error) {
 // columns, operator classes, collations and sort options. When both have the same columns, the one with the
 // greater name is the unneeded one, unless the other is unique or primary.
 func duplicateIndexes(indexes []indexInfo) []dupPair {
-	type tableKey struct{ schema, table string }
-	byTable := map[tableKey][]indexInfo{}
+	type table struct{ schema, name string }
+	byTable := map[table][]indexInfo{}
 	for _, ix := range indexes {
-		k := tableKey{ix.Schema, ix.Table}
-		byTable[k] = append(byTable[k], ix)
+		t := table{ix.Schema, ix.Table}
+		byTable[t] = append(byTable[t], ix)
 	}
 	var out []dupPair
 	for _, ix := range indexes {
 		if !ix.Valid || ix.Primary || ix.Unique {
 			continue
 		}
-		for _, cov := range byTable[tableKey{ix.Schema, ix.Table}] {
-			if !cov.Valid || cov.Name == ix.Name || cov.Using != ix.Using || cov.Exprs != ix.Exprs || cov.Pred != ix.Pred {
-				continue
-			}
-			if len(cov.Columns) < len(ix.Columns) || !slices.Equal(cov.Columns[:len(ix.Columns)], ix.Columns) ||
-				len(cov.KeyOpts) < len(ix.KeyOpts) || !slices.Equal(cov.KeyOpts[:len(ix.KeyOpts)], ix.KeyOpts) {
+		for _, cov := range byTable[table{ix.Schema, ix.Table}] {
+			if !cov.Valid || cov.Name == ix.Name || cov.Using != ix.Using || cov.Exprs != ix.Exprs || cov.Pred != ix.Pred ||
+				!hasPrefix(cov.Columns, ix.Columns) || !hasPrefix(cov.KeyOpts, ix.KeyOpts) {
 				continue
 			}
 			if len(cov.Columns) != len(ix.Columns) || ix.Name > cov.Name || cov.Primary || cov.Unique {
@@ -159,9 +111,13 @@ func duplicateIndexes(indexes []indexInfo) []dupPair {
 			}
 		}
 	}
-	slices.SortStableFunc(out, func(a, b dupPair) int {
-		return strings.Compare(a.Index.Schema+"\x00"+a.Index.Table+"\x00"+strings.Join(a.Index.Columns, "\x00")+"\x00"+a.Index.Name,
-			b.Index.Schema+"\x00"+b.Index.Table+"\x00"+strings.Join(b.Index.Columns, "\x00")+"\x00"+b.Index.Name)
-	})
+	key := func(d dupPair) string {
+		return d.Index.Schema + "\x00" + d.Index.Table + "\x00" + strings.Join(d.Index.Columns, "\x00") + "\x00" + d.Index.Name
+	}
+	slices.SortStableFunc(out, func(a, b dupPair) int { return strings.Compare(key(a), key(b)) })
 	return out
+}
+
+func hasPrefix(s, prefix []string) bool {
+	return len(s) >= len(prefix) && slices.Equal(s[:len(prefix)], prefix)
 }

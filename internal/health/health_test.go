@@ -34,8 +34,10 @@ func TestHealthType(t *testing.T) {
 	test.Contains(t, toolDescription, "bloated (btree, "+format.Size(bloatMinBytes)+" wasted or more)")
 }
 
-// body is the text of a section without its name and its indentation.
-func body(s section) string {
+// body is what write puts in a section, without the indentation.
+func body(write func(s *section)) string {
+	var s section
+	write(&s)
 	return strings.TrimSpace(strings.ReplaceAll(s.text(), strings.Repeat(" ", nameWidth), ""))
 }
 
@@ -45,16 +47,16 @@ func TestRender(t *testing.T) {
 	covering := onPartition
 	covering.Name = "fk_p1"
 	unused := []unusedIndex{
-		{"s", "p1_a_idx", 1024, 1, "p1", "s.p"},
-		{"s", "p2_a_idx", 1024, 2, "p2", "s.p"},
-		{"s", "i0", 2048, 1, "t", ""},
+		{"s", "p1_a_idx", 1024, 1, "p1", "s.p", since, 5},
+		{"s", "p2_a_idx", 1024, 2, "p2", "s.p", since, 5},
+		{"s", "i0", 2048, 1, "t", "", since, 1},
 	}
 	var wraparound []wraparoundTable
 	for i := range 13 {
 		unused = append(unused, unusedIndex{Schema: "s", Name: fmt.Sprint("i", i+1)})
 		wraparound = append(wraparound, wraparoundTable{"s", fmt.Sprint("t", i), int64(i)})
 	}
-	ten := body(vacuumResult{Wraparound: wraparound[:10]}.render())
+	ten := body(vacuumResult{Wraparound: wraparound[:10]}.render)
 	test.Equal(t, strings.Count(ten, "\n"), 9)
 
 	for _, tt := range []struct {
@@ -63,9 +65,9 @@ func TestRender(t *testing.T) {
 	}{
 		{indexResult{Large: 4}, "OK (bloat checked on 4 btree indexes of 100 MB or more, none wastes 100 MB)"},
 		{indexResult{Duplicates: []dupPair{{onPartition, covering}}}, "! duplicate: s.p1_id_idx (id) covered by s.fk_p1 (id)"},
-		{indexResult{Unused: unused[:3], StatsSince: since, StatsDays: 5}, "! rarely used (<= 50 scans, over up to 5 days since 2026-10-23 08:00 UTC): 3 indexes, 4.0 kB: " +
+		{indexResult{Unused: unused[:3]}, "! rarely used (<= 50 scans, over up to 5 days since 2026-10-23 08:00 UTC): 3 indexes, 4.0 kB: " +
 			"s.<partition>_a_idx (2 partitions of s.p) 2.0 kB 3 scans, s.i0 2.0 kB 1 scan"},
-		{indexResult{Unused: unused[2:], StatsSince: since, StatsDays: 1}, "! rarely used (<= 50 scans, over up to 1 day since 2026-10-23 08:00 UTC): 14 indexes, 2.0 kB: " +
+		{indexResult{Unused: unused[2:]}, "! rarely used (<= 50 scans, over up to 1 day since 2026-10-23 08:00 UTC): 14 indexes, 2.0 kB: " +
 			"s.i0 2.0 kB 1 scan, s.i1 0 bytes 0 scans, s.i2 0 bytes 0 scans, s.i3 0 bytes 0 scans, s.i4 0 bytes 0 scans, " +
 			"s.i5 0 bytes 0 scans, s.i6 0 bytes 0 scans, s.i7 0 bytes 0 scans, s.i8 0 bytes 0 scans, s.i9 0 bytes 0 scans, …"},
 		{connectionResult{Total: 500, IdleInTx: 100}, "OK (cluster: 500 total, 100 idle in transaction)"},
@@ -86,7 +88,7 @@ func TestRender(t *testing.T) {
 		{bufferResult{new(0.9494), new(0.9494), []culprit{{"s.t", 0.9957, 7828}, {"s.u", 0.29, 1}}},
 			"! table cache hit 94.9% (below 95%): s.t 99% of disk reads, 7.8k seq scans; s.u 29% of disk reads, 1 seq scan\n! index cache hit 94.9% (below 95%)"},
 	} {
-		test.Equal(t, body(tt.found.render()), tt.want)
+		test.Equal(t, body(tt.found.render), tt.want)
 	}
 }
 
@@ -96,7 +98,7 @@ func TestFailedSection(t *testing.T) {
 		"skipped: 0A000":             &pgconn.PgError{Code: "0A000"},
 		"skipped: not in Aurora":     fmt.Errorf("query: %w", &pgconn.PgError{Code: "0A000", Message: "not in Aurora"}),
 	} {
-		test.Equal(t, body(failedSection("", err)), want)
+		test.Equal(t, body(func(s *section) { s.fail(err) }), want)
 	}
 }
 

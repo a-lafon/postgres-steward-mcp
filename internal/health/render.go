@@ -1,6 +1,7 @@
 package health
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -10,292 +11,283 @@ import (
 )
 
 const (
-	nameWidth   = 13
-	maxPerKind  = 10
-	maxUnusedIx = 10
+	nameWidth  = 13
+	maxPerKind = 10 // the findings of a kind that the report names
 )
 
-// item is one problem; kind groups the items that share the per-kind cap.
-type item struct{ kind, text string }
-
-// section is the report part of one check: problem items, OK with optional facts, or skipped.
+// section is the report part of one check: its problems, or OK with optional facts.
 type section struct {
 	name  string
 	facts string
-	items []item
-	skip  string // why the check could not run here; replaces the OK and problem lines
+	lines []string
 }
 
-// text renders the section, applying the per-kind cap.
+// add adds a problem.
+func (s *section) add(text string, values ...any) {
+	s.lines = append(s.lines, "! "+fmt.Sprintf(text, values...))
+}
+
+// addAll adds a problem per finding, up to maxPerKind, then the number of the others, which kind names.
+func addAll[T any](s *section, kind string, found []T, text func(T) string) {
+	for i, f := range found {
+		if i == maxPerKind {
+			s.add("… and %d more %s", len(found)-maxPerKind, kind)
+			return
+		}
+		s.add("%s", text(f))
+	}
+}
+
+// text writes the name of the section before its first line and aligns the others with it.
 func (s section) text() string {
-	if s.skip != "" {
-		return fmt.Sprintf("%-*s%s\n", nameWidth, s.name, "skipped: "+s.skip)
-	}
-	pad := strings.Repeat(" ", nameWidth)
-	items := capItems(s.items)
-	if len(items) == 0 {
-		line := "OK"
+	lines := s.lines
+	if len(lines) == 0 {
+		lines = []string{"OK"}
 		if s.facts != "" {
-			line += " (" + s.facts + ")"
+			lines = []string{"OK (" + s.facts + ")"}
 		}
-		return fmt.Sprintf("%-*s%s\n", nameWidth, s.name, line)
 	}
-	var b strings.Builder
-	for i, it := range items {
-		if i == 0 {
-			fmt.Fprintf(&b, "%-*s", nameWidth, s.name)
-		} else {
-			b.WriteString(pad)
-		}
-		b.WriteString("! " + it.text + "\n")
-	}
-	return b.String()
-}
-
-// capItems keeps the first maxPerKind items of each kind and adds "… and <n> more <kind>" after them.
-// Kinds keep the order of their first item.
-func capItems(items []item) []item {
-	var kinds []string
-	byKind := map[string][]item{}
-	for _, it := range items {
-		if _, ok := byKind[it.kind]; !ok {
-			kinds = append(kinds, it.kind)
-		}
-		byKind[it.kind] = append(byKind[it.kind], it)
-	}
-	var out []item
-	for _, k := range kinds {
-		list := byKind[k]
-		if len(list) > maxPerKind {
-			more := item{k, fmt.Sprintf("… and %d more %s", len(list)-maxPerKind, k)}
-			list = append(list[:maxPerKind:maxPerKind], more)
-		}
-		out = append(out, list...)
-	}
-	return out
+	return fmt.Sprintf("%-*s", nameWidth, s.name) + strings.Join(lines, "\n"+strings.Repeat(" ", nameWidth))
 }
 
 // renderReport joins the sections, and cuts the report between two of them when it would exceed maxBytes.
 func renderReport(sections []section, maxBytes int) string {
 	texts := make([]string, len(sections))
 	for i, s := range sections {
-		texts[i] = strings.TrimSuffix(s.text(), "\n")
+		texts[i] = s.text()
 	}
 	return format.Fit(texts, maxBytes, 1) + "\n"
 }
 
-func (r indexResult) render() section {
-	var s section
-	for _, ix := range r.Invalid {
-		s.items = append(s.items, item{"invalid", fmt.Sprintf("invalid: %s.%s on %s.%s", ix.Schema, ix.Name, ix.Schema, ix.Table)})
-	}
-	s.items = append(s.items, duplicateItems(r.Duplicates)...)
-	for _, b := range r.Bloated {
-		s.items = append(s.items, item{"bloated", fmt.Sprintf("bloated: %s.%s on %s.%s, ~%s wasted of %s",
-			b.Schema, b.Name, b.Schema, b.Table, format.Size(b.Wasted), format.Size(b.Size))})
-	}
+func (r indexResult) render(s *section) {
+	addAll(s, "invalid", r.Invalid, func(ix indexInfo) string {
+		return fmt.Sprintf("invalid: %s.%s on %s.%s", ix.Schema, ix.Name, ix.Schema, ix.Table)
+	})
+	addAll(s, "duplicate", byPartition(r.Duplicates, dupPair.pattern), func(same []dupPair) string {
+		ix, cov := same[0].Index, same[0].Covering
+		if len(same) > 1 {
+			root, pattern := same[0].pattern()
+			return fmt.Sprintf("duplicate on %d partitions of %s: %s; e.g. %s", len(same), root, pattern, ix.Table)
+		}
+		return fmt.Sprintf("duplicate: %s.%s (%s) covered by %s.%s (%s)",
+			ix.Schema, ix.Name, strings.Join(ix.Columns, ", "), cov.Schema, cov.Name, strings.Join(cov.Columns, ", "))
+	})
+	addAll(s, "bloated", r.Bloated, func(b bloatedIndex) string {
+		return fmt.Sprintf("bloated: %s.%s on %s.%s, ~%s wasted of %s", b.Schema, b.Name, b.Schema, b.Table, format.Size(b.Wasted), format.Size(b.Size))
+	})
 	if r.BloatErr != nil {
 		msg, _ := errText(r.BloatErr)
-		s.items = append(s.items, item{"check failed", "bloat check failed: " + msg})
-	}
-	if r.Unreadable > 0 {
-		s.items = append(s.items, item{"bloat not estimated", fmt.Sprintf("bloat not estimated for %s of %s or more: statistics not readable by %s (estimating bloat needs SELECT on the indexed columns)",
-			plural(r.Unreadable, "index", "indexes"), format.Size(bloatMinBytes), format.Field(r.Role))})
-	}
-	if r.Unanalysed > 0 {
-		s.items = append(s.items, item{"bloat not estimated", fmt.Sprintf("bloat not estimated for %s of %s or more: no statistics on their columns, run ANALYZE on their tables",
-			plural(r.Unanalysed, "index", "indexes"), format.Size(bloatMinBytes))})
-	}
-	if r.Expression > 0 {
-		s.items = append(s.items, item{"bloat not estimated", fmt.Sprintf("bloat not estimated for %s of %s or more: an expression in their keys, whose width the estimate cannot read",
-			plural(r.Expression, "index", "indexes"), format.Size(bloatMinBytes))})
-	}
-	if len(r.Unused) > 0 {
-		var total int64
-		for _, u := range r.Unused {
-			total += u.Size
-		}
-		list := unusedEntries(r.Unused)
-		if len(list) > maxUnusedIx {
-			list = append(list[:maxUnusedIx:maxUnusedIx], "…")
-		}
-		days := fmt.Sprintf("%d days", r.StatsDays)
-		if r.StatsDays == 1 {
-			days = "1 day"
-		}
-		s.items = append(s.items, item{"rarely used", fmt.Sprintf("rarely used (<= %d scans, over up to %s since %s): %d indexes, %s: %s",
-			unusedMaxScans, days, r.StatsSince.UTC().Format("2006-01-02 15:04 UTC"), len(r.Unused), format.Size(total), strings.Join(list, ", "))})
+		s.add("bloat check failed: %s", msg)
 	}
 	limit := format.Size(bloatMinBytes)
-	if r.Large == 0 {
-		s.facts = fmt.Sprintf("bloat: no btree index of %s or more to check", limit)
-	} else {
+	notEstimated := func(n int64, why string) {
+		if n > 0 {
+			s.add("bloat not estimated for %s of %s or more: %s", plural(n, "index", "indexes"), limit, why)
+		}
+	}
+	notEstimated(r.Unreadable, "statistics not readable by "+format.Field(r.Role)+" (estimating bloat needs SELECT on the indexed columns)")
+	notEstimated(r.Unanalysed, "no statistics on their columns, run ANALYZE on their tables")
+	notEstimated(r.Expression, "an expression in their keys, whose width the estimate cannot read")
+	if len(r.Unused) > 0 {
+		s.add("%s", unusedText(r.Unused))
+	}
+	s.facts = fmt.Sprintf("bloat: no btree index of %s or more to check", limit)
+	if r.Large > 0 {
 		// The threshold is also the least waste reported: a large index can be half empty and stay below it.
 		s.facts = fmt.Sprintf("bloat checked on %s of %s or more, none wastes %s", plural(r.Large, "btree index", "btree indexes"), limit, limit)
 	}
-	return s
 }
 
-func (r connectionResult) render() section {
-	var s section
+// unusedText names the first of the rarely used indexes.
+func unusedText(unused []unusedIndex) string {
+	var names []string
+	var total int64
+	for _, same := range byPartition(unused, unusedIndex.pattern) {
+		name := same[0].Schema + "." + same[0].Name
+		if len(same) > 1 {
+			root, pattern := same[0].pattern()
+			name = fmt.Sprintf("%s (%d partitions of %s)", pattern, len(same), root)
+		}
+		var size, scans int64
+		for _, u := range same {
+			size += u.Size
+			scans += u.Scans
+		}
+		total += size
+		names = append(names, fmt.Sprintf("%s %s %s", name, format.Size(size), format.Count(int(scans), "scan", "scans")))
+	}
+	if len(names) > maxPerKind {
+		names = append(names[:maxPerKind], "…")
+	}
+	return fmt.Sprintf("rarely used (<= %d scans, over up to %s since %s): %d indexes, %s: %s", unusedMaxScans,
+		format.Count(unused[0].Days, "day", "days"), timestamp(unused[0].Since), len(unused), format.Size(total), strings.Join(names, ", "))
+}
+
+// byPartition groups the findings that the partitions of a tree repeat, at the place of the first one. pattern returns
+// the root of the tree, "" for a finding outside one, and a text that is the same for each partition.
+func byPartition[T any](found []T, pattern func(T) (root, text string)) [][]T {
+	type key struct{ root, text string }
+	var groups [][]T
+	place := map[key]int{}
+	for _, f := range found {
+		root, text := pattern(f)
+		i, ok := place[key{root, text}]
+		if !ok || root == "" {
+			i = len(groups)
+			place[key{root, text}] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], f)
+	}
+	return groups
+}
+
+func (d dupPair) pattern() (root, text string) {
+	return d.Index.Root, fmt.Sprintf("%s (%s) covered by %s (%s)", template(d.Index.Name, d.Index.Table), strings.Join(d.Index.Columns, ", "),
+		template(d.Covering.Name, d.Covering.Table), strings.Join(d.Covering.Columns, ", "))
+}
+
+func (u unusedIndex) pattern() (root, text string) {
+	return u.Root, u.Schema + "." + template(u.Name, u.Table)
+}
+
+// template replaces the name of the partition in the name of its index. A name that does not hold it is left unchanged.
+func template(name, table string) string { return strings.ReplaceAll(name, table, "<partition>") }
+
+func (r connectionResult) render(s *section) {
+	total, idle := format.Approx(r.Total), format.Approx(r.IdleInTx)
 	if r.Total > maxConnections {
-		s.items = append(s.items, item{"connections", fmt.Sprintf("%s connections (threshold %s)", format.Approx(r.Total), format.Approx(maxConnections))})
+		s.add("%s connections (threshold %s)", total, format.Approx(maxConnections))
 	}
 	if r.IdleInTx > maxIdleInTx {
-		s.items = append(s.items, item{"idle in transaction", fmt.Sprintf("%s idle in transaction (threshold %s)", format.Approx(r.IdleInTx), format.Approx(maxIdleInTx))})
+		s.add("%s idle in transaction (threshold %s)", idle, format.Approx(maxIdleInTx))
 	}
 	if r.Hidden > 0 {
-		s.items = append(s.items, item{"hidden sessions", fmt.Sprintf("%s of %s sessions hidden, idle in transaction not counted for them: grant pg_read_all_stats to %s to read their state",
-			format.Approx(r.Hidden), format.Approx(r.Total), format.Field(r.Role))})
+		s.add("%s of %s sessions hidden, idle in transaction not counted for them: grant pg_read_all_stats to %s to read their state",
+			format.Approx(r.Hidden), total, format.Field(r.Role))
 	}
-	s.facts = fmt.Sprintf("cluster: %s total, %s idle in transaction", format.Approx(r.Total), format.Approx(r.IdleInTx))
-	return s
+	s.facts = fmt.Sprintf("cluster: %s total, %s idle in transaction", total, idle)
 }
 
-func (r vacuumResult) render() section {
-	var s section
-	for _, w := range r.Wraparound {
-		s.items = append(s.items, item{"wraparound", fmt.Sprintf("wraparound: %s.%s has %s transactions left (threshold %s)",
-			w.Schema, w.Table, format.Approx(w.Left), format.Approx(xidThreshold))})
-	}
-	for _, d := range r.Dead {
+func (r vacuumResult) render(s *section) {
+	addAll(s, "wraparound", r.Wraparound, func(w wraparoundTable) string {
+		return fmt.Sprintf("wraparound: %s.%s has %s transactions left (threshold %s)", w.Schema, w.Table, format.Approx(w.Left), format.Approx(xidThreshold))
+	})
+	addAll(s, "dead rows", r.Dead, func(d deadRowsTable) string {
 		// A statistics reset clears the vacuum times: without one, only the window can be told, not "never".
-		last := "no vacuum recorded since " + d.Since.UTC().Format("2006-01-02 15:04 UTC")
+		last := "no vacuum recorded since " + timestamp(d.Since)
 		if d.LastVacuum != nil {
-			last = "last vacuum " + d.LastVacuum.UTC().Format("2006-01-02 15:04 UTC")
+			last = "last vacuum " + timestamp(*d.LastVacuum)
 		}
-		s.items = append(s.items, item{"dead rows", fmt.Sprintf("dead rows: %s.%s %s (%s dead, %s live), %s",
-			d.Schema, d.Table, format.Percent(float64(d.Dead)/float64(d.Dead+d.Live)),
-			format.Approx(d.Dead), format.Approx(d.Live), last)})
-	}
-	return s
+		return fmt.Sprintf("dead rows: %s.%s %s (%s dead, %s live), %s", d.Schema, d.Table,
+			format.Percent(float64(d.Dead)/float64(d.Dead+d.Live)), format.Approx(d.Dead), format.Approx(d.Live), last)
+	})
 }
 
-func (r sequenceResult) render() section {
-	var s section
-	for _, q := range r.Over {
+func (r sequenceResult) render(s *section) {
+	addAll(s, "sequence", r.Over, func(q sequenceUse) string {
 		what := q.DataType
 		if q.OwnerCol != "" {
 			what = fmt.Sprintf("%s.%s.%s, %s", q.OwnerSchema, q.OwnerTable, q.OwnerCol, q.DataType)
 		}
-		s.items = append(s.items, item{"sequence", fmt.Sprintf("%s.%s (%s): %s used, %s left",
-			q.Schema, q.Name, what, format.Percent(q.Used), format.Approx(q.Left))})
-	}
+		return fmt.Sprintf("%s.%s (%s): %s used, %s left", q.Schema, q.Name, what, format.Percent(q.Used), format.Approx(int64(max(q.Left, 0))))
+	})
 	if r.Unreadable > 0 {
-		s.items = append(s.items, item{"unreadable sequences", fmt.Sprintf("%s not checked: grant SELECT on the unreadable sequences to %s",
-			plural(r.Unreadable, "sequence", "sequences"), format.Field(r.Role))})
+		s.add("%s not checked: grant SELECT on the unreadable sequences to %s", plural(r.Unreadable, "sequence", "sequences"), format.Field(r.Role))
 	}
 	if r.Readable == 0 {
 		s.facts = "no sequences"
 	}
-	return s
 }
 
-func (r replicationResult) render() section {
-	var s section
-	// As in failedSection: a receiver read the server does not implement (0A000) is a fact, any other failure an item.
+func (r replicationResult) render(s *section) {
+	// As in fail: a receiver read the server does not implement (0A000) is a fact, any other failure a problem.
 	var receiverMsg, receiverCode string
 	if r.ReceiverErr != nil {
 		receiverMsg, receiverCode = errText(r.ReceiverErr)
-		if receiverMsg == "" {
-			receiverMsg = receiverCode
-		}
+		receiverMsg = cmp.Or(receiverMsg, receiverCode)
 	}
-	if r.Replica {
-		if r.ReceiverErr == nil && !r.Streaming {
-			s.items = append(s.items, item{"replica", "replica is not streaming from its primary"})
-		} else {
-			s.facts = "replica"
-			if r.ReceiverErr == nil {
-				s.facts += ", streaming"
-			}
-			switch {
-			case r.Lag == nil:
-			case *r.Lag == 0:
-				s.facts += ", lag 0"
-			default:
-				s.facts += ", lag " + format.Duration(time.Duration(*r.Lag*float64(time.Second)))
-			}
-			if receiverCode == "0A000" {
-				s.facts += ", receiver state not available: " + receiverMsg
-			}
-		}
-	} else {
+	switch {
+	case !r.Replica:
 		s.facts = fmt.Sprintf("primary, %d replicas, %d slots", r.Replicas, r.Slots)
+	case r.ReceiverErr == nil && !r.Streaming:
+		s.add("replica is not streaming from its primary")
+	default:
+		s.facts = "replica"
+		if r.ReceiverErr == nil {
+			s.facts += ", streaming"
+		}
+		if r.Lag != nil && *r.Lag == 0 {
+			s.facts += ", lag 0"
+		} else if r.Lag != nil {
+			s.facts += ", lag " + format.Duration(time.Duration(*r.Lag*float64(time.Second)))
+		}
+		if receiverCode == "0A000" {
+			s.facts += ", receiver state not available: " + receiverMsg
+		}
 	}
-	for _, sl := range r.Inactive {
+	addAll(s, "inactive slot", r.Inactive, func(sl inactiveSlot) string {
 		text := fmt.Sprintf("inactive slot %s (%s)", sl.Name, sl.Type)
 		if sl.Type == "logical" {
-			text += ", database " + sl.Database
+			text += ", database " + string(sl.Database)
 		}
-		s.items = append(s.items, item{"inactive slot", text})
-	}
+		return text
+	})
 	if r.ReceiverErr != nil && receiverCode != "0A000" {
-		s.items = append(s.items, item{"check failed", "receiver check failed: " + receiverMsg})
+		s.add("receiver check failed: %s", receiverMsg)
 	}
-	return s
+}
+
+func (r bufferResult) render(s *section) {
+	limit := strconv.FormatFloat(cacheHitThreshold*100, 'f', -1, 64) + "%"
+	var rates []string
+	cache := func(name, content string, rate *float64, culprits string) {
+		if rate == nil {
+			return
+		}
+		shown := format.Percent(*rate)
+		// The rate is compared as shown, so that 94.96% reads 95.0% and is not reported below 95%.
+		if n, _ := strconv.ParseFloat(strings.TrimSuffix(shown, "%"), 64); n < cacheHitThreshold*100 {
+			s.add("%s cache hit %s (below %s)%s", name, shown, limit, culprits)
+		}
+		rates = append(rates, shown+" "+content)
+	}
+	cache("table", "tables", r.Tables, r.culpritText())
+	cache("index", "indexes", r.Indexes, "")
+	s.facts = "no cache statistics yet"
+	if len(rates) > 0 {
+		s.facts = "cache hit " + strings.Join(rates, ", ")
+	}
 }
 
 // culpritText is ": <table> <pct> of disk reads, <n> seq scans; ..." or "" when no table is named.
 func (r bufferResult) culpritText() string {
+	if len(r.Culprits) == 0 {
+		return ""
+	}
 	parts := make([]string, len(r.Culprits))
 	for i, c := range r.Culprits {
-		scans := "scans"
-		if c.SeqScans == 1 {
-			scans = "scan"
-		}
-		parts[i] = fmt.Sprintf("%s %d%% of disk reads, %s seq %s", c.Table, int(c.Share*100+1e-9), format.Approx(c.SeqScans), scans)
-	}
-	if len(parts) == 0 {
-		return ""
+		parts[i] = fmt.Sprintf("%s %d%% of disk reads, %s", c.Table, int(c.Share*100+1e-9), plural(c.SeqScans, "seq scan", "seq scans"))
 	}
 	return ": " + strings.Join(parts, "; ")
 }
 
-func (r bufferResult) render() section {
-	var s section
-	limit := strconv.FormatFloat(cacheHitThreshold*100, 'f', -1, 64) + "%"
-	// The rate is compared as shown, so that 94.96% reads 95.0% and is not reported below 95%.
-	below := func(rate float64) bool {
-		shown, _ := strconv.ParseFloat(strings.TrimSuffix(format.Percent(rate), "%"), 64)
-		return shown < cacheHitThreshold*100
-	}
-	if r.Tables != nil && below(*r.Tables) {
-		s.items = append(s.items, item{"table cache", fmt.Sprintf("table cache hit %s (below %s)%s", format.Percent(*r.Tables), limit, r.culpritText())})
-	}
-	if r.Indexes != nil && below(*r.Indexes) {
-		s.items = append(s.items, item{"index cache", fmt.Sprintf("index cache hit %s (below %s)", format.Percent(*r.Indexes), limit)})
-	}
-	var parts []string
-	if r.Tables != nil {
-		parts = append(parts, format.Percent(*r.Tables)+" tables")
-	}
-	if r.Indexes != nil {
-		parts = append(parts, format.Percent(*r.Indexes)+" indexes")
-	}
-	if len(parts) == 0 {
-		s.facts = "no cache statistics yet"
-	} else {
-		s.facts = "cache hit " + strings.Join(parts, ", ")
-	}
-	return s
-}
-
-func (r constraintResult) render() section {
-	var s section
-	for _, c := range r.Invalid {
+func (r constraintResult) render(s *section) {
+	addAll(s, "constraint", r, func(c invalidConstraint) string {
 		text := fmt.Sprintf("%s.%s.%s", c.Schema, c.Table, c.Name)
 		if c.RefTable != "" {
 			text += fmt.Sprintf(" referencing %s.%s", c.RefSchema, c.RefTable)
 		}
-		s.items = append(s.items, item{"constraint", text + " is NOT VALID"})
-	}
-	return s
+		return text + " is NOT VALID"
+	})
 }
 
+// plural is format.Count for a number that may be large: 7.8k scans.
 func plural(n int64, one, many string) string {
 	if n == 1 {
 		return "1 " + one
 	}
 	return format.Approx(n) + " " + many
 }
+
+func timestamp(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UTC") }
