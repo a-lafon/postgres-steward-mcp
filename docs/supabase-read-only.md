@@ -57,9 +57,9 @@ psql "$SUPABASE" -c '\password steward_observer'
 - 15 connections are enough for three sessions of your agent at once. The script of step 1 allows five, and the pooler keeps each one for about two minutes after its last use.
 - **Do not skip the policy**, and create one for each table you open. A policy can also hide rows, with `USING (created_at > now() - interval '1 month')` for example.
 
-When row-level security is on for a table and no policy lets the role in, PostgreSQL gives no error: the table looks empty, and the agent believes it. We opened such a table to the role without a policy, then asked Claude Code three times whether a customer who is in it exists. It said no three times. Its first answer:
+When row-level security is on for a table and no policy lets the role in, PostgreSQL gives no error: the table looks empty, and the agent often believes it. On a test database with PostgreSQL 17, we opened such a table to the role without a policy, then asked Claude Code 15 times whether a customer who is in it exists. It wrongly said no 13 times. Its first answer began:
 
-> No, there is no customer with the e-mail address c42@example.com: I found no match in `public.customers`, ignoring case and surrounding spaces.
+> No, there's no customer with the email `c42@example.com`. I searched `public.customers`, ignoring letter case and surrounding spaces, and got no rows.
 
 No `psql`? Paste both files in the SQL Editor of the dashboard, then run `ALTER ROLE steward_observer PASSWORD '…'` there, with a long random password. Do not save that last query.
 
