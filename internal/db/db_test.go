@@ -75,7 +75,7 @@ func TestPoolConfig(t *testing.T) {
 			pc.ConnConfig.DefaultQueryExecMode, pc.ConnConfig.MaxProtocolMessageBodyLen), "5 0 0 30s 10s 5s exec 67108864", tt.options)
 		test.Equal(t, pc.ConnConfig.ConnectTimeout, tt.connect, tt.options)
 		test.Equal(t, pc.ConnConfig.RuntimeParams, map[string]string{"application_name": tt.app}, tt.options)
-		test.Equal(t, d.searchPath, tt.searchPath, tt.options)
+		test.Equal(t, d.settingsArgs[1], any(tt.searchPath), tt.options)
 		test.Equal(t, logs.String(), tt.log, tt.options)
 		test.Equal(t, d.pool.Stat().TotalConns(), 0, "connections before the first call")
 	}
