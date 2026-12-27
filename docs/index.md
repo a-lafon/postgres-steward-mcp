@@ -57,6 +57,7 @@ Nothing. It is open source under the MIT license, runs on your machine and needs
 - [Is this PostgreSQL migration safe to run in production?](postgres-migration-locks/) What each statement stops, measured on PostgreSQL 14 to 19
 - [PostgreSQL skills for Claude Code, Codex and Cursor](postgres-skills/), with what an agent answers on a blocked database
 - [Is it safe to give Claude Code access to a production database?](claude-code-production-database/)
+- [Is a read replica enough to protect production from an AI agent?](read-replica/) What it stops and lets through, measured on PostgreSQL 14 to 19
 - [Switch from the archived @modelcontextprotocol/server-postgres](server-postgres-alternative/), in one line
 - [Postgres MCP servers compared](compare/)
 - [The vulnerabilities published on Postgres MCP servers](vulnerabilities/), and six statements to test yours
