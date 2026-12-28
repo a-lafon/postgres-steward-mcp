@@ -144,9 +144,9 @@ Configure Claude Code and Codex? [Y/n]
 Store the password in ~/.pgpass? [Y/n]
 Install the 4 DBA skills? [Y/n]
 ✓ Password stored in ~/.pgpass (readable by you only)
-✓ Claude Code: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.0.0)
+✓ Claude Code: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.1.0)
 ✓ Claude Code: skills pg-incident, pg-index-audit, pg-migration-review, pg-slow-query in ~/.claude/skills
-✓ Codex: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.0.0)
+✓ Codex: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.1.0)
 ✓ Codex: skills pg-incident, pg-index-audit, pg-migration-review, pg-slow-query in ~/.codex/skills
 ✓ Done. Restart Claude Code and Codex, then ask: "which queries cost the most on this database?"
 ```
@@ -189,9 +189,9 @@ Each person gets a role of their own, and their password never leaves their mach
    Configure Claude Code and Codex? [Y/n]
    Install the 4 DBA skills? [Y/n]
    ✓ Password stored in ~/.pgpass (readable by you only)
-   ✓ Claude Code: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.0.0)
+   ✓ Claude Code: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.1.0)
    ✓ Claude Code: skills pg-incident, pg-index-audit, pg-migration-review, pg-slow-query in ~/.claude/skills
-   ✓ Codex: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.0.0)
+   ✓ Codex: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.1.0)
    ✓ Codex: skills pg-incident, pg-index-audit, pg-migration-review, pg-slow-query in ~/.codex/skills
    ✓ Done. Restart Claude Code and Codex
    Send this line to the DBA, by any channel; the password stays on this machine:
@@ -234,7 +234,7 @@ Store the password in ~/.pgpass? [Y/n]
       "command": "npx",
       "args": [
         "-y",
-        "postgres-steward-mcp@1.0.0"
+        "postgres-steward-mcp@1.1.0"
       ],
       "env": {
         "DATABASE_URI": "postgres://steward_observer@db.example.com:5432/app"
