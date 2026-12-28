@@ -16,6 +16,7 @@ PostgreSQL 14 to 18. Ten tools: list_schemas, list_objects, get_object_details, 
 - [Is it safe to give Claude Code access to a production database?](https://a-lafon.github.io/postgres-steward-mcp/claude-code-production-database/): five questions, and six steps to take first
 - [What can your AI agent do to your PostgreSQL database?](https://a-lafon.github.io/postgres-steward-mcp/ai-agent-postgres-permissions/): one SQL query that shows what a role can do (write, drop, read, run programs on the server), checked on PostgreSQL 14 to 19
 - [A read-only PostgreSQL role for an AI agent](https://a-lafon.github.io/postgres-steward-mcp/read-only-role/): the SQL, and five traps that let a read-only role write
+- [What a PostgreSQL read-only transaction does not stop](https://a-lafon.github.io/postgres-steward-mcp/read-only-transaction/): 49 statements tried on PostgreSQL 14 to 19; it refuses DELETE and DROP TABLE, but CLUSTER, ALTER SYSTEM, COPY TO PROGRAM, pg_terminate_backend and pg_drop_replication_slot go through, and the SQL can switch it off; a role with only SELECT stops 30 of the 37 that pass
 - [Replace @modelcontextprotocol/server-postgres](https://a-lafon.github.io/postgres-steward-mcp/server-postgres-alternative/): why it is unsafe, and the one-line switch
 - [Postgres MCP servers compared](https://a-lafon.github.io/postgres-steward-mcp/compare/)
 - [Vulnerabilities published on Postgres MCP servers](https://a-lafon.github.io/postgres-steward-mcp/vulnerabilities/): each advisory with its fix, and six statements to test a server

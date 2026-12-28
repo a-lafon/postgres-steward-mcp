@@ -58,6 +58,7 @@ Nothing. It is open source under the MIT license, runs on your machine and needs
 - [PostgreSQL skills for Claude Code, Codex and Cursor](postgres-skills/), with what an agent answers on a blocked database
 - [Is it safe to give Claude Code access to a production database?](claude-code-production-database/)
 - [Switch from the archived @modelcontextprotocol/server-postgres](server-postgres-alternative/), in one line
+- [What a PostgreSQL read-only transaction does not stop](read-only-transaction/): 49 statements, tried on PostgreSQL 14 to 19
 - [Postgres MCP servers compared](compare/)
 - [The vulnerabilities published on Postgres MCP servers](vulnerabilities/), and six statements to test yours
 - [What can your AI agent do to your PostgreSQL database?](ai-agent-postgres-permissions/) One query answers

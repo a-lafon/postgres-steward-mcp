@@ -37,7 +37,7 @@ As of 2026-12-27. Most of them need a role that may write or read files, such as
 
 ## What they have in common
 
-- **A read-only transaction does not stop everything.** Several statements in one call can end it, and some functions act outside it: on a file, in a shell, through another connection.
+- **[A read-only transaction does not stop everything](../read-only-transaction/).** Several statements in one call can end it, and some functions act outside it: on a file, in a shell, through another connection.
 - **A list of forbidden words misses spellings.** PostgreSQL runs `"dblink"(…)`, `('…').dblink_exec`, `EXPLAIN (ANALYSE)` and a function in `FROM`. A check that does not read SQL as PostgreSQL does lets one of them through.
 - **A web page can reach a server on your machine** when that server does not check the `Host` or `Origin` header.
 - **A role with few rights stops most of it.** AWS writes it in its advisory: "The strongest control is to connect the MCP server using a dedicated Postgres role that has only the privileges it actually needs". [How to create one](../read-only-role/).
