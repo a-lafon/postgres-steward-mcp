@@ -53,7 +53,7 @@ The application needs its own `GRANT EXECUTE` if it relied on `PUBLIC`.
 
 ### 2. "Read-only by default" is only a default
 
-`default_transaction_read_only` and `statement_timeout` are settings that any session can change, and that the role can even change for good on itself. They prevent accidents. What stops a write is the missing `INSERT`, `UPDATE` and `DELETE`: with the default switched off, an `INSERT` still ends in `permission denied for table orders`.
+`default_transaction_read_only` and `statement_timeout` are settings that any session can change, and that the role can even change for good on itself. They prevent accidents. What stops a write is the missing `INSERT`, `UPDATE` and `DELETE`: with the default switched off, an `INSERT` still ends in `permission denied for table orders`. More in [what a read-only transaction does not stop](../read-only-transaction/).
 
 ### 3. `pg_read_all_data` opens everything, for ever
 
