@@ -15,6 +15,12 @@
 
 Postgres Steward is an open-source MCP (Model Context Protocol) server for PostgreSQL. It lets Claude Code, Codex or any MCP client work on a production database: explore the schema, run SQL, read query plans, test hypothetical indexes, find the slowest queries, see which session blocks which, and check the database's health.
 
+Connect Claude Code or Codex in one command. It first checks what your database role can do:
+
+```sh
+npx -y postgres-steward-mcp setup
+```
+
 What the agent may do is decided in PostgreSQL, not in a prompt. The [`role`](#read-only-role) command prints the script of a role that is granted no write privilege and `SELECT` on no table. You open whole tables one by one, knowing that what the agent reads there goes to the model provider. With [one role per person](#who-did-what), PostgreSQL's log says who ran what, and one person's access ends without touching anyone else's.
 
 Four optional [agent skills](#skills) turn its tools into DBA workflows.
@@ -36,7 +42,7 @@ MCP client (Claude Code, Codex…) ──stdio──▶ postgres-steward-mcp ─
 - **A local process.** Your MCP client starts the server and talks to it over stdio. Nothing is installed on the database host, and nothing listens on the network unless you choose the [HTTP transport](#http-transport).
 - **One database, one role.** One process serves one database, as the role of its URI ([Several databases](#several-databases)). What that role cannot do, the agent cannot do ([Read-only role](#read-only-role)).
 - **Read-only transactions.** In restricted mode, the default, every tool call runs inside a read-only transaction that is rolled back ([Security model](#security-model)).
-- **What a tool returns leaves your machine.** It goes to the client, then to the model provider ([Production data](#production-data)).
+- **What a tool returns leaves your machine.** It goes to the client, then to the model provider ([Production data](#production-data)). The server itself talks to the client and to your database, and to nothing else: no telemetry.
 
 ## Example: a slow "My orders" page
 
@@ -144,9 +150,9 @@ Configure Claude Code and Codex? [Y/n]
 Store the password in ~/.pgpass? [Y/n]
 Install the 4 DBA skills? [Y/n]
 ✓ Password stored in ~/.pgpass (readable by you only)
-✓ Claude Code: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.0.0)
+✓ Claude Code: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.1.0)
 ✓ Claude Code: skills pg-incident, pg-index-audit, pg-migration-review, pg-slow-query in ~/.claude/skills
-✓ Codex: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.0.0)
+✓ Codex: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.1.0)
 ✓ Codex: skills pg-incident, pg-index-audit, pg-migration-review, pg-slow-query in ~/.codex/skills
 ✓ Done. Restart Claude Code and Codex, then ask: "which queries cost the most on this database?"
 ```
@@ -189,9 +195,9 @@ Each person gets a role of their own, and their password never leaves their mach
    Configure Claude Code and Codex? [Y/n]
    Install the 4 DBA skills? [Y/n]
    ✓ Password stored in ~/.pgpass (readable by you only)
-   ✓ Claude Code: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.0.0)
+   ✓ Claude Code: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.1.0)
    ✓ Claude Code: skills pg-incident, pg-index-audit, pg-migration-review, pg-slow-query in ~/.claude/skills
-   ✓ Codex: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.0.0)
+   ✓ Codex: server "postgres-steward" registered (npx -y postgres-steward-mcp@1.1.0)
    ✓ Codex: skills pg-incident, pg-index-audit, pg-migration-review, pg-slow-query in ~/.codex/skills
    ✓ Done. Restart Claude Code and Codex
    Send this line to the DBA, by any channel; the password stays on this machine:
@@ -234,7 +240,7 @@ Store the password in ~/.pgpass? [Y/n]
       "command": "npx",
       "args": [
         "-y",
-        "postgres-steward-mcp@1.0.0"
+        "postgres-steward-mcp@1.1.0"
       ],
       "env": {
         "DATABASE_URI": "postgres://steward_observer@db.example.com:5432/app"
