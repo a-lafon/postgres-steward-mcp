@@ -52,7 +52,7 @@ You do not know them yet? Leave `--table` out, and run the first two lines again
 npx -y postgres-steward-mcp setup
 ```
 
-It asks for the URI of the database, with the role you just created. Restart Claude Code. A plugin or a line of configuration [also works](../claude-code/).
+It asks for the URI of the database, with the role you just created. Give the address of the primary: [a read replica lists only its own queries](../read-replica/). Restart Claude Code. A plugin or a line of configuration [also works](../claude-code/).
 
 ## 4. Ask
 

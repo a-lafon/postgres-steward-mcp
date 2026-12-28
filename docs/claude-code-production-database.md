@@ -22,7 +22,7 @@ ALTER ROLE ai_reader CONNECTION LIMIT 5;
 ALTER ROLE ai_reader SET statement_timeout = '30s';
 ```
 
-The first one holds. The second is a default that a session can change. Heavy queries that fit in both remain possible, so prefer a read replica if you have one. The slow queries it lists are then those of the replica, not those of the primary.
+The first one holds. The second is a default that a session can change. Heavy queries that fit in both remain possible, so read the data on a replica if you have one: [what a replica protects, and what it does not](../read-replica/).
 
 ## Does it send personal data to Anthropic?
 
