@@ -61,5 +61,6 @@ Nothing. It is open source under the MIT license, runs on your machine and needs
 - [Postgres MCP servers compared](compare/)
 - [The vulnerabilities published on Postgres MCP servers](vulnerabilities/), and six statements to test yours
 - [What can your AI agent do to your PostgreSQL database?](ai-agent-postgres-permissions/) One query answers
+- [Row-level security can make your AI agent give wrong answers](row-level-security/): measured on three models, and the setting that stops it
 - [An MCP server or psql?](mcp-or-psql/)
 - [Threat model](https://github.com/a-lafon/postgres-steward-mcp/blob/main/THREAT-MODEL.md): what remains possible when the agent is wrong, or manipulated

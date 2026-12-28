@@ -61,6 +61,8 @@ When row-level security is on for a table and no policy lets the role in, Postgr
 
 > No, there's no customer with the email `c42@example.com`. I searched `public.customers`, ignoring letter case and surrounding spaces, and got no rows.
 
+[How to see which tables hide rows, and two ways to stop such answers](../row-level-security/).
+
 No `psql`? Paste both files in the SQL Editor of the dashboard, then run `ALTER ROLE steward_observer PASSWORD '…'` there, with a long random password. Do not save that last query.
 
 ## 3. Connect the agent
