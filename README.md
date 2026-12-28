@@ -15,6 +15,12 @@
 
 Postgres Steward is an open-source MCP (Model Context Protocol) server for PostgreSQL. It lets Claude Code, Codex or any MCP client work on a production database: explore the schema, run SQL, read query plans, test hypothetical indexes, find the slowest queries, see which session blocks which, and check the database's health.
 
+Connect Claude Code or Codex in one command. It first checks what your database role can do:
+
+```sh
+npx -y postgres-steward-mcp setup
+```
+
 What the agent may do is decided in PostgreSQL, not in a prompt. The [`role`](#read-only-role) command prints the script of a role that is granted no write privilege and `SELECT` on no table. You open whole tables one by one, knowing that what the agent reads there goes to the model provider. With [one role per person](#who-did-what), PostgreSQL's log says who ran what, and one person's access ends without touching anyone else's.
 
 Four optional [agent skills](#skills) turn its tools into DBA workflows.
