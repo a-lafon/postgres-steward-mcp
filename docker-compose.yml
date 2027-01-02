@@ -49,6 +49,9 @@ services:
       DB_PASSWORD: pgdba
       POOL_MODE: transaction
       AUTH_TYPE: scram-sha-256
+      # Keep no prepared statement, as PgBouncer before 1.21 and Supabase's pooler do: one that a client leaves behind makes
+      # the next client of the same server connection fail.
+      MAX_PREPARED_STATEMENTS: 0
     ports:
       - "26432:5432"
     depends_on:

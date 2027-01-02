@@ -82,11 +82,13 @@ var unsafeInName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 // quote and the two disagree on where a string ends.
 // client_encoding is forced to UTF8 for the same reason: the parser reads UTF-8, and under SJIS, BIG5, GBK or
 // GB18030 the server reads a byte of a UTF-8 character and the \ after it as one character.
-// $2 is the search_path; it is set per transaction, because PgBouncer before 1.21 refuses a search_path in the
-// startup packet.
+// $2 is the search_path of the URI, empty for that of the role; it is set per transaction, because PgBouncer before 1.21
+// refuses a search_path in the startup packet. The schema of pg_stat_statements and hypopg comes last in it: Supabase, for
+// one, installs them in "extensions", where a role does not look by default. public is left out, because a role that does
+// not have it lost it on purpose, and pg_catalog, because naming it here would search it after the schemas of the user.
 func settingsSQL(app, searchPath string, timeout time.Duration) (sql string, args []any) {
 	ms := max(1, int64(math.Ceil(float64(timeout)/float64(time.Millisecond))))
-	args = []any{strconv.FormatInt(ms, 10)}
+	args = []any{strconv.FormatInt(ms, 10), searchPath}
 	sql = `SELECT set_config('application_name', '` + app + `', true),
   set_config('statement_timeout', least(nullif(r.st, 0), $1::bigint)::text, true),
   set_config('lock_timeout', least(nullif(r.lt, 0), 10000)::text, true),
@@ -96,12 +98,11 @@ func settingsSQL(app, searchPath string, timeout time.Duration) (sql string, arg
   set_config('IntervalStyle', 'postgres', true),
   set_config('bytea_output', 'hex', true),
   set_config('standard_conforming_strings', 'on', true),
-  set_config('client_encoding', 'UTF8', true)`
-	if searchPath != "" {
-		args = append(args, searchPath)
-		sql += `,
-  set_config('search_path', $2, true)`
-	}
+  set_config('client_encoding', 'UTF8', true),
+  set_config('search_path', concat_ws(', ', nullif(coalesce(nullif($2, ''), current_setting('search_path')), ''),
+    (SELECT string_agg(DISTINCT extnamespace::regnamespace::text, ', ') FROM pg_extension
+      WHERE extname IN ('pg_stat_statements', 'hypopg') AND extnamespace::regnamespace::text NOT IN ('public', 'pg_catalog'))), true),
+  current_user`
 	// One scan of pg_settings: it builds every setting, so one per timeout cost three times as much.
 	sql += `
 FROM (SELECT max(reset_val::bigint) FILTER (WHERE name = 'statement_timeout') AS st,
@@ -147,11 +148,10 @@ var infoTTL = 15 * time.Second
 type DB struct {
 	pool *pgxpool.Pool
 	cfg  *config.Config
-	// searchPath is what the connection URI asked for, empty when it asked for nothing.
-	searchPath string
 	// settings is settingsSQL for the application name of this server, its search_path and its timeout.
 	settings     string
 	settingsArgs []any
+	role         atomic.Value // the current_user of the last transaction, a string
 
 	info cached[Info]
 	// hypopg says whether it is installed, for the releases that find info stale: execute_sql never reads info, and each
@@ -217,7 +217,7 @@ func New(cfg *config.Config) (*DB, error) {
 			return nil, err
 		}
 	}
-	d := &DB{cfg: cfg, searchPath: searchPath}
+	d := &DB{cfg: cfg}
 	d.settings, d.settingsArgs = settingsSQL(pc.ConnConfig.RuntimeParams["application_name"], searchPath, cfg.StatementTimeout)
 	pc.AfterRelease = d.afterRelease
 	d.pool, err = pgxpool.NewWithConfig(context.Background(), pc)
@@ -226,6 +226,15 @@ func New(cfg *config.Config) (*DB, error) {
 
 // Close closes the pool, waiting for the connections in use to be released.
 func (d *DB) Close() { d.pool.Close() }
+
+// Role returns the role to name in a GRANT: the one PostgreSQL gave for the last transaction, or the user of the URI
+// before the first one. They differ behind the pooler of Supabase, which wants <role>.<project> as the user.
+func (d *DB) Role() string {
+	if role, ok := d.role.Load().(string); ok {
+		return role
+	}
+	return d.cfg.User()
+}
 
 // afterRelease removes the session residue (hypothetical indexes, advisory locks, prepared statements, settings)
 // before a connection goes back to the pool. pgxpool gives the hook no context, hence its own timeout.
@@ -254,15 +263,13 @@ func (d *DB) afterRelease(conn *pgx.Conn) bool {
 	return err == nil
 }
 
-// resetHypopg drops the hypothetical indexes of conn. It runs in its own transaction, because hypopg
-// may be reachable only through the URI's search_path, which only begin applies: a session-level setting
-// would stay behind on one server connection of a transaction pooler and reach another client.
+// resetHypopg drops the hypothetical indexes of conn. It runs in its own transaction, because hypopg may be in a schema
+// outside the search_path: a session-level setting would stay behind on one server connection of a transaction pooler
+// and reach another client.
 func (d *DB) resetHypopg(ctx context.Context, conn *pgx.Conn) error {
 	return pgx.BeginFunc(ctx, conn, func(t pgx.Tx) error {
-		if d.searchPath != "" {
-			if _, err := t.Exec(ctx, "SELECT set_config('search_path', $1, true)", d.searchPath); err != nil {
-				return err
-			}
+		if _, err := t.Exec(ctx, "SELECT set_config('search_path', extnamespace::regnamespace::text, true) FROM pg_extension WHERE extname = 'hypopg'"); err != nil {
+			return err
 		}
 		_, err := t.Exec(ctx, "SELECT hypopg_reset()")
 		return err
@@ -389,6 +396,8 @@ func (d *DB) begin(ctx context.Context, c *pgxpool.Conn, opts pgx.TxOptions) (tx
 		_ = pt.Rollback(context.WithoutCancel(ctx))
 		return tx{}, "", err
 	}
+	role, _ := set[len(set)-1].(string)
+	d.role.Store(role)
 	limit, _ := set[1].(string) // the column of statement_timeout
 	return tx{pt}, limit, nil
 }

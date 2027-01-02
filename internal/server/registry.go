@@ -57,8 +57,6 @@ type Registry struct {
 	srv *mcp.Server
 	cfg *config.Config
 	d   *db.DB
-	// role is the login role of the connection, named in the hint of a privilege error.
-	role string
 	// names holds the tools given to Add, whether or not their group is enabled.
 	names map[string]bool
 
@@ -74,7 +72,7 @@ func New(cfg *config.Config, d *db.DB, version string) *Registry {
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "postgres-steward-mcp", Version: version},
 		&mcp.ServerOptions{Instructions: instructions(mode)})
-	return &Registry{srv: srv, cfg: cfg, d: d, role: cfg.User(), names: map[string]bool{}}
+	return &Registry{srv: srv, cfg: cfg, d: d, names: map[string]bool{}}
 }
 
 func instructions(mode string) string {
@@ -147,7 +145,7 @@ func (r *Registry) handler(name string, h Handler) mcp.ToolHandler {
 		ms := time.Since(start).Milliseconds()
 		if err != nil {
 			log.Printf("call tool=%s ms=%d status=%s", name, ms, failure(err))
-			text = format.Error(err, r.role)
+			text = format.Error(err, r.d.Role())
 		} else {
 			log.Printf("call tool=%s ms=%d status=ok bytes=%d", name, ms, len(text))
 		}

@@ -167,6 +167,14 @@ func TestReport(t *testing.T) {
 	}
 }
 
+// Behind a transaction pooler, setup run a second time gets the server connection that the first one used.
+func TestCheckTwiceBehindPooler(t *testing.T) {
+	for range 2 {
+		_, err := check(context.Background(), testpg.Bouncer(t))
+		test.NoErr(t, err)
+	}
+}
+
 // The whole process of a role per person: setup --request on a role that does not exist stores a password and prints a
 // line; the DBA runs that line through role --from; the stored password then connects, and setup --request run again
 // finds the role working and keeps the password.

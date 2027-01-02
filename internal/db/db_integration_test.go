@@ -86,6 +86,16 @@ func TestSettings(t *testing.T) {
 	}
 }
 
+// The role of a hint is the one whose rights PostgreSQL checks, which is not always the user of the URI.
+func TestRole(t *testing.T) {
+	a := testpg.Conn(t, testpg.Admin(t))
+	d := open(t, noAudit, testpg.Role(t, testpg.RO(t), "alias_it"))
+	testpg.Exec(t, a, "GRANT pgdba_ro TO alias_it", "ALTER ROLE alias_it SET role = 'pgdba_ro'")
+	test.Equal(t, d.Role(), "alias_it")
+	test.NoErr(t, d.ReadOnly(context.Background(), stmt("SELECT 1")))
+	test.Equal(t, d.Role(), "pgdba_ro")
+}
+
 // The three timeouts are the smaller of the server's value and the one that the role or the database has, where 0 means
 // no limit. The steps add up.
 func TestTimeoutsNeverExceedTheDatabaseSettings(t *testing.T) {
@@ -197,13 +207,24 @@ func TestSingleStatement(t *testing.T) {
 	test.Equal(t, testpg.SQLState(d.ReadWrite(context.Background(), stmt("SELECT 1; SELECT 2"))), "42601")
 }
 
-// What a call leaves on its connection is gone when the next one gets it, even where hypopg is reachable only through
-// the search_path of the URI. The second time, the release knows of hypopg from Info, although an older answer of the
+// The server finds pg_stat_statements and hypopg where Supabase installs them, in a schema that no role has in its
+// search_path. A schema named in the URI still comes first.
+func TestExtensionSchema(t *testing.T) {
+	dsn := testpg.Fresh(t, `CREATE SCHEMA "Ext"`, `CREATE EXTENSION hypopg SCHEMA "Ext"`, `CREATE EXTENSION pg_stat_statements SCHEMA "Ext"`,
+		`GRANT USAGE ON SCHEMA "Ext" TO pgdba_ro`)
+	const found = `SELECT concat_ws(' | ', current_setting('search_path'), to_regclass('pg_stat_statements'), to_regproc('hypopg_reset'))`
+	for uri, path := range map[string]string{"": `"$user", public, "Ext"`, "&search_path=audit": `audit, "Ext"`} {
+		test.Equal(t, read[string](t, open(t, noAudit, dsn+uri), found), path+" | pg_stat_statements | hypopg_reset", uri)
+	}
+}
+
+// What a call leaves on its connection is gone when the next one gets it, even where hypopg is in a schema outside the
+// search_path of the role, as on Supabase. The second time, the release knows of hypopg from Info, although an older answer of the
 // catalog, from before the extension was installed, is stored last.
 func TestNothingLeaksToTheNextCall(t *testing.T) {
 	dsn := testpg.Fresh(t, "CREATE SCHEMA ext", "CREATE EXTENSION hypopg SCHEMA ext", "GRANT USAGE ON SCHEMA ext TO pgdba_ro",
 		"CREATE TABLE t (x int)", "GRANT SELECT ON t TO pgdba_ro") // hypopg 1.4.6 asks for it
-	d := open(t, noAudit, dsn+"&search_path=ext,public")
+	d := open(t, noAudit, dsn)
 	const residue = `SELECT concat_ws(' ', pg_backend_pid(), (SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()),
 		(SELECT count(*) FROM hypopg()), (SELECT count(*) FROM pg_prepared_statements), current_setting('work_mem'))`
 	clean := read[string](t, d, residue)

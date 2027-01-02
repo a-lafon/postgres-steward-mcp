@@ -58,8 +58,10 @@ func check(ctx context.Context, dsn string) (report, error) {
 		return r, fmt.Errorf("parse database URI: %w", err)
 	}
 	r.app, r.appGiven = db.ApplicationName(cc.RuntimeParams), cc.RuntimeParams["application_name"] != ""
-	// Like the server, send no setting at connection time: a transaction pooler refuses them there.
+	// Like the server, send no setting at connection time and keep no prepared statement: a transaction pooler refuses the
+	// first and may give the second to another client.
 	cc.RuntimeParams = map[string]string{"application_name": "postgres-steward-mcp setup"}
+	cc.DefaultQueryExecMode = pgx.QueryExecModeExec
 	conn, err := pgx.ConnectConfig(ctx, cc)
 	if err != nil {
 		return r, &db.ConnectError{Err: err}
