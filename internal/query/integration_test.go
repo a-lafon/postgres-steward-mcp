@@ -232,6 +232,48 @@ func TestDatabaseSettingsHideNoCall(t *testing.T) {
 	}
 }
 
+// PostgreSQL leaves out the rows that a policy hides without a word: the answer names the tables that may miss some, and
+// only those.
+func TestHiddenRows(t *testing.T) {
+	var stmts []string
+	for name, policies := range map[string][]string{
+		"closed": {}, "opened": {"USING (true)"}, "french": {"USING (country = 'FR')"}, "restricted": {"USING (true)", "AS RESTRICTIVE USING (country = 'FR')"},
+		"updated": {"FOR UPDATE USING (true)"}, "of_others": {"TO pgdba_rw USING (true)"}, "two": {"USING (country = 'DE')", "USING (true)"},
+	} {
+		stmts = append(stmts, "CREATE TABLE "+name+" (country text)", "INSERT INTO "+name+" VALUES ('FR'), ('DE')", "ALTER TABLE "+name+" ENABLE ROW LEVEL SECURITY")
+		for i, p := range policies {
+			stmts = append(stmts, fmt.Sprintf("CREATE POLICY p%d ON %s %s", i, name, p))
+		}
+	}
+	stmts = append(stmts, "CREATE TABLE plain (country text)", "CREATE SCHEMA other", "CREATE TABLE other.plain (country text)", "ALTER TABLE other.plain ENABLE ROW LEVEL SECURITY",
+		"CREATE VIEW as_owner WITH (security_barrier) AS SELECT * FROM closed", "GRANT USAGE ON SCHEMA other TO pgdba_ro", "GRANT SELECT ON ALL TABLES IN SCHEMA public, other TO pgdba_ro")
+	named := map[string]string{
+		"SELECT count(*) FROM closed":                                            "closed",
+		"SELECT count(*) FROM public.french AS f":                                "french",
+		"SELECT count(*) FROM restricted":                                        "restricted",
+		"SELECT count(*) FROM updated":                                           "updated",
+		"SELECT count(*) FROM of_others":                                         "of_others",
+		"SELECT count(*) FROM other.plain":                                       "plain",
+		"SELECT (SELECT count(*) FROM closed) FROM french JOIN closed c ON true": "french, closed",
+	}
+	if testpg.Get[int](t, testpg.Conn(t, testpg.RO(t)), "SELECT current_setting('server_version_num')::int") >= 150000 {
+		stmts = append(stmts, "CREATE VIEW as_caller WITH (security_invoker) AS SELECT * FROM closed",
+			"CREATE VIEW nested WITH (security_invoker = on) AS SELECT * FROM as_caller", "GRANT SELECT ON as_caller, nested TO pgdba_ro")
+		named["SELECT count(*) FROM as_caller"], named["SELECT count(*) FROM nested"] = "as_caller", "nested"
+	}
+	c := testmcp.New(t, Register, testpg.Fresh(t, stmts...))
+	for sql, tables := range named {
+		note, _, _ := strings.Cut(c.OK(t, tool, args{SQL: sql}), "\n")
+		test.Equal(t, note, "-- row-level security limits what role pgdba_ro sees in "+tables+": rows may exist that this result leaves out", sql)
+	}
+	for _, sql := range []string{
+		"SELECT count(*) FROM opened", "SELECT count(*) FROM two", "SELECT count(*) FROM plain", "SELECT count(*) FROM as_owner",
+		"WITH closed AS (SELECT 1) SELECT count(*) FROM closed", "EXPLAIN SELECT * FROM closed",
+	} {
+		test.Lacks(t, c.OK(t, tool, args{SQL: sql}), "row-level security")
+	}
+}
+
 // A SECURITY DEFINER function reads, with the rights of its owner, what the role cannot.
 func TestSecurityDefinerRefused(t *testing.T) {
 	testpg.SecurityDefiner(t)
