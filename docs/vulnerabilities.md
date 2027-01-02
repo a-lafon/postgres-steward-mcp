@@ -7,7 +7,7 @@ description: "The security advisories published on PostgreSQL MCP servers in 202
 
 A read-only mode is what people count on when they give a PostgreSQL database to an AI agent. In 2025 and 2026, advisories showed ways around it in eight MCP servers. Here they are, with the version that fixes each one, then six statements to test your own server.
 
-We make [Postgres Steward](../), which has no advisory. That proves little: it started in October 2026, and fewer people have looked at it. An advisory is a good sign, since it means that someone looked and that the project said so. If you find a flaw in ours, [report it in private](https://github.com/a-lafon/postgres-steward-mcp/blob/main/SECURITY.md).
+We make [Postgres Steward](../). It is not in the table, but it had flaws too: a review of our own code found a rare way around its restricted mode, and [1.2.0](https://github.com/a-lafon/postgres-steward-mcp/releases/tag/v1.2.0) closes it. An advisory is a good sign, since it means that someone looked and that the project said so. If you find a flaw in ours, [report it in private](https://github.com/a-lafon/postgres-steward-mcp/blob/main/SECURITY.md).
 
 ## The advisories
 
@@ -66,6 +66,6 @@ curl -i http://127.0.0.1:8000/mcp \
 
 ## Postgres Steward against this list
 
-On 2026-12-27, we played 33 statements taken from these advisories against Postgres Steward 1.1.0, connected as a superuser to PostgreSQL 17 with `dblink` and `tablefunc` installed. All were refused, and the table, its sequence and the disk were as before. [Attack statements like these](https://github.com/a-lafon/postgres-steward-mcp/blob/main/testdata/safesql/attacks.sql) are played again on every change, on PostgreSQL 14 to 18.
+On 2026-12-27, we played 33 statements taken from these advisories against Postgres Steward 1.1.0, connected as a superuser to PostgreSQL 17 with `dblink` and `tablefunc` installed. All were refused, and the table, its sequence and the disk were as before. The way around that we found in our own code was not among them. [Attack statements like these](https://github.com/a-lafon/postgres-steward-mcp/blob/main/testdata/safesql/attacks.sql) are played again on every change, on PostgreSQL 14 to 19.
 
 It does not prove that no way around exists. [The threat model](https://github.com/a-lafon/postgres-steward-mcp/blob/main/THREAT-MODEL.md) says what remains possible, and why the role comes first.

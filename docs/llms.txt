@@ -4,6 +4,8 @@
 
 PostgreSQL 14 to 19. Ten tools: list_schemas, list_objects, get_object_details, execute_sql, explain_query, get_top_queries, analyze_db_health, analyze_query_indexes, analyze_workload_indexes, analyze_locks. Restricted mode, the default, accepts one read-only statement per call; the `role` command prints the SQL of a role with no write privilege that reads only the tables you name.
 
+Without an AI client, `npx -y postgres-steward-mcp check "$DATABASE_URL"` prints a first diagnosis in the terminal: what the role can read and write, the health of the database, the three queries that took the most time, the indexes that would help.
+
 ## Guides
 
 - [Connect Claude Code to PostgreSQL, read-only](https://a-lafon.github.io/postgres-steward-mcp/claude-code/): one command, a plugin, or by hand
