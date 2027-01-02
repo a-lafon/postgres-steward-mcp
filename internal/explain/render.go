@@ -30,6 +30,9 @@ func renderSummary(s summary, maxBytes int) string {
 			lines = append(lines, "   WARNING: "+w)
 		}
 	}
+	for i := range lines {
+		lines[i] = format.OneLine(lines[i])
+	}
 	return format.Fit(lines, maxBytes, footerReserve)
 }
 

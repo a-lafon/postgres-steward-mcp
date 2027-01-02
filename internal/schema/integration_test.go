@@ -68,6 +68,10 @@ COMMENT ON EXTENSION plpgsql IS NULL;
 ANALYZE "Shop"."Orders", "Shop".pair, "Shop".pair_child, "Shop".events_1, other.events_2, "Shop".m;
 
 CREATE VIEW closed.v AS SELECT 1;
+CREATE TABLE other.forged ("a
+  b" integer CONSTRAINT "c
+indexes:" CHECK ("a
+  b" > 0));
 CREATE TABLE closed."a
 -- 9 rows, 0.0 ms" ();
 CREATE TABLE closed.t1 (); CREATE TABLE closed.t2 (); CREATE TABLE closed.t3 (); CREATE TABLE closed.t4 (); CREATE TABLE closed.t5 ();
@@ -87,7 +91,7 @@ func TestListSchemas(t *testing.T) {
 schema_name,owner,type,tables
 Shop,postgres,user,5
 closed,pgdba_rw,user,6
-other,postgres,user,4
+other,postgres,user,5
 void,postgres,user,0
 information_schema,postgres,system,\N
 pg_catalog,postgres,system,\N
@@ -136,8 +140,9 @@ t5,table,\N,0 bytes
 name,kind,rows,size
 buyers,table,\N,<size>
 empty,partitioned (0 partitions),\N,0 bytes
+forged,table,\N,0 bytes
 secret,table,\N,0 bytes
--- 3 rows, <ms>
+-- 4 rows, <ms>
 `},
 		{"other", "", "view", "-- 1 view not readable by pgdba_ro: secret_view\nname,kind\nsecret_view,view\n-- 1 row, <ms>\n"},
 		{"shop", "", "", `ERROR: schema "shop" not found`},
@@ -181,6 +186,10 @@ child tables:
   pair_child
 referenced by: Orders(a, b)`},
 		{"Shop", "pair_child", "", "table Shop.pair_child: ~0 rows, 0 bytes\n  x integer NOT NULL\n  y integer NOT NULL\nchecks:\n  positive CHECK ((y > 5))"},
+		{"other", "forged", "", `table other.forged: rows unknown, <size>
+  a\n  b integer
+checks:
+  c\nindexes: CHECK (("a\n  b" > 0))`},
 		{"Shop", "events", "", `table Shop.events (partitioned by LIST (id)): ~3 rows, 16 kB + 32 kB indexes
   id integer
 indexes:

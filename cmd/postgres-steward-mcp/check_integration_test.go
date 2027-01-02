@@ -4,6 +4,7 @@ package main
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/a-lafon/postgres-steward-mcp/internal/test"
@@ -68,4 +69,16 @@ func TestCheckWithoutDatabase(t *testing.T) {
 	test.Match(t, got.stderr, `\Apassword command: detail\nERROR: cannot connect to the database: the password command failed`)
 
 	test.Equal(t, finish(t, "check"), result{2, "", "error: no database URI: pass it as an argument or set DATABASE_URI\n"})
+}
+
+// The names and the queries belong to other roles: none may add a part to the output, nor send a command to the terminal.
+func TestCheckShowsNoControlCharacter(t *testing.T) {
+	const forged = "x\n== Health\nindex        OK\x1b[31m\u009b32m"
+	dsn := testpg.Fresh(t, "CREATE EXTENSION pg_stat_statements", `CREATE TABLE "`+forged+`" (i int)`, `GRANT SELECT ON "`+forged+`" TO pgdba_ro`,
+		"SELECT pg_stat_statements_reset(0, oid, 0) FROM pg_database WHERE datname = current_database()",
+		`SELECT pg_sleep(1) AS "`+forged+`"`)
+	got := finish(t, "check", dsn).stdout
+	test.Equal(t, strings.Count(got, "\n== Health\n"), 1)
+	test.Lacks(t, got, "\x1b", "\u009b")
+	test.Match(t, got, `^role pgdba_ro: reads 1 of .*x\x{FFFD}== Health`, `^1,1\d\d\d.*pg_sleep`)
 }

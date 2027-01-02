@@ -289,8 +289,7 @@ func register(t *testing.T, client string, env map[string]string) string {
 	t.Helper()
 	var out bytes.Buffer
 	s := &session{opts: options{name: "pg"}, getenv: os.Getenv, out: &out}
-	bare := strings.Replace(env["DATABASE_URI"], ":hunter2@", "@", 1)
-	if err := s.register(context.Background(), findClient(client), env, bare, []string{"/new", "-x"}); err != nil {
+	if err := s.register(context.Background(), findClient(client), env, []string{"/new", "-x"}); err != nil {
 		return out.String() + err.Error()
 	}
 	return out.String()
@@ -305,6 +304,10 @@ func TestRegister(t *testing.T) {
 		// The client may repeat its arguments: the error does not show the password.
 		{"codex", "postgres://u:hunter2@h/d", "/p", "echo no: $*; exit 3", "codex mcp add pg --env DATABASE_URI=postgres://u:hunter2@h/d --env PGPASSFILE=/p -- /new -x\n",
 			"Codex: codex mcp add failed: exit status 3\nno: mcp add pg --env DATABASE_URI=postgres://u@h/d --env PGPASSFILE=/p -- /new -x"},
+		{"claude", "postgres://u:hunter2&@h/d?a=1&b=2", "/p", "echo \"no: $*\"; exit 3",
+			`claude mcp add-json -s user pg {"args":["-x"],"command":"/new","env":{"DATABASE_URI":"postgres://u:hunter2\u0026@h/d?a=1\u0026b=2","PGPASSFILE":"/p"},"type":"stdio"}` + "\n",
+			"Claude Code: claude mcp add-json failed: exit status 3\n" +
+				`no: mcp add-json -s user pg {"args":["-x"],"command":"/new","env":{"DATABASE_URI":"postgres://u@h/d?a=1\u0026b=2","PGPASSFILE":"/p"},"type":"stdio"}`},
 		{"gemini", "postgres://u@h/d", "/p", "", "gemini mcp add -s user --env=DATABASE_URI=postgres://u@h/d --env=PGPASSFILE=/p pg /new -- -x\n", geminiOK},
 		// gemini would store postgres://u@h/d?sslmode for this URI in the environment: it goes last in the arguments
 		// instead, unless it holds a password, and any other value with "=" is refused before gemini runs.

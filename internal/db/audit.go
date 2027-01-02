@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/puddle/v2"
@@ -235,10 +236,16 @@ func ReadAccess(ctx context.Context, tx pgx.Tx) (Access, error) {
 	return pgx.CollectExactlyOneRow(rows, pgx.RowToStructByPos[Access])
 }
 
-// names joins the first 5 of list, with an ellipsis when total is larger.
+// names joins the first 5 of list, with an ellipsis when total is larger. A control character of a name becomes U+FFFD:
+// it could forge a line of the log, or drive the terminal that shows it.
 func names(list []string, total int64) string {
 	list = list[:min(len(list), 5)]
-	s := strings.Join(list, ", ")
+	s := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return unicode.ReplacementChar
+		}
+		return r
+	}, strings.Join(list, ", "))
 	if total > int64(len(list)) {
 		s += ", …"
 	}

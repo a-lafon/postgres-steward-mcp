@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime/debug"
+	"slices"
 	"sync"
 
 	pgquery "github.com/wasilibs/go-pgquery"
@@ -42,10 +43,53 @@ func (e *parseError) Error() string {
 	return fmt.Sprintf("syntax error: %s (position %d)", e.Msg, e.Pos)
 }
 
+// maxNesting is how deep a statement may nest. libpg_query recurses on the tree, and overflows the stack of its WASM
+// build, which panics: 4,000 levels of x[x[…]] are enough. Recovering would not do: go-pgquery gives the broken instance to
+// a later call.
+const maxNesting = 2000
+
+var errNested = fmt.Errorf("statement nested too deeply: more than %d operators and keywords in a row; "+
+	"split it, or write a long list as IN (…) or VALUES", maxNesting)
+
+// nesting returns an upper bound of the depth of the tree: the tokens of a pair of brackets that can each add a level,
+// plus the deepest pair inside it. The others make flat lists, or cannot be chained without brackets, like "=".
+func nesting(toks []scanToken) int {
+	type pair struct{ own, inner int }
+	open := []pair{{}}
+	for _, t := range toks {
+		top := &open[len(open)-1]
+		switch t.Kind {
+		case "ASCII_40", "ASCII_91": // ( [
+			open = append(open, pair{own: 1})
+		case "ASCII_41", "ASCII_93": // ) ]
+			if len(open) > 1 {
+				open = open[:len(open)-1]
+				up := &open[len(open)-1]
+				up.inner = max(up.inner, top.own+top.inner)
+			}
+		case "IDENT", "PARAM", "ICONST", "FCONST", "SCONST", "BCONST", "XCONST", "USCONST", "UIDENT", "SQL_COMMENT", "C_COMMENT",
+			"AND", "OR", "ASCII_44", "ASCII_46", "ASCII_59", // , . ;
+			"ASCII_60", "ASCII_61", "ASCII_62", "LESS_EQUALS", "GREATER_EQUALS", "NOT_EQUALS": // < = >
+		default:
+			top.own++
+		}
+	}
+	depth := 0 // brackets left open are a syntax error, but the parser reads them first
+	for _, p := range slices.Backward(open) {
+		depth = p.own + max(p.inner, depth)
+	}
+	return depth
+}
+
 // parse returns the libpg_query tree of sql, decoded as map[string]any and
 // []any. Parser failures come back as *parseError.
 func parse(sql string) (map[string]any, error) {
 	warm()
+	if len(sql) > maxNesting { // a level takes at least one byte
+		if toks, err := scan(sql); err == nil && nesting(toks) > maxNesting {
+			return nil, errNested
+		}
+	}
 	raw, err := pgquery.ParseToJSON(sql)
 	if err != nil {
 		return nil, &parseError{Msg: err.Error(), Pos: cursorPos(err)}

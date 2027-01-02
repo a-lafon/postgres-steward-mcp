@@ -55,6 +55,10 @@ func escape(s string) string {
 	return controls.Replace(b.String())
 }
 
+// OneLine writes CR, LF and tab as \r, \n and \t, so that a name or a definition of the database cannot forge another line
+// of a report. Unlike escape it leaves backslashes alone: a definition reads as it was written.
+func OneLine(s string) string { return controls.Replace(s) }
+
 // Field escapes and quotes s like a cell, so that a name written inside a line of text cannot forge another line. The
 // quotes are for a text that contains a comma or a quote, starts or ends with a space, is empty, or is exactly \N.
 func Field(s string) string {

@@ -176,20 +176,18 @@ func Check(sql string, p *Policy) (Statement, error) {
 		return Statement{}, errDataWith
 	}
 	calls := append(funcCalls(stmts[0]), implicitCalls(stmts[0])...)
-	seen := map[string]bool{}
+	seen := map[FuncRef]bool{} // not a joined name: "a.b".c and a."b.c" are two functions
 	for _, c := range calls {
 		v := p.decide(c.FuncRef)
-		key := c.Schema + "." + c.Name
 		if c.Implicit {
 			// A name written as a field calls a function only when there is no field of that name, which the catalog
 			// alone tells: the gate refuses it when it reaches a function these rules or the gate would refuse.
 			c.Denied = v == denied
-			key = "()" + key
 		} else if v == denied {
 			return Statement{}, &DeniedFuncError{Func: c.Full}
 		}
-		if v != allowed && !seen[key] {
-			seen[key] = true
+		if v != allowed && !seen[c.FuncRef] {
+			seen[c.FuncRef] = true
 			st.Unresolved = append(st.Unresolved, c.FuncRef)
 		}
 	}
@@ -310,7 +308,7 @@ func walk(n any, fn func(key string, body map[string]any)) {
 func scanSelect(n any) (into, lock, dml bool) {
 	walk(n, func(key string, body map[string]any) {
 		switch key {
-		case "SelectStmt":
+		case "SelectStmt", "larg", "rarg": // the last two are the branches of a UNION, INTERSECT or EXCEPT
 			into = into || body["intoClause"] != nil
 			lock = lock || len(list(body["lockingClause"])) > 0
 		case "CommonTableExpr":

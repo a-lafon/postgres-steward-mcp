@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -59,12 +60,14 @@ func clientPath(getenv func(string) string, homeEnv, moved, usual string) (strin
 	return filepath.Join(home, usual), nil
 }
 
-// register adds the server entry to c, or replaces it so that running setup again updates it. bare is the URI of env
-// without its password.
-func (s *session) register(ctx context.Context, c *client, env map[string]string, bare string, command []string) error {
+// uriPassword is the user of a URI, then its password.
+var uriPassword = regexp.MustCompile(`(://[^:/@\s]*):[^/@\s]*@`)
+
+// register adds the server entry to c, or replaces it so that running setup again updates it.
+func (s *session) register(ctx context.Context, c *client, env map[string]string, command []string) error {
 	if err := c.register(ctx, s.getenv, s.opts.name, env, command); err != nil {
-		// The output of the client may repeat the URI: show it without the password.
-		return fmt.Errorf("%s: %s", c.label, strings.ReplaceAll(err.Error(), env["DATABASE_URI"], bare))
+		// The output of the client may repeat a URI, as given or written in JSON: show none with its password.
+		return fmt.Errorf("%s: %s", c.label, uriPassword.ReplaceAllString(err.Error(), "$1@"))
 	}
 	s.say("✓", "%s: server %q registered (%s)", c.label, s.opts.name, strings.Join(command, " "))
 	return nil

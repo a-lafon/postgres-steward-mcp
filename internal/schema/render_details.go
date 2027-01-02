@@ -28,6 +28,9 @@ func renderDetails(d objectDetails, cfg *config.Config) string {
 	default:
 		lines = []string{extensionLine(d, cfg.MaxCell)}
 	}
+	for i := range lines { // the definition of a view is already cut into its lines
+		lines[i] = format.OneLine(lines[i])
+	}
 	return format.Fit(lines, cfg.MaxBytes, 0)
 }
 
