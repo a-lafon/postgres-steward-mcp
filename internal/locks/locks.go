@@ -87,6 +87,7 @@ type snapshot struct {
 	rows     []row // longest wait first
 	chains   []chain
 	sessions []session // oldest transaction first
+	replica  string    // db.ReplicaNote
 	elapsed  time.Duration
 }
 
@@ -97,7 +98,10 @@ func read(ctx context.Context, run readOnlyRunner) (s snapshot, err error) {
 			return err
 		}
 		// pg_stat_activity is read once per transaction, so both parts show the same moment.
-		s.sessions, err = db.Select[session](ctx, tx, transactionsSQL)
+		if s.sessions, err = db.Select[session](ctx, tx, transactionsSQL); err != nil {
+			return err
+		}
+		s.replica, err = db.ReplicaNote(ctx, tx)
 		return err
 	})
 	if err != nil {

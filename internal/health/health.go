@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
 
@@ -88,10 +89,12 @@ func parseTypes(raw string) ([]check, error) {
 }
 
 // runChecks runs the checks in one read-only transaction, each under its own savepoint, so that a failing check
-// is reported in its own section and does not hide the others.
-func runChecks(ctx context.Context, run readOnlyRunner, checks []check) ([]section, error) {
-	var sections []section
-	err := run.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
+// is reported in its own section and does not hide the others. replica is db.ReplicaNote.
+func runChecks(ctx context.Context, run readOnlyRunner, checks []check) (replica string, sections []section, err error) {
+	err = run.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) (err error) {
+		if replica, err = db.ReplicaNote(ctx, tx); err != nil {
+			return err
+		}
 		for _, c := range checks {
 			s := section{name: c.name}
 			var found result
@@ -112,9 +115,9 @@ func runChecks(ctx context.Context, run readOnlyRunner, checks []check) ([]secti
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("analyze db health: %w", err)
+		return "", nil, fmt.Errorf("analyze db health: %w", err)
 	}
-	return sections, nil
+	return replica, sections, nil
 }
 
 // savepoint runs fn in a savepoint: released on success, rolled back on failure.
@@ -173,11 +176,11 @@ func Register(r *server.Registry) {
 			if err != nil {
 				return "", err
 			}
-			sections, err := runChecks(ctx, r.DB(), checks)
+			replica, sections, err := runChecks(ctx, r.DB(), checks)
 			if err != nil {
 				return "", err
 			}
-			return renderReport(sections, r.Config().MaxBytes), nil
+			return replica + renderReport(sections, r.Config().MaxBytes-len(replica)), nil
 		}),
 	})
 }

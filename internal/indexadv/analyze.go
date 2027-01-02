@@ -33,6 +33,7 @@ type result struct {
 	Unserved    []unserved // unselected indexes that would serve a query the picks leave unserved
 	Hidden      int        // workload statements whose text the role may not read, left out of the analysis
 	Role        string
+	Replica     string // db.ReplicaNote, for a workload
 	Elapsed     time.Duration
 }
 
@@ -73,6 +74,9 @@ func (a *advisor) run(ctx context.Context, queries []string, in workloadArgs) (s
 			if res.All, res.Hidden, err = loadWorkload(ctx, tx); err != nil {
 				return err
 			}
+			if res.Replica, err = db.ReplicaNote(ctx, tx); err != nil {
+				return err
+			}
 		}
 		if res.Hidden > 0 {
 			if err := tx.QueryRow(ctx, "SELECT current_user::text").Scan(&res.Role); err != nil {
@@ -86,10 +90,10 @@ func (a *advisor) run(ctx context.Context, queries []string, in workloadArgs) (s
 	}
 	// A workload whose every text is hidden is not empty: it goes on to say that no query could be analyzed.
 	if len(res.All) == 0 && res.Hidden == 0 {
-		return fmt.Sprintf("No query in pg_stat_statements for this database has calls >= %d and mean time >= %v ms.", minCalls, minMeanMs), nil
+		return res.Replica + fmt.Sprintf("No query in pg_stat_statements for this database has calls >= %d and mean time >= %v ms.", minCalls, minMeanMs), nil
 	}
 	res.Elapsed = time.Since(start)
-	return render(res, a.cfg.MaxBytes), nil
+	return res.Replica + render(res, a.cfg.MaxBytes-len(res.Replica)), nil
 }
 
 func (a *advisor) analyze(ctx context.Context, tx pgx.Tx, res *result, deadline time.Time, maxBytes int64) error {

@@ -1,10 +1,12 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -32,4 +34,14 @@ func StatementsError(read string, err error) error {
 		return errors.New("pg_stat_statements is installed but not loaded: add it to shared_preload_libraries and restart PostgreSQL")
 	}
 	return fmt.Errorf("%s: %w", read, err)
+}
+
+// ReplicaNote is the line that opens a report made of what PostgreSQL counts or locks on each server apart, when this
+// server is a replica, and "" on a primary. Without it, an index that only the primary uses is reported as unused.
+func ReplicaNote(ctx context.Context, t pgx.Tx) (string, error) {
+	var replica bool
+	if err := t.QueryRow(ctx, "SELECT pg_is_in_recovery()").Scan(&replica); err != nil || !replica {
+		return "", err
+	}
+	return "-- this server is a replica: the scans, statements, dead rows and locks of the primary are not counted here\n", nil
 }

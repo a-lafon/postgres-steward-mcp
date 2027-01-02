@@ -56,12 +56,12 @@ func renderSessions(s snapshot, cfg *config.Config, maxBytes int) (string, error
 
 func renderLocks(s snapshot, cfg *config.Config, maxBytes int) (string, error) {
 	if len(s.rows) == 0 {
-		return emptyLine, nil
+		return s.replica + emptyLine, nil
 	}
 	t := format.Table{
 		Columns:   []string{"blocked_pid", "waiting", "lock", "blocking_pid", "root_pid", "blocking_state", "tx_age", "blocking_query"},
 		Limit:     cfg.MaxRows,
-		Prefix:    chainNote(s.chains),
+		Prefix:    s.replica + chainNote(s.chains),
 		ByteLimit: cfg.MaxBytes,
 	}
 	for _, r := range s.rows {

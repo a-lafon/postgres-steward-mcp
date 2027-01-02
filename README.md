@@ -802,6 +802,8 @@ Tools belong to a group, which `--tools` can switch off.
 
 Hypothetical indexes and the index tools need the `hypopg` extension; `get_top_queries` and `analyze_workload_indexes` need `pg_stat_statements` (also listed in `shared_preload_libraries`).
 
+Every tool works on a read replica. PostgreSQL counts scans, statements, dead rows and locks on each server apart, so `get_top_queries`, `analyze_db_health`, `analyze_workload_indexes` and `analyze_locks` start there with a line that says so. Before you drop an index that looks unused on a replica, look at its scans on the primary.
+
 ## Output format
 
 Tools return plain text, never structured JSON.

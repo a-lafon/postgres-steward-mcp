@@ -48,6 +48,7 @@ const inputSchema = `{"type":"object","properties":{` +
 type topQueries struct {
 	format.Table
 	SortBy, Database, User, Since string
+	Replica                       string // db.ReplicaNote
 	Elapsed                       time.Duration
 }
 
@@ -104,6 +105,9 @@ func getTopQueries(ctx context.Context, d *db.DB, in input) (topQueries, error) 
 	start := time.Now()
 	err = d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
 		if err := tx.QueryRow(ctx, contextQuery).Scan(&res.Database, &res.User, &res.Since); err != nil {
+			return err
+		}
+		if res.Replica, err = db.ReplicaNote(ctx, tx); err != nil {
 			return err
 		}
 		rows, err := tx.Query(ctx, query, limit+1)
