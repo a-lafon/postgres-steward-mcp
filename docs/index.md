@@ -26,6 +26,23 @@ npx -y postgres-steward-mcp setup
 
 Four [skills](postgres-skills/) chain these tools in the order a DBA would: one slow query, an index audit, an incident, the review of a migration.
 
+## Try it without an agent
+
+```sh
+npx -y postgres-steward-mcp check "$DATABASE_URL"
+```
+
+`check` prints a first diagnosis in your terminal, without an AI client: what the role can read and write, the health of the database, the three queries that took the most time, and the indexes that would help. On [an example shop](https://github.com/a-lafon/postgres-steward-mcp/blob/main/examples/slow-queries/README.md) with 2 million orders, the last part says:
+
+```
+== Indexes that would help
+Workload cost 981M → 109389.5 (-100.0%), 1 index, +78 MB, 45 ms
+#,cost_change,size,ddl
+1,-100.0%,78 MB,"CREATE INDEX ON shop.orders (customer_id, created_at);"
+```
+
+The gain is PostgreSQL's estimate. Nothing changes in your database: no index is created. The queries need the `pg_stat_statements` extension and the indexes also need `hypopg`; without them, `check` says what to install.
+
 ## Questions
 
 ### Is it safe to give an AI agent access to a production PostgreSQL database?
