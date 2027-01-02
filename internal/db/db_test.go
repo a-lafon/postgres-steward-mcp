@@ -92,6 +92,8 @@ func TestNewRefusals(t *testing.T) {
 		test.Err(t, err, "parse database URI: invalid port")
 		test.Lacks(t, fmt.Sprint(err), "s3", "cret")
 	}
+	_, err = newDB(t, "host=h password=s3 cret port=5432")
+	test.Err(t, err, "parse database URI: it must be key=value pairs, with quotes around a value that holds a space")
 }
 
 func TestRetryable(t *testing.T) {

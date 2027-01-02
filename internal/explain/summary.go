@@ -83,12 +83,11 @@ func stopped(n, c *hypo.Node, above bool) bool {
 		above = above && n.Strategy == "Sorted"
 	case "Limit":
 		above = above || n.ActualRows >= n.PlanRows // with fewer rows than its count, it has read them all
-	case "Merge Join":
-		above = true // it ends with the shorter side
 	case "Nested Loop":
 		above = above || c.ParentRelationship == "Inner" && (n.JoinType == "Semi" || n.JoinType == "Anti")
 	}
-	return above || c.ParentRelationship == "SubPlan" || c.ParentRelationship == "InitPlan" // EXISTS reads one row
+	// EXISTS reads one row. It is the only subquery whose plan returns no column.
+	return above || len(c.Output) == 0 && (c.ParentRelationship == "SubPlan" || c.ParentRelationship == "InitPlan")
 }
 
 // flatten lists the nodes in plan order, with their self cost, or self time, as Share. runs is how many times n runs,

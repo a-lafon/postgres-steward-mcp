@@ -190,6 +190,9 @@ func ParseError(err error) error {
 	if i := strings.LastIndex(text, "`: "); i >= 0 {
 		text = text[i+3:]
 	}
+	if strings.HasPrefix(text, "failed to parse as keyword/value") { // it names a word, which can be a part of the password
+		text = "it must be key=value pairs, with quotes around a value that holds a space"
+	}
 	return errors.New("parse database URI: " + text)
 }
 

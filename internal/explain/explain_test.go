@@ -173,6 +173,8 @@ func TestStoppedNodes(t *testing.T) {
 		return ran(n, rows, 1, 10)
 	}
 	limit := hypo.Node{NodeType: "Limit", PlanRows: 20}
+	whole := scan("InitPlan", 50000, 5)
+	whole.Output = []string{"id"}
 	for _, tt := range []struct {
 		name string
 		root *hypo.Node
@@ -187,8 +189,8 @@ func TestStoppedNodes(t *testing.T) {
 		{"not a sorted one", above(limit, 20, above(hypo.Node{NodeType: "Aggregate", Strategy: "Sorted"}, 20, scan("Outer", 50000, 30))), nil},
 		{"semi join: one match per row", above(hypo.Node{NodeType: "Nested Loop", JoinType: "Semi"}, 1, scan("Inner", 50000, 1)), nil},
 		{"inner join: every match", above(hypo.Node{NodeType: "Nested Loop", JoinType: "Inner"}, 1, scan("Inner", 50000, 1)), []string{few, off}},
-		{"merge join: up to the end of the other side", above(hypo.Node{NodeType: "Merge Join"}, 1, scan("Outer", 50000, 1)), nil},
 		{"EXISTS", above(hypo.Node{NodeType: "Result"}, 1, scan("InitPlan", 50000, 1)), nil},
+		{"CTE, ARRAY or NOT IN: every row", above(hypo.Node{NodeType: "Result"}, 1, whole), []string{few, off}},
 	} {
 		var got []string
 		for line := range strings.Lines(report(tt.root, true)) {
