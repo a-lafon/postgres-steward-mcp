@@ -4,6 +4,7 @@ package main
 const usage = `Usage: postgres-steward-mcp [flags] [DATABASE_URI]
        postgres-steward-mcp setup [flags] [DATABASE_URI]   register the server and the skills with your AI clients (setup --help)
        postgres-steward-mcp role [flags]                   print the SQL script that creates the role of the server (role --help)
+       postgres-steward-mcp check [flags] [DATABASE_URI]   print what the role can do, the slow queries and the missing indexes (check --help)
 
 MCP server for one PostgreSQL database. The URI can also be set in DATABASE_URI.
 Flags can come before or after the URI, as --name=value or --name value.
@@ -31,4 +32,22 @@ Flags:
   --sse-port           alias of --port
   --version            print the version and exit
   -h, --help           print this help and exit
+`
+
+// checkUsage is printed by check --help.
+const checkUsage = `Usage: postgres-steward-mcp check [flags] [DATABASE_URI]
+
+Checks a database from a terminal, without an AI client. It prints:
+  1. what the role of the URI can read and write
+  2. the health of the database
+  3. the three queries that took the most time
+  4. the indexes that would make the frequent slow queries faster
+
+It changes nothing in the database, and sends nothing anywhere else. Parts 3 and 4 need the extension
+pg_stat_statements, and part 4 also needs hypopg: without them, the part says what to install.
+
+The URI can also be set in DATABASE_URI. The flags are those of the server (postgres-steward-mcp --help);
+--tools and the flags of the HTTP transports have no effect here.
+
+Exit status: 0 when the checks ran, whatever they found, 1 when the database did not answer, 2 on a wrong command line.
 `

@@ -68,7 +68,7 @@ One line per package under `cmd/` and `internal/`. `cmd/postgres-steward-mcp/doc
 
 | Package | Owns |
 |---|---|
-| `cmd/postgres-steward-mcp` | The binary: `main`, version, the `setup` and `role` dispatch, the `--require-observer` check, the transport choice, and `tools.go`, the list of tool packages to register. |
+| `cmd/postgres-steward-mcp` | The binary: `main`, version, the `setup` and `role` dispatch, the `check` subcommand, the `--require-observer` check, the transport choice, and `tools.go`, the list of tool packages to register. |
 | `internal/config` | The command line and environment turned into a validated `Config`. |
 | `internal/db` | The only holder of a database connection: a lazy bounded pool, the read-only and read-write transaction runners, session settings, connection cleanup, the role audit with the count of tables the role reads, and the version check of pg_stat_statements with its messages. |
 | `internal/explain` | The `explain_query` tool: plan summary, verbose plan, hypothetical indexes, always in a rolled-back read-only transaction, through the function gate in restricted mode. |

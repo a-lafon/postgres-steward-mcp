@@ -8,11 +8,11 @@ import (
 )
 
 func TestHelpPrintsUsageAndExitsZero(t *testing.T) {
-	for _, arg := range []string{"--help", "-h", "-help"} {
+	for args, want := range map[string]string{"--help": usage, "-h": usage, "-help": usage, "check --help": checkUsage, "check -h": checkUsage} {
 		var out, errOut bytes.Buffer
-		code := run(context.Background(), []string{arg}, func(string) string { return "" }, &out, &errOut)
-		if code != 0 || errOut.Len() != 0 || out.String() != usage {
-			t.Errorf("%s: code %d, stdout %q, stderr %q", arg, code, out.String(), errOut.String())
+		code := run(context.Background(), strings.Fields(args), func(string) string { return "" }, &out, &errOut)
+		if code != 0 || errOut.Len() != 0 || out.String() != want {
+			t.Errorf("%s: code %d, stdout %q, stderr %q", args, code, out.String(), errOut.String())
 		}
 	}
 }

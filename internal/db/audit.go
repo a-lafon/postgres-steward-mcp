@@ -165,20 +165,7 @@ func (d *DB) startAudit() {
 func (d *DB) runAudit() {
 	ctx, cancel := context.WithTimeout(context.Background(), auditTimeout)
 	defer cancel()
-	var lines []string
-	err := d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
-		a, err := ReadAccess(ctx, tx)
-		if err != nil {
-			return err
-		}
-		lines = []string{a.String()}
-		if w := a.UncountedWarning(); w != "" {
-			lines = append(lines, w)
-		}
-		warnings, _, err := AuditRole(ctx, tx)
-		lines = append(lines, warnings...)
-		return err
-	})
+	lines, _, err := d.Audit(ctx)
 	if err == nil {
 		log.Print(strings.Join(lines, "\n"))
 		return
@@ -190,6 +177,25 @@ func (d *DB) runAudit() {
 		d.auditFailed.Do(func() { log.Printf("WARNING: role audit failed: %v", err) })
 	}
 	d.audited.Store(false)
+}
+
+// Audit returns the lines that describe the role of d: what it reads, then the warnings. writes is the one of AuditRole.
+func (d *DB) Audit(ctx context.Context) (lines []string, writes bool, err error) {
+	err = d.ReadOnly(ctx, func(ctx context.Context, tx pgx.Tx) error {
+		a, err := ReadAccess(ctx, tx)
+		if err != nil {
+			return err
+		}
+		lines = []string{a.String()}
+		if w := a.UncountedWarning(); w != "" {
+			lines = append(lines, w)
+		}
+		var warnings []string
+		warnings, writes, err = AuditRole(ctx, tx)
+		lines = append(lines, warnings...)
+		return err
+	})
+	return lines, writes, err
 }
 
 // Access is what the role reads of the user tables and views of the database: the columns of readAccessSQL.
