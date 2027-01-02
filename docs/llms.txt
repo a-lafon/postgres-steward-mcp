@@ -2,7 +2,7 @@
 
 > Open-source PostgreSQL MCP server for Claude Code, Codex, Cursor and any MCP client. Read-only by default, for production databases: slow queries, index tests, locks, health. MIT license. Install: `npx -y postgres-steward-mcp setup`. Repository: https://github.com/a-lafon/postgres-steward-mcp
 
-PostgreSQL 14 to 18. Ten tools: list_schemas, list_objects, get_object_details, execute_sql, explain_query, get_top_queries, analyze_db_health, analyze_query_indexes, analyze_workload_indexes, analyze_locks. Restricted mode, the default, accepts one read-only statement per call; the `role` command prints the SQL of a role with no write privilege that reads only the tables you name.
+PostgreSQL 14 to 19. Ten tools: list_schemas, list_objects, get_object_details, execute_sql, explain_query, get_top_queries, analyze_db_health, analyze_query_indexes, analyze_workload_indexes, analyze_locks. Restricted mode, the default, accepts one read-only statement per call; the `role` command prints the SQL of a role with no write privilege that reads only the tables you name.
 
 ## Guides
 
