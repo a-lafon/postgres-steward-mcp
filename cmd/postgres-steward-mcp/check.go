@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"strings"
+	"unicode"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -36,6 +37,8 @@ func check(ctx context.Context, cfg *config.Config, d *db.DB, stdout, stderr io.
 		return 1
 	}
 
+	show := func(title, text string) { _, _ = fmt.Fprintf(stdout, "== %s\n%s\n", title, harmless(text)) }
+
 	lines, writes, err := d.Audit(ctx)
 	if err != nil {
 		return fail(err)
@@ -43,7 +46,7 @@ func check(ctx context.Context, cfg *config.Config, d *db.DB, stdout, stderr io.
 	if !writes {
 		lines = append(lines, "role "+d.Role()+": writes to no table or view")
 	}
-	_, _ = fmt.Fprintf(stdout, "== What this role can do\n%s\n", strings.Join(lines, "\n"))
+	show("What this role can do", strings.Join(lines, "\n"))
 
 	cfg.Tools = config.Groups // --tools chooses what an agent sees
 	reg := server.New(cfg, d, version)
@@ -67,7 +70,19 @@ func check(ctx context.Context, cfg *config.Config, d *db.DB, stdout, stderr io.
 		if strings.Contains(text, "CREATE INDEX ") { // a person may paste it as it is
 			text += "\n-- On a table in use, write CREATE INDEX CONCURRENTLY: a plain CREATE INDEX blocks the writes until it ends."
 		}
-		_, _ = fmt.Fprintf(stdout, "\n== %s\n%s\n", part.title, text)
+		_, _ = fmt.Fprintln(stdout)
+		show(part.title, text)
 	}
 	return 0
+}
+
+// harmless replaces the control characters of text, other than the ends of its lines, with U+FFFD: a name or a query of
+// the database must not drive the terminal.
+func harmless(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) && r != '\n' {
+			return unicode.ReplacementChar
+		}
+		return r
+	}, text)
 }
