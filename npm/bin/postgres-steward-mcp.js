@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Runs the binary of the platform package npm installed as an optional dependency.
-const { spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 
 const pkg = `postgres-steward-mcp-${process.platform}-${process.arch}`;
 let bin;
@@ -14,9 +14,11 @@ try {
   process.exit(1);
 }
 // The variable tells setup to register this npm package (npx) rather than the path of a cached binary.
-const r = spawnSync(bin, process.argv.slice(2), {
+const child = spawn(bin, process.argv.slice(2), {
   stdio: "inherit",
   env: { ...process.env, POSTGRES_STEWARD_MCP_LAUNCHER: "npm" },
 });
-if (r.error) throw r.error;
-process.exit(r.status ?? 1);
+// A signal sent to this process alone would leave the server running.
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
+child.on("error", (err) => { throw err; });
+child.on("exit", (code) => process.exit(code ?? 1));

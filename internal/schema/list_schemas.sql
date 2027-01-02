@@ -1,9 +1,9 @@
--- User schemas first, then system schemas, each by name. Counts ordinary and partitioned tables of user schemas only.
+-- User schemas first, then system schemas, each by name. Counts ordinary, partitioned and foreign tables of user schemas only.
 SELECT n.nspname::text AS schema_name,
        pg_get_userbyid(n.nspowner)::text AS owner,
        s.type,
        CASE WHEN s.type = 'user'
-            THEN (SELECT count(*) FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p'))
+            THEN (SELECT count(*) FROM pg_class c WHERE c.relnamespace = n.oid AND c.relkind IN ('r', 'p', 'f'))
        END AS tables,
        coalesce(has_schema_privilege(n.oid, 'USAGE'), false) AS readable,
        current_user::text AS role

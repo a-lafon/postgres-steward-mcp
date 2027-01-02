@@ -62,6 +62,9 @@ func rowsText(rows *int64) string {
 func tableLines(d objectDetails, maxCell int) []string {
 	r := d.Relation
 	head := fmt.Sprintf("table %s.%s", d.Schema, d.Name)
+	if r.Kind == "f" {
+		head = "foreign " + head
+	}
 	if r.ParentName != "" {
 		head += fmt.Sprintf(" (partition of %s %s)", qualify(d.Schema, string(r.ParentSchema), string(r.ParentName)), r.Bound)
 	}
@@ -180,6 +183,11 @@ func columnLine(schema string, c column, pk bool, fk constraint, maxCell int) st
 		if a, ok := fkActions[fk.OnUpdate]; ok {
 			line += " ON UPDATE " + a
 		}
+		for _, state := range []string{" NOT VALID", " NOT ENFORCED"} { // the older rows, or all of them, can break the key
+			if strings.HasSuffix(fk.Def, state) {
+				line += state
+			}
+		}
 	}
 	return line + commentSuffix(c.Comment, maxCell)
 }
@@ -227,7 +235,11 @@ func sequenceLine(d objectDetails) string {
 	}
 	last := "last value unknown"
 	if s.LastValue != nil {
-		last = fmt.Sprintf("last value %d (%s used)", *s.LastValue, sequenceUsed(*s.LastValue, s.Min, s.Max, s.Increment))
+		lo, hi, of := s.Min, s.Max, ""
+		if s.ColumnMax != nil && (*s.ColumnMax < hi || *s.ColumnMin > lo) {
+			lo, hi, of = max(lo, *s.ColumnMin), min(hi, *s.ColumnMax), " of what its column can hold"
+		}
+		last = fmt.Sprintf("last value %d (%s used%s)", *s.LastValue, sequenceUsed(*s.LastValue, lo, hi, s.Increment), of)
 	}
 	line := fmt.Sprintf("sequence %s.%s: %s, start %d, increment %d, min %d, max %d, %s, %s",
 		d.Schema, d.Name, s.DataType, s.Start, s.Increment, s.Min, s.Max, cycle, last)

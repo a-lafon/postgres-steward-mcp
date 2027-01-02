@@ -94,6 +94,10 @@ func TestCheckRefuses(t *testing.T) {
 		{"activity:pg_stat_statements", texts, []string{"SELECT query FROM public.pg_stat_statements", "SELECT * FROM pg_stat_statements(true)"}},
 		{"activity:pg_stat_monitor", texts, []string{"SELECT query FROM pg_stat_monitor"}},
 		{"activity:pg_qualstats_pretty", texts, []string{"SELECT * FROM pg_qualstats_pretty"}},
+		{"activity:citus_stat_activity", sessions, []string{"SELECT query FROM citus_stat_activity"}},
+		{"activity:citus_dist_stat_activity", sessions, []string{"SELECT query FROM pg_catalog.citus_dist_stat_activity"}},
+		{"activity:citus_lock_waits", sessions, []string{"SELECT blocked_statement FROM citus_lock_waits"}},
+		{"activity:citus_stat_statements", texts, []string{"SELECT query FROM citus_stat_statements"}},
 	} {
 		_, name, _ := strings.Cut(tt.rule, ":")
 		for _, sql := range tt.sqls {

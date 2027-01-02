@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
@@ -48,10 +49,34 @@ func measure(n *hypo.Node, analyze bool) float64 {
 	return n.TotalCost
 }
 
-// flatten lists the nodes in plan order, with their self cost, or self time, as Share. processes is the count of
-// workers plus the leader of the nearest Gather ancestor, 1 when there is none.
-func flatten(n *hypo.Node, processes float64, analyze bool) []shown {
-	self := measure(n, analyze)
+// repeats returns how many times one run of n runs its child c, whose cost is that of one run. EXPLAIN does not give the
+// rows that a filter reads: a subquery in it gets no limit here.
+func repeats(n, c *hypo.Node) float64 {
+	switch c.ParentRelationship {
+	case "Inner":
+		// Only a nested loop runs its inner side again, and a Materialize keeps the rows of its first run.
+		if i := slices.IndexFunc(n.Plans, func(o *hypo.Node) bool { return o.ParentRelationship == "Outer" }); i >= 0 &&
+			n.NodeType == "Nested Loop" && c.NodeType != "Materialize" {
+			return n.Plans[i].PlanRows
+		}
+	case "SubPlan":
+		// One that runs once and keeps its rows is written "(hashed SubPlan 1)".
+		call := "(" + c.SubplanName + ")"
+		if strings.Contains(n.Filter+n.JoinFilter, call) {
+			return math.Inf(1)
+		}
+		if strings.Contains(strings.Join(n.Output, " "), call) {
+			return n.PlanRows
+		}
+	}
+	return 1
+}
+
+// flatten lists the nodes in plan order, with their self cost, or self time, as Share. runs is how many times n runs,
+// always 1 with analyze, whose time counts every run. processes is the count of workers plus the leader of the nearest
+// Gather ancestor, 1 when there is none.
+func flatten(n *hypo.Node, runs, processes float64, analyze bool) []shown {
+	self := measure(n, analyze) * runs
 	rows := n.PlanRows
 	if n.ParallelAware {
 		rows *= processes
@@ -61,8 +86,13 @@ func flatten(n *hypo.Node, processes float64, analyze bool) []shown {
 	}
 	var below []shown
 	for _, c := range n.Plans {
-		self -= measure(c, analyze)
-		below = append(below, flatten(c, processes, analyze)...)
+		cost, again := measure(c, analyze)*runs, 1.0
+		if !analyze && cost > 0 {
+			// A later run can cost less than the first: never charge more than the cost that n has left.
+			again = max(min(repeats(n, c), self/cost), 1)
+		}
+		self -= cost * again
+		below = append(below, flatten(c, runs*again, processes, analyze)...)
 	}
 	return append([]shown{{Node: n, Rows: rows, Actual: n.ActualRows * n.Loops, Share: max(self, 0)}}, below...)
 }
@@ -70,7 +100,7 @@ func flatten(n *hypo.Node, processes float64, analyze bool) []shown {
 // weigh selects the nodes that carry at least 10 % of the cost (or time), at most 5, largest first; the largest
 // alone when none reaches 10 %.
 func weigh(root *hypo.Node, analyze bool) []shown {
-	nodes := flatten(root, 1, analyze)
+	nodes := flatten(root, 1, 1, analyze)
 	var sum float64
 	for _, s := range nodes {
 		sum += s.Share
@@ -127,12 +157,15 @@ func addWarnings(nodes []shown, analyze bool, tuples map[string]float64) {
 		s := &nodes[i]
 		n := s.Node
 		warn := func(text string, args ...any) { s.Warnings = append(s.Warnings, fmt.Sprintf(text, args...)) }
-		rows := s.Rows
-		if analyze {
+		rows, each := s.Rows, ""
+		switch {
+		case n.Loops > 1 && !n.ParallelAware: // every loop reads the whole table; those of a parallel scan share one read
+			rows, each = n.ActualRows, " per loop"
+		case analyze:
 			rows = s.Actual
 		}
 		if t := tuples[table(n)]; isFilteredSeqScan(n) && t >= seqScanRows && rows <= t*seqScanFrac {
-			warn("sequential scan of ~%s rows returns ~%s; an index on the filtered columns may help", approx(t), approx(rows))
+			warn("sequential scan of ~%s rows returns ~%s%s; an index on the filtered columns may help", approx(t), approx(rows), each)
 		}
 		// Plan Rows and Actual Rows are both per loop: compare them as is, not the loop total of Actual.
 		hi, lo := max(n.PlanRows, n.ActualRows), min(n.PlanRows, n.ActualRows)
@@ -157,7 +190,7 @@ func approx(f float64) string { return format.Approx(int64(math.Round(f))) }
 
 // usedIndexes returns the names of the hypothetical indexes that the plan scans, in creation order.
 func usedIndexes(p *hypo.Plan) (used []string) {
-	nodes := flatten(p.Root, 1, false)
+	nodes := flatten(p.Root, 1, 1, false)
 	for _, name := range p.Indexes {
 		if slices.ContainsFunc(nodes, func(s shown) bool { return s.Node.Index == name }) {
 			used = append(used, name)

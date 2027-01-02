@@ -3,6 +3,7 @@
 SELECT c.relname::text AS name,
        CASE WHEN c.relkind = 'p'
             THEN 'partitioned (' || (SELECT count(*) FROM pg_partition_tree(c.oid) t WHERE t.isleaf) || ' partitions)'
+            WHEN c.relkind = 'f' THEN 'foreign table'
             ELSE 'table'
        END AS kind,
        CASE WHEN c.relkind = 'p'
@@ -18,6 +19,6 @@ SELECT c.relname::text AS name,
        current_user::text AS role
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
-WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND NOT c.relispartition
+WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'f') AND NOT c.relispartition
 ORDER BY c.relname COLLATE "C"
 LIMIT $2

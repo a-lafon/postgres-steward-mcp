@@ -10,9 +10,10 @@ WITH st AS (
             WHEN NOT pg_is_in_recovery() THEN NULL
             WHEN pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() THEN 0
             ELSE EXTRACT(EPOCH FROM now() - pg_last_xact_replay_timestamp())
-        END::float8 AS lag
+        END::float8 AS lag,
+        EXTRACT(EPOCH FROM current_setting('recovery_min_apply_delay')::interval)::float8 AS delay
 )
-SELECT st.replica, st.replicas, st.slots, st.lag,
+SELECT st.replica, st.replicas, st.slots, st.lag, st.delay,
     s.slot_name, s.slot_type, s.database
 FROM st
 LEFT JOIN pg_replication_slots s ON NOT s.active

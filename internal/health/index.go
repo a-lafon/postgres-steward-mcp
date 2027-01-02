@@ -27,7 +27,7 @@ var unusedIndexesSQL string
 // indexInfo is one index of a user schema, as listed by indexes.sql.
 type indexInfo struct {
 	Schema, Table, Name, Using string
-	Columns, KeyOpts           []string // KeyOpts: per key column, operator class/collation/options
+	Columns, Included, KeyOpts []string // Included: INCLUDE columns; KeyOpts: per key column, operator class/collation/options
 	Unique, Primary, Valid     bool
 	Exprs, Pred                string
 	Root                       string // schema.name of the partition tree root, empty outside a partition tree
@@ -84,10 +84,16 @@ func checkIndex(ctx context.Context, tx pgx.Tx) (result, error) {
 	return res, err
 }
 
-// duplicateIndexes applies crystaldba's algorithm: a valid, non-unique, non-primary index is unneeded when another
-// valid index of the same table has the same access method, expressions and predicate and starts with the same
-// columns, operator classes, collations and sort options. When both have the same columns, the one with the
-// greater name is the unneeded one, unless the other is unique or primary.
+// covers reports whether ix does all that other does for a query: it has the same access method, expressions and
+// predicate, starts with the same columns, operator classes, collations and sort options, and holds its INCLUDE columns.
+func (ix indexInfo) covers(other indexInfo) bool {
+	return ix.Using == other.Using && ix.Exprs == other.Exprs && ix.Pred == other.Pred &&
+		hasPrefix(ix.Columns, other.Columns) && hasPrefix(ix.KeyOpts, other.KeyOpts) &&
+		!slices.ContainsFunc(other.Included, func(c string) bool { return !slices.Contains(ix.Columns, c) && !slices.Contains(ix.Included, c) })
+}
+
+// duplicateIndexes returns the valid, non-unique, non-primary indexes that another valid index of the same table covers.
+// When each covers the other, the one with the greater name is the unneeded one, unless the other is unique or primary.
 func duplicateIndexes(indexes []indexInfo) []dupPair {
 	type table struct{ schema, name string }
 	byTable := map[table][]indexInfo{}
@@ -101,11 +107,10 @@ func duplicateIndexes(indexes []indexInfo) []dupPair {
 			continue
 		}
 		for _, cov := range byTable[table{ix.Schema, ix.Table}] {
-			if !cov.Valid || cov.Name == ix.Name || cov.Using != ix.Using || cov.Exprs != ix.Exprs || cov.Pred != ix.Pred ||
-				!hasPrefix(cov.Columns, ix.Columns) || !hasPrefix(cov.KeyOpts, ix.KeyOpts) {
+			if !cov.Valid || cov.Name == ix.Name || !cov.covers(ix) {
 				continue
 			}
-			if len(cov.Columns) != len(ix.Columns) || ix.Name > cov.Name || cov.Primary || cov.Unique {
+			if !ix.covers(cov) || ix.Name > cov.Name || cov.Primary || cov.Unique {
 				out = append(out, dupPair{ix, cov})
 				break
 			}

@@ -16,7 +16,9 @@ SELECT
     -- Share of the range consumed: from min toward max when ascending, from max toward min when descending.
     -- A column type can narrow the range to one value or to none at all (every nextval overflows the column):
     -- such a sequence is full by definition, and dividing by its width would fail the whole check.
-    CASE WHEN b.max_value <= b.min_value THEN 1.0
+    -- One that starts again at its end never fills up, unless the column overflows first.
+    CASE WHEN s.cycle AND b.max_value = s.max_value AND b.min_value = s.min_value THEN 0.0
+        WHEN b.max_value <= b.min_value THEN 1.0
         WHEN s.increment_by > 0
         THEN (s.last_value::float8 - b.min_value::float8) / (b.max_value::float8 - b.min_value::float8)
         ELSE (b.max_value::float8 - s.last_value::float8) / (b.max_value::float8 - b.min_value::float8)

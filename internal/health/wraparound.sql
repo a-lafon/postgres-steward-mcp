@@ -6,6 +6,6 @@ SELECT
 FROM pg_class c
 INNER JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
 LEFT JOIN pg_class t ON c.reltoastrelid = t.oid
-WHERE c.relkind = 'r'
+WHERE c.relkind IN ('r', 'm')
     AND ($1::bigint - GREATEST(AGE(c.relfrozenxid), AGE(t.relfrozenxid))) < $2::bigint
 ORDER BY 3, 1, 2

@@ -65,15 +65,17 @@ func TestRender(t *testing.T) {
 	}{
 		{indexResult{Large: 4}, "OK (bloat checked on 4 btree indexes of 100 MB or more, none wastes 100 MB)"},
 		{indexResult{Duplicates: []dupPair{{onPartition, covering}}}, "! duplicate: s.p1_id_idx (id) covered by s.fk_p1 (id)"},
+		{indexResult{Duplicates: []dupPair{{indexInfo{Schema: "s", Name: "i1", Columns: []string{"a"}},
+			indexInfo{Schema: "s", Name: "i2", Columns: []string{"a"}, Included: []string{"b", "c"}}}}}, "! duplicate: s.i1 (a) covered by s.i2 (a) INCLUDE (b, c)"},
 		{indexResult{Unused: unused[:3]}, "! rarely used (<= 50 scans, over up to 5 days since 2026-10-23 08:00 UTC): 3 indexes, 4.0 kB: " +
 			"s.<partition>_a_idx (2 partitions of s.p) 2.0 kB 3 scans, s.i0 2.0 kB 1 scan"},
 		{indexResult{Unused: unused[2:]}, "! rarely used (<= 50 scans, over up to 1 day since 2026-10-23 08:00 UTC): 14 indexes, 2.0 kB: " +
 			"s.i0 2.0 kB 1 scan, s.i1 0 bytes 0 scans, s.i2 0 bytes 0 scans, s.i3 0 bytes 0 scans, s.i4 0 bytes 0 scans, " +
 			"s.i5 0 bytes 0 scans, s.i6 0 bytes 0 scans, s.i7 0 bytes 0 scans, s.i8 0 bytes 0 scans, s.i9 0 bytes 0 scans, …"},
-		{connectionResult{Total: 500, IdleInTx: 100}, "OK (cluster: 500 total, 100 idle in transaction)"},
-		{connectionResult{Total: 501, IdleInTx: 100}, "! 501 connections (threshold 500)"},
-		{connectionResult{Total: 501, IdleInTx: 101}, "! 501 connections (threshold 500)\n! 101 idle in transaction (threshold 100)"},
-		{connectionResult{Total: 500, IdleInTx: 101}, "! 101 idle in transaction (threshold 100)"},
+		{connectionResult{Total: 400, Limit: 500, IdleInTx: 100}, "OK (cluster: 400 of 500 client connections used, 100 idle in transaction)"},
+		{connectionResult{Total: 401, Limit: 500, IdleInTx: 101}, "! 401 of 500 client connections used (threshold 80%; " +
+			"the limit is max_connections minus the reserved ones)\n! 101 idle in transaction (threshold 100)"},
+		{connectionResult{Total: 400, Limit: 500, IdleInTx: 101}, "! 101 idle in transaction (threshold 100)"},
 		{vacuumResult{wraparound, []deadRowsTable{{"s", "t", 1, 3, &since, since}}}, ten + "\n! … and 3 more wraparound\n" +
 			"! dead rows: s.t 25.0% (1 dead, 3 live), last vacuum 2026-10-23 08:00 UTC"},
 		{sequenceResult{Readable: 2}, "OK"},
@@ -83,6 +85,8 @@ func TestRender(t *testing.T) {
 		{replicationResult{Replica: true, Streaming: true}, "OK (replica, streaming)"},
 		{replicationResult{Replica: true, Streaming: true, Lag: new(0.0)}, "OK (replica, streaming, lag 0)"},
 		{replicationResult{Replica: true, Streaming: true, Lag: new(6.1)}, "OK (replica, streaming, lag 6.1 s)"},
+		{replicationResult{Replica: true, Streaming: true, Lag: new(7200.0)}, "! replica is 7200.0 s behind its primary (threshold 300.0 s)"},
+		{replicationResult{Replica: true, Streaming: true, Lag: new(3700.0), Delay: 3600}, "OK (replica, streaming, lag 3700.0 s)"},
 		{replicationResult{Replica: true, ReceiverErr: &pgconn.PgError{Code: "0A000"}}, "OK (replica, receiver state not available: 0A000)"},
 		{bufferResult{Indexes: new(0.99)}, "OK (cache hit 99.0% indexes)"},
 		{bufferResult{Tables: new(0.9)}, "! table cache hit 90.0% (below 95%)"},
@@ -125,6 +129,7 @@ func TestDuplicateIndexes(t *testing.T) {
 	invalid := func(ix *indexInfo) { ix.Valid = false }
 	hash := func(ix *indexInfo) { ix.Using = "hash" }
 	partial := func(ix *indexInfo) { ix.Pred = "(x > 0)" }
+	include := func(cols string) func(*indexInfo) { return func(ix *indexInfo) { ix.Included = strings.Fields(cols) } }
 	expr := func(e string) func(*indexInfo) { return func(ix *indexInfo) { ix.Exprs = e } }
 	key := func(opts string) func(*indexInfo) { return func(ix *indexInfo) { ix.KeyOpts = []string{opts} } }
 	for _, tt := range []struct {
@@ -149,6 +154,11 @@ func TestDuplicateIndexes(t *testing.T) {
 		{"other operator class", []indexInfo{idx("k1", "a", key("2/0/0")), idx("k2", "a", key("1/0/0"))}, ""},
 		{"other order", []indexInfo{idx("k1", "a", key("1/0/1")), idx("k2", "a", key("1/0/0"))}, ""},
 		{"other collation", []indexInfo{idx("k1", "a", key("1/950/0")), idx("k2", "a", key("1/0/0"))}, ""},
+		{"the INCLUDE columns make the better index", []indexInfo{idx("i1", "a"), idx("i2", "a", include("b"))}, "i1>i2"},
+		{"INCLUDE columns held as keys", []indexInfo{idx("i1", "a", include("c b")), idx("i2", "a b", include("c"))}, "i1>i2"},
+		{"other INCLUDE columns", []indexInfo{idx("i1", "a", include("b")), idx("i2", "a", include("c"))}, ""},
+		{"a unique index without the INCLUDE columns", []indexInfo{idx("i1", "a", include("b")), idx("u", "a", unique)}, ""},
+		{"same INCLUDE columns: the greater name", []indexInfo{idx("i1", "a", include("b c")), idx("i2", "a", include("c b"))}, "i2>i1"},
 		{"sorted by columns", []indexInfo{idx("i1", "b"), idx("i2", "b"), idx("i3", "a"), idx("i4", "a")}, "i4>i3 i2>i1"},
 	} {
 		var got []string

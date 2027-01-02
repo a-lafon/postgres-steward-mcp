@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -17,19 +18,20 @@ import (
 	"github.com/a-lafon/postgres-steward-mcp/internal/server"
 )
 
-// Thresholds, taken from crystaldba/postgres-mcp 0.3.0 except the dead rows ones. They are variables so that
-// integration tests can lower them: the bloat and wraparound traps are too costly to build for real.
+// Thresholds, several of them taken from crystaldba/postgres-mcp 0.3.0. They are variables so that integration tests can
+// lower them: the bloat and wraparound traps are too costly to build for real.
 var (
-	bloatMinBytes     int64 = 104857600
-	unusedMaxScans    int64 = 50
-	maxConnections    int64 = 500
-	maxIdleInTx       int64 = 100
-	xidMax            int64 = 2146483648
-	xidThreshold      int64 = 10000000
-	deadMinRows       int64 = 10000
-	deadMinRatio            = 0.20
-	seqThreshold            = 0.90
-	cacheHitThreshold       = 0.95
+	bloatMinBytes      int64 = 104857600
+	unusedMaxScans     int64 = 50
+	maxConnectionsUsed       = 0.80
+	maxIdleInTx        int64 = 100
+	xidMax             int64 = 2146483648
+	xidThreshold       int64 = 500000000 // VACUUM drops its other work to hurry, vacuum_failsafe_age, at about 550 million
+	deadMinRows        int64 = 10000
+	deadMinRatio             = 0.20
+	seqThreshold             = 0.90
+	cacheHitThreshold        = 0.95
+	maxLag                   = 5 * time.Minute
 )
 
 const toolDescription = `Analyzes database health. health_type is one check, a comma-separated list of them, or all (the default):

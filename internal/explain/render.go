@@ -88,7 +88,7 @@ func nodeLine(s shown, analyze bool) string {
 		fmt.Fprintf(&b, ": %s of cost, rows %s", format.Percent(s.Share), approx(s.Rows))
 	}
 	if n.RowsRemovedByFilter != nil {
-		b.WriteString(", removed by filter " + approx(*n.RowsRemovedByFilter))
+		b.WriteString(", removed by filter " + approx(*n.RowsRemovedByFilter*n.Loops)) // given per loop
 	}
 	for _, e := range []struct{ label, expr string }{
 		{"filter", n.Filter}, {"index cond", n.IndexCond}, {"hash cond", n.HashCond},

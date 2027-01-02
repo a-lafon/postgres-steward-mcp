@@ -82,6 +82,7 @@ type sequenceInfo struct {
 	Cycle                                bool
 	LastValue                            *int64
 	OwnerSchema, OwnerTable, OwnerColumn zeronull.Text
+	ColumnMin, ColumnMax                 *int64 // range of the owning column, nil unless smallint or integer
 }
 
 type extensionInfo struct {
@@ -113,7 +114,7 @@ var relkinds = map[string]struct{ name, objectType string }{
 	"S": {"a sequence", "sequence"},
 	"i": {"an index", ""},
 	"I": {"an index", ""},
-	"f": {"a foreign table", ""},
+	"f": {"a foreign table", "table"},
 	"c": {"a composite type", ""},
 	"t": {"a TOAST table", ""},
 }
