@@ -36,7 +36,7 @@ Postgres Steward works on both. Its `role` command prints the script of a role t
 
 ### Can the agent change or delete data?
 
-Not by default. On every change to the project, [a list of attack statements](https://github.com/a-lafon/postgres-steward-mcp/blob/main/testdata/safesql/attacks.sql), from a `DELETE` hidden in a `WITH` to `COMMIT; DROP TABLE`, is played on PostgreSQL 14 to 18, and each one must be refused, even for a superuser. Other servers had [flaws in their read-only mode](vulnerabilities/): their published forms are in that list.
+Not by default. On every change to the project, [a list of attack statements](https://github.com/a-lafon/postgres-steward-mcp/blob/main/testdata/safesql/attacks.sql), from a `DELETE` hidden in a `WITH` to `COMMIT; DROP TABLE`, is played on PostgreSQL 14 to 19, and each one must be refused, even for a superuser. Other servers had [flaws in their read-only mode](vulnerabilities/): their published forms are in that list.
 
 ### What is sent to the model provider?
 
@@ -44,7 +44,7 @@ Whatever a tool returns. With a role that reads no table, that is the schema, th
 
 ### Which clients and which versions of PostgreSQL?
 
-PostgreSQL 14 to 18. `setup` configures [Claude Code](claude-code/), [Codex](codex/), GitHub Copilot CLI and Gemini CLI. [Cursor, VS Code and Claude Desktop](cursor/) take a few lines of JSON.
+PostgreSQL 14 to 19. `setup` configures [Claude Code](claude-code/), [Codex](codex/), GitHub Copilot CLI and Gemini CLI. [Cursor, VS Code and Claude Desktop](cursor/) take a few lines of JSON.
 
 ### What does it cost?
 
