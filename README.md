@@ -292,6 +292,30 @@ printf '%s' "$PGPASSWORD" | npx -y postgres-steward-mcp setup --yes --password-s
 
 `setup` takes a `postgres://` URI. For a service name, or a project-level `.mcp.json`, configure the client by hand as below.
 
+## Check a database without an agent
+
+`check` prints a first diagnosis in the terminal. No AI client takes part, and nothing leaves your machine except the queries to your database, which change nothing in it:
+
+```sh
+npx -y postgres-steward-mcp check "$DATABASE_URL"
+```
+
+1. What the role of this URI can read and write.
+2. The health of the database.
+3. The three queries that took the most time.
+4. The indexes that would make the frequent slow queries faster.
+
+On [the example shop](examples/slow-queries/README.md), reduced to 2 million orders, the last part says:
+
+```
+== Indexes that would help
+Workload cost 981M → 109389.5 (-100.0%), 1 index, +78 MB, 45 ms
+#,cost_change,size,ddl
+1,-100.0%,78 MB,"CREATE INDEX ON shop.orders (customer_id, created_at);"
+```
+
+The gain is PostgreSQL's estimate, and no index is created. Parts 3 and 4 need `pg_stat_statements`, and part 4 also needs `hypopg`: without them, `check` says what to install. `check --help` lists the exit codes.
+
 ## Skills
 
 Four agent skills, in [`skills/`](skills), each a `SKILL.md` that the client loads only when a request matches it. They chain the server's tools in the order a DBA would and add the judgment the tools do not hold:

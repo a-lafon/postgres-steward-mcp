@@ -58,9 +58,13 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	help, checks := usage, len(args) > 0 && args[0] == "check"
+	if checks {
+		help, args = checkUsage, args[1:]
+	}
 	cfg, err := config.Parse(args, getenv)
 	if errors.Is(err, flag.ErrHelp) {
-		_, _ = fmt.Fprint(stdout, usage)
+		_, _ = fmt.Fprint(stdout, help)
 		return 0
 	}
 	if err != nil {
@@ -77,6 +81,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return 2
 	}
 	defer d.Close()
+	if checks {
+		return check(ctx, cfg, d, stdout, stderr)
+	}
 
 	_, _ = fmt.Fprintf(stderr, "postgres-steward-mcp %s: target %s, access mode %s, transport %s\n",
 		version, cfg.Redacted(), cfg.AccessMode, cfg.Transport)
