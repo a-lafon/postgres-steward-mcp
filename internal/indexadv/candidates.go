@@ -165,13 +165,9 @@ func owner(ref safesql.ColumnRef, tables map[relKey]*table) *table {
 }
 
 // collectUse reads the condition columns of the queries, notes their use and returns their tables.
-func collectUse(qs []*query, tables map[relKey]*table) (used []*table, err error) {
+func collectUse(qs []*query, tables map[relKey]*table) (used []*table) {
 	for _, q := range qs {
-		refs, err := safesql.Refs(q.SQL)
-		if err != nil {
-			return nil, fmt.Errorf("read columns of Q%d: %w", q.n, err)
-		}
-		for _, ref := range refs {
+		for _, ref := range q.refs {
 			t := owner(ref, tables)
 			if t == nil || t.cols[ref.Column].Long {
 				continue
@@ -187,7 +183,7 @@ func collectUse(qs []*query, tables map[relKey]*table) (used []*table, err error
 			c.queries = append(c.queries, q.n)
 		}
 	}
-	return used, nil
+	return used
 }
 
 // existingIndexes returns, per table OID, the column lists of its valid plain btree indexes.

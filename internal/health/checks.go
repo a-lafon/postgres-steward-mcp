@@ -123,11 +123,12 @@ type inactiveSlot struct{ Name, Type, Database zeronull.Text } // Database is ""
 type replicationResult struct {
 	Replica         bool
 	Streaming       bool     // replica only: the WAL receiver is streaming
-	Lag             *float64 // replica only, seconds; nil when unknown
+	Paused          bool     // replica only: someone paused the replay
+	Lag             *float64 // seconds, of the replica furthest behind on a primary; nil when unknown
 	Delay           float64  // recovery_min_apply_delay, the lag in seconds that was asked for
 	Replicas, Slots int64
 	Inactive        []inactiveSlot
-	ReceiverErr     error // replica only: why the receiver state could not be read; Streaming is then unknown
+	ReceiverErr     error // replica only: why the receiver state could not be read; Streaming and Paused are then unknown
 }
 
 func checkReplication(ctx context.Context, tx pgx.Tx) (result, error) {
@@ -147,7 +148,7 @@ func checkReplication(ctx context.Context, tx pgx.Tx) (result, error) {
 	// The receiver state runs under its own savepoint: Aurora refuses it, and the rest of the check still stands.
 	if res.Replica {
 		res.ReceiverErr = savepoint(ctx, tx, func(tx pgx.Tx) error {
-			return tx.QueryRow(ctx, walReceiverSQL).Scan(&res.Streaming)
+			return tx.QueryRow(ctx, walReceiverSQL).Scan(&res.Streaming, &res.Paused)
 		})
 	}
 	return res, ctx.Err() // a cancelled call is no failure of the receiver

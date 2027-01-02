@@ -79,12 +79,14 @@ func tableLines(d objectDetails, maxCell int) []string {
 
 	pk := map[string]bool{}
 	fk := map[string]constraint{} // the foreign key written on the line of its column
-	var foreignKeys, indexes, checks, partitions, references, triggers []string
+	var foreignKeys, indexes, checks, exclusions, partitions, references, triggers []string
 	for _, c := range d.Constraints {
 		line := c.Name + " " + format.Shorten(c.Def, maxCell*definitionCells)
 		switch {
 		case c.Type == "c":
 			checks = append(checks, line)
+		case c.Type == "x":
+			exclusions = append(exclusions, line)
 		case c.Type == "p" && len(c.Columns) == 1:
 			pk[c.Columns[0]] = true
 		case c.Type == "f" && len(c.Columns) == 1 && fk[c.Columns[0]].Name == "":
@@ -128,12 +130,13 @@ func tableLines(d objectDetails, maxCell int) []string {
 		references = append(references, qualify(d.Schema, ref.Schema, ref.Table)+columns)
 	}
 	for _, t := range d.Triggers {
-		triggers = append(triggers, t.Name+" "+triggerText(t.Type))
+		triggers = append(triggers, t.Name+" "+triggerText(t.Type)+triggerStates[t.Enabled])
 	}
 
 	lines = appendSection(lines, "foreign keys:", foreignKeys)
 	lines = appendSection(lines, "indexes:", indexes)
 	lines = appendSection(lines, "checks:", checks)
+	lines = appendSection(lines, "exclusion constraints:", exclusions)
 	lines = appendSection(lines, partitionsTitle, partitions)
 	if len(references) > 0 {
 		lines = append(lines, "referenced by: "+strings.Join(references, ", "))
@@ -191,6 +194,9 @@ func columnLine(schema string, c column, pk bool, fk constraint, maxCell int) st
 	}
 	return line + commentSuffix(c.Comment, maxCell)
 }
+
+// triggerStates names the pg_trigger.tgenabled codes of a trigger that an ordinary session does not fire.
+var triggerStates = map[string]string{"D": " DISABLED", "R": " ENABLED REPLICA"}
 
 // triggerText decodes pg_trigger.tgtype: timing, events and level. A table has no INSTEAD OF trigger.
 func triggerText(typ int32) string {

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/safesql"
 	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 )
 
@@ -31,6 +32,8 @@ func TestCandidates(t *testing.T) {
 		"SELECT * FROM b WHERE id = 1 AND a_id = 1":                                "b(a_id)* b(id,a_id)*", // the others exist
 		"SELECT * FROM c WHERE long = 'x' AND kind = 'k'":                          "c(kind)*",
 		"SELECT * FROM a JOIN t ON a.id = t.a JOIN c ON c.b_id = t.b":              "a(id)* c(b_id)* t(a)* t(b)* t(a,b)*",
+		"SELECT * FROM a JOIN b USING (id) JOIN c USING (b_id)":                    "a(id)* c(b_id)*", // b(id) exists
+		"WITH t AS (SELECT * FROM t WHERE a = 1) SELECT * FROM t WHERE b = 1":      "t(a)*",
 		"SELECT x FROM a WHERE id = 1":                                             "a(id)*", // not the select list
 		"SELECT * FROM a, b WHERE b.a_id = 1":                                      "b(a_id)*",
 		"SELECT * FROM a, b WHERE x = 1":                                           "a(x)*",
@@ -57,12 +60,12 @@ func TestCandidates(t *testing.T) {
 			}
 			var qs []*query
 			for i, sql := range strings.Split(sqls, ";") {
-				qs = append(qs, &query{SQL: sql, n: i + 1})
+				refs, err := safesql.Refs(sql)
+				test.NoErr(t, err)
+				qs = append(qs, &query{refs: refs, n: i + 1})
 			}
-			used, err := collectUse(qs, tables)
-			test.NoErr(t, err)
 			var got []string
-			for _, c := range candidates(used, existing) {
+			for _, c := range candidates(collectUse(qs, tables), existing) {
 				key := strings.TrimPrefix(c.key, "public.")
 				if c.together {
 					key += "*"

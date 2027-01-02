@@ -161,6 +161,48 @@ func TestAnalyzedNodes(t *testing.T) {
 			"   WARNING: row estimate off by 400x (estimated 0, actual 400 per loop); statistics may be stale")
 }
 
+// A node that ends before it has returned all its rows, as below a LIMIT, tells nothing of the rows that match.
+func TestStoppedNodes(t *testing.T) {
+	const few, off = "sequential scan of", "row estimate off"
+	scan := func(relationship string, planned, actual float64) *hypo.Node {
+		return ran(hypo.Node{NodeType: "Seq Scan", ParentRelationship: relationship, Schema: "public", Relation: "events", Filter: "(a = 1)", PlanRows: planned}, actual, 1, 10)
+	}
+	above := func(n hypo.Node, rows float64, plans ...*hypo.Node) *hypo.Node {
+		n.Plans = plans
+		n.PlanRows = cmp.Or(n.PlanRows, rows)
+		return ran(n, rows, 1, 10)
+	}
+	limit := hypo.Node{NodeType: "Limit", PlanRows: 20}
+	for _, tt := range []struct {
+		name string
+		root *hypo.Node
+		want []string // the warnings
+	}{
+		{"limit reached", above(limit, 20, scan("Outer", 50000, 20)), nil},
+		{"limit not reached: all the rows are read", above(limit, 3, scan("Outer", 50000, 3)), []string{few, off}},
+		{"more rows than estimated, in spite of the limit", above(limit, 20, above(hypo.Node{NodeType: "Unique"}, 20, scan("Outer", 50, 900))), []string{few, off}},
+		{"few rows match: the limit changes nothing", above(limit, 20, scan("Outer", 90, 20)), []string{few}},
+		{"a sort reads them all", above(limit, 20, above(hypo.Node{NodeType: "Sort"}, 20, scan("Outer", 50000, 30))), []string{few, off}},
+		{"so does a hash aggregate", above(limit, 20, above(hypo.Node{NodeType: "Aggregate", Strategy: "Hashed"}, 20, scan("Outer", 50000, 30))), []string{few, off}},
+		{"not a sorted one", above(limit, 20, above(hypo.Node{NodeType: "Aggregate", Strategy: "Sorted"}, 20, scan("Outer", 50000, 30))), nil},
+		{"semi join: one match per row", above(hypo.Node{NodeType: "Nested Loop", JoinType: "Semi"}, 1, scan("Inner", 50000, 1)), nil},
+		{"inner join: every match", above(hypo.Node{NodeType: "Nested Loop", JoinType: "Inner"}, 1, scan("Inner", 50000, 1)), []string{few, off}},
+		{"merge join: up to the end of the other side", above(hypo.Node{NodeType: "Merge Join"}, 1, scan("Outer", 50000, 1)), nil},
+		{"EXISTS", above(hypo.Node{NodeType: "Result"}, 1, scan("InitPlan", 50000, 1)), nil},
+	} {
+		var got []string
+		for line := range strings.Lines(report(tt.root, true)) {
+			if _, warning, ok := strings.Cut(line, "WARNING: "); ok {
+				got = append(got, warning)
+			}
+		}
+		test.Equal(t, len(got), len(tt.want), tt.name, " ", got)
+		for i, want := range tt.want {
+			test.Contains(t, got[i], want)
+		}
+	}
+}
+
 func TestUsedIndexes(t *testing.T) {
 	before := &hypo.Plan{Root: &hypo.Node{TotalCost: 5512.34}}
 	after := &hypo.Plan{Indexes: []string{"<1>a", "<2>b", "<3>c"}, Root: &hypo.Node{TotalCost: 82.1, Plans: []*hypo.Node{{Index: "<3>c"}, {Index: "<1>a"}}}}

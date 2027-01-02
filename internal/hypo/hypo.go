@@ -30,6 +30,7 @@ type Node struct {
 	ParentRelationship  string   `json:"Parent Relationship"`
 	SubplanName         string   `json:"Subplan Name"`
 	Output              []string `json:"Output"`
+	Strategy            string   `json:"Strategy"`
 	ParallelAware       bool     `json:"Parallel Aware"`
 	ScanDirection       string   `json:"Scan Direction"`
 	WorkersPlanned      int      `json:"Workers Planned"`

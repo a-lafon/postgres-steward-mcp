@@ -122,10 +122,7 @@ func (a *advisor) analyze(ctx context.Context, tx pgx.Tx, res *result, deadline 
 		return nil
 	}
 
-	used, err := collectUse(res.Queries, tables)
-	if err != nil {
-		return err
-	}
+	used := collectUse(res.Queries, tables)
 	if len(used) == 0 {
 		res.NoColumns = true
 		return nil

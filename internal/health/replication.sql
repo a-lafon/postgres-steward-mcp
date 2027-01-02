@@ -1,13 +1,14 @@
 -- Role, replica and slot counts and lag, with one row per inactive slot (or one row with a NULL slot).
--- On a replica, lag is 0 when receive and replay positions are equal. The receiver state is read apart, by
+-- On a replica, lag is 0 when receive and replay positions are equal. On a primary, it is that of the replica furthest
+-- behind, and pg_basebackup is not a replica. The receiver state is read apart, by
 -- wal_receiver.sql, on a replica only: Aurora refuses pg_stat_wal_receiver, and the slots must still be shown.
 WITH st AS (
     SELECT
         pg_is_in_recovery() AS replica,
-        (SELECT count(*) FROM pg_stat_replication) AS replicas,
+        (SELECT count(*) FROM pg_stat_replication WHERE state IS DISTINCT FROM 'backup') AS replicas,
         (SELECT count(*) FROM pg_replication_slots) AS slots,
         CASE
-            WHEN NOT pg_is_in_recovery() THEN NULL
+            WHEN NOT pg_is_in_recovery() THEN (SELECT EXTRACT(EPOCH FROM max(replay_lag)) FROM pg_stat_replication)
             WHEN pg_last_wal_receive_lsn() = pg_last_wal_replay_lsn() THEN 0
             ELSE EXTRACT(EPOCH FROM now() - pg_last_xact_replay_timestamp())
         END::float8 AS lag,

@@ -2,6 +2,8 @@ package safesql
 
 import (
 	"cmp"
+	"errors"
+	"maps"
 	"slices"
 )
 
@@ -37,9 +39,13 @@ type ColumnRef struct {
 
 // Refs returns the column references of the condition clauses of sql, in source order: WHERE, every JOIN
 // condition at any nesting depth, HAVING and ORDER BY of each SELECT scope, subqueries and CTEs included.
-// The select list and GROUP BY are not collected. A multi-statement text is read as its first statement.
+// The select list and GROUP BY are not collected. A multi-statement text is read as its first statement. A NATURAL JOIN
+// is an error: the text does not name the columns that it compares.
 func Refs(sql string) ([]ColumnRef, error) {
 	c, err := collect(sql)
+	if c.natural {
+		err = errors.New("the columns of a NATURAL JOIN are not known: name them with USING or ON")
+	}
 	slices.SortStableFunc(c.refs, func(a, b ColumnRef) int { return cmp.Compare(a.Pos, b.Pos) })
 	return c.refs, err
 }
@@ -58,9 +64,10 @@ type refScope struct {
 }
 
 type refCollector struct {
-	ctes map[string]bool
-	refs []ColumnRef
-	rels []RelRef
+	ctes    map[string]bool // those that the current scope sees
+	refs    []ColumnRef
+	rels    []RelRef
+	natural bool // sql has a NATURAL JOIN
 }
 
 // collect walks the first statement of sql. On an error, it has collected nothing.
@@ -77,17 +84,23 @@ func collect(sql string) (*refCollector, error) {
 
 // selectStmt collects one SELECT scope. Set operations and CTEs are scopes of their own.
 func (c *refCollector) selectStmt(body map[string]any, parent *refScope) {
+	defer func(outer map[string]bool) { c.ctes = outer }(c.ctes)
+	c.ctes = maps.Clone(c.ctes)
 	with, _ := body["withClause"].(map[string]any)
 	ctes := list(with["ctes"])
-	for _, n := range ctes {
-		_, cte := node(n)
-		c.ctes[str(cte["ctename"])] = true
+	if with["recursive"] == true {
+		for _, n := range ctes {
+			_, cte := node(n)
+			c.ctes[str(cte["ctename"])] = true
+		}
 	}
 	for _, n := range ctes {
 		_, cte := node(n)
 		if q, b := node(cte["ctequery"]); q == "SelectStmt" {
 			c.selectStmt(b, nil)
 		}
+		// Without RECURSIVE, the name inside its own query is the table: WITH orders AS (SELECT * FROM orders).
+		c.ctes[str(cte["ctename"])] = true
 	}
 	if left, ok := body["larg"].(map[string]any); ok { // a set operation
 		right, _ := body["rarg"].(map[string]any)
@@ -117,9 +130,16 @@ func (c *refCollector) fromItem(n any, sc *refScope, quals, subs *[]any) {
 	rel := RelRef{Alias: str(alias["aliasname"])}
 	switch name {
 	case "JoinExpr":
+		first := len(sc.rels)
 		c.fromItem(body["larg"], sc, quals, subs)
 		c.fromItem(body["rarg"], sc, quals, subs)
 		*quals = append(*quals, body["quals"])
+		c.natural = c.natural || body["isNatural"] == true
+		for _, column := range names(body["usingClause"]) {
+			for _, r := range sc.rels[first:] { // the parser gives no position for the column: take the one of the table before it
+				c.refs = append(c.refs, ColumnRef{Column: column, Use: UseEq, Pos: int(firstLocation(body["rarg"])), Rels: []RelRef{r}})
+			}
+		}
 		return
 	case "RangeVar":
 		rel.Schema, rel.Name = str(body["schemaname"]), str(body["relname"])

@@ -216,9 +216,17 @@ func (r replicationResult) render(s *section) {
 		receiverMsg, receiverCode = errText(r.ReceiverErr)
 		receiverMsg = cmp.Or(receiverMsg, receiverCode)
 	}
+	var lag time.Duration
+	if r.Lag != nil {
+		lag = time.Duration(*r.Lag * float64(time.Second))
+	}
+	limit := maxLag + time.Duration(r.Delay*float64(time.Second))
 	switch {
 	case !r.Replica:
 		s.facts = fmt.Sprintf("primary, %d replicas, %d slots", r.Replicas, r.Slots)
+		if lag > maxLag {
+			s.add("a replica is %s behind (threshold %s), which is normal only if it sets recovery_min_apply_delay", format.Duration(lag), format.Duration(maxLag))
+		}
 	case r.ReceiverErr == nil && !r.Streaming:
 		s.add("replica is not streaming from its primary")
 	default:
@@ -226,18 +234,23 @@ func (r replicationResult) render(s *section) {
 		if r.ReceiverErr == nil {
 			s.facts += ", streaming"
 		}
-		if r.Lag != nil && *r.Lag == 0 {
+		switch {
+		case r.Lag == nil:
+			s.facts += ", lag unknown"
+		case lag == 0:
 			s.facts += ", lag 0"
-		} else if r.Lag != nil {
-			lag := time.Duration(*r.Lag * float64(time.Second))
+		default:
 			s.facts += ", lag " + format.Duration(lag)
-			if lag > maxLag+time.Duration(r.Delay*float64(time.Second)) {
-				s.add("replica is %s behind its primary (threshold %s)", format.Duration(lag), format.Duration(maxLag))
-			}
+		}
+		if lag > limit {
+			s.add("replica is %s behind its primary (threshold %s)", format.Duration(lag), format.Duration(limit))
 		}
 		if receiverCode == "0A000" {
 			s.facts += ", receiver state not available: " + receiverMsg
 		}
+	}
+	if r.Paused {
+		s.add("replay is paused on this replica, which shows older and older data: SELECT pg_wal_replay_resume() resumes it")
 	}
 	addAll(s, "inactive slot", r.Inactive, func(sl inactiveSlot) string {
 		text := fmt.Sprintf("inactive slot %s (%s)", sl.Name, sl.Type)

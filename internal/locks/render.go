@@ -78,7 +78,7 @@ func renderLocks(s snapshot, cfg *config.Config, maxBytes int) (string, error) {
 }
 
 func (r row) hidden() bool {
-	return r.Waiting == nil || r.State == nil || r.TxAge == nil || r.Query == nil
+	return r.Waiting == nil || r.Blocking != 0 && (r.State == nil || r.TxAge == nil || r.Query == nil)
 }
 
 // namedChains caps how many chains the note names. format.Render refuses the whole result when the prefix
@@ -88,13 +88,17 @@ func (r row) hidden() bool {
 const namedChains = 5
 
 // chainNote names each chain by its root, its state and the age of its transaction, longest-held first.
-// A root whose details are hidden keeps its pid and its count of waiting sessions.
+// A root whose details are hidden keeps its pid and its count of waiting sessions. pg_blocking_pids returns 0 for a
+// prepared transaction, which has no session to end.
 func chainNote(chains []chain) string {
 	var parts []string
 	for _, c := range chains[:min(len(chains), namedChains)] {
 		p := fmt.Sprintf("root pid %d", c.Blocking)
 		if c.State != nil && c.TxAge != nil {
 			p += ", " + format.Field(*c.State) + " for " + format.Field(*c.TxAge)
+		}
+		if c.Blocking == 0 {
+			p += " (a prepared transaction of pg_prepared_xacts, ended by COMMIT PREPARED or ROLLBACK PREPARED)"
 		}
 		parts = append(parts, p+", "+format.Count(c.waiting, "session", "sessions")+" waiting")
 	}

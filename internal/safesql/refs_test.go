@@ -40,7 +40,10 @@ func TestRefs(t *testing.T) {
 		"WITH c AS (SELECT * FROM t WHERE p = 1) SELECT * FROM c JOIN u ON c.id = u.id WHERE n = 1": "p:eq[t] c.id:eq[/c] u.id:eq[u] n:eq[/c,u]",
 		"SELECT * FROM a JOIN (SELECT id FROM b) s ON s.id = a.id":                                  "s.id:eq[/s] a.id:eq[a]",
 		"SELECT * FROM a WHERE x = 1 UNION SELECT * FROM b WHERE y = 1":                             "x:eq[a] y:eq[b]",
-		"SELECT * FROM t WHERE db.s.t.c = 1 GROUP BY a HAVING count(t.*) > 1":                       "",
+		// USING compares a column of each side, and the parser gives the position of the table before it.
+		"SELECT * FROM a JOIN b USING (x, y) WHERE z = 1":                     "b USING (x:eq[a] b USING (x:eq[b] b USING (x, y:eq[a] b USING (x, y:eq[b] z:eq[a,b]",
+		"SELECT * FROM a CROSS JOIN b LEFT JOIN c d USING (x)":                "c d USING (x:eq[a] c d USING (x:eq[b] c d USING (x:eq[c/d]",
+		"SELECT * FROM t WHERE db.s.t.c = 1 GROUP BY a HAVING count(t.*) > 1": "",
 		"": "", "DELETE FROM t WHERE a = 1": "",
 	} {
 		refs, err := Refs(sql)
@@ -54,12 +57,20 @@ func TestRefs(t *testing.T) {
 	}
 	_, err := Refs("SELEC 1")
 	test.Err(t, err, "syntax error")
+	_, err = Refs("SELECT * FROM a WHERE EXISTS (SELECT 1 FROM b NATURAL JOIN c)")
+	test.Err(t, err, "the columns of a NATURAL JOIN are not known: name them with USING or ON")
 }
 
 func TestRelations(t *testing.T) {
 	for sql, want := range map[string]string{
 		"SELECT 1": "", "SELECT * FROM pg_catalog.pg_class c JOIN b ON true": "pg_catalog.pg_class/c,b",
 		"WITH c AS (SELECT * FROM t) SELECT * FROM c": "t,/c",
+		// A CTE with the name of the table that it reads.
+		"WITH t AS (SELECT * FROM t) SELECT * FROM t":                                      "t,/t",
+		"WITH t AS (SELECT 1), u AS (SELECT * FROM t) SELECT * FROM u":                     "/t,/u",
+		"WITH RECURSIVE t AS (SELECT 1 UNION ALL SELECT * FROM t) TABLE t":                 "/t,/t",
+		"SELECT * FROM (WITH t AS (SELECT 1) TABLE t) s, t WHERE EXISTS (TABLE public.t)":  "/s,t,/t,public.t",
+		"WITH t AS (SELECT 1) SELECT * FROM (WITH u AS (TABLE t) TABLE u) s UNION TABLE t": "/s,/t,/u,/t",
 	} {
 		rels, err := Relations(sql)
 		test.NoErr(t, err)

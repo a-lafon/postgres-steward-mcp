@@ -26,7 +26,7 @@ SELECT
         WHERE k.ord <= i.indnkeyatts
         ORDER BY k.ord
     ) AS key_opts,
-    i.indisunique AS "unique",
+    i.indisunique OR i.indisexclusion AS "unique", -- an index that enforces a constraint is never redundant
     i.indisprimary AS "primary",
     i.indisvalid AS valid,
     coalesce(i.indexprs::text, '') AS exprs,

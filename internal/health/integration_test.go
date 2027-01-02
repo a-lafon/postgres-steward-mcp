@@ -34,8 +34,10 @@ const (
 )
 
 func TestHealthyDatabase(t *testing.T) {
-	// A sequence never used has no value to report.
-	dsn := testpg.Fresh(t, "CREATE SEQUENCE unused_seq", "GRANT SELECT ON SEQUENCE unused_seq TO pgdba_ro")
+	// A sequence never used has no value to report, and the index of an exclusion constraint has a use without any scan,
+	// even when another index has the same first column.
+	dsn := testpg.Fresh(t, "CREATE SEQUENCE unused_seq", "GRANT SELECT ON SEQUENCE unused_seq TO pgdba_ro",
+		"CREATE TABLE booking (room int, id int, UNIQUE (room, id), EXCLUDE USING btree (room WITH =))")
 	test.Like(t, testmcp.New(t, Register, dsn).OK(t, "analyze_db_health", nil), `index        OK (bloat: no btree index of 100 MB or more to check)
 connection   OK (cluster: <n> of <n> client connections used, <n> idle in transaction)
 vacuum       OK

@@ -19,6 +19,8 @@ const child = spawn(bin, process.argv.slice(2), {
   env: { ...process.env, POSTGRES_STEWARD_MCP_LAUNCHER: "npm" },
 });
 // A signal sent to this process alone would leave the server running.
-for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
+for (const signal of ["SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
+// Ctrl-C reaches both processes: sent again, it would interrupt setup while it puts back what it has changed.
+process.on("SIGINT", () => {});
 child.on("error", (err) => { throw err; });
 child.on("exit", (code) => process.exit(code ?? 1));

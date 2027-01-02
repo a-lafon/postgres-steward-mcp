@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/a-lafon/postgres-steward-mcp/internal/db"
 )
 
 // pgpassPath returns the pgpass file the driver reads: PGPASSFILE, else %APPDATA%\postgresql\pgpass.conf on
@@ -90,7 +92,7 @@ func readPgpass(path string, key [4]string) (password *string, others []string, 
 func pgpassKey(dsn string) ([4]string, error) {
 	pc, err := pgconn.ParseConfig(dsn)
 	if err != nil {
-		return [4]string{}, fmt.Errorf("parse database URI: %w", err)
+		return [4]string{}, db.ParseError(err)
 	}
 	host := pc.Host
 	if network, _ := pgconn.NetworkAddress(pc.Host, pc.Port); network == "unix" {

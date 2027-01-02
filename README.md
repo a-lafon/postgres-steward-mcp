@@ -248,7 +248,7 @@ Store the password in ~/.pgpass? [Y/n]
     }
   }
 }
-✓ Skills: copy each directory of https://github.com/a-lafon/postgres-steward-mcp/tree/v1.0.0/skills into the skills directory of your client, if it reads Agent Skills
+✓ Skills: copy each directory of https://github.com/a-lafon/postgres-steward-mcp/tree/v1.2.0/skills into the skills directory of your client, if it reads Agent Skills
 ```
 
 With the Cursor CLI (`cursor-agent`), for example, put the entry in `~/.cursor/mcp.json`; `cursor-agent mcp list` then shows it.

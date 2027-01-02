@@ -52,7 +52,7 @@ type column struct {
 }
 
 type constraint struct {
-	Name, Type, Def     string // Type is the contype: p, f or c
+	Name, Type, Def     string // Type is the contype: p, f, c or x
 	Columns             []string
 	RefSchema, RefTable zeronull.Text
 	RefColumns          []string
@@ -70,8 +70,9 @@ type reference struct {
 }
 
 type trigger struct {
-	Name string
-	Type int32 // pg_trigger.tgtype bit mask
+	Name    string
+	Type    int32  // pg_trigger.tgtype bit mask
+	Enabled string // pg_trigger.tgenabled: O, D, R or A
 }
 
 type partition struct{ Schema, Name, Bound string }
