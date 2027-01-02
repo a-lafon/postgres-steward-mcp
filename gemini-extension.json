@@ -1,11 +1,11 @@
 {
   "name": "postgres-steward",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "PostgreSQL MCP server you can point at production, with four DBA skills: slow queries, index audit, incidents and migration review. Read-only by default.",
   "mcpServers": {
     "postgres-steward": {
       "command": "npx",
-      "args": ["-y", "postgres-steward-mcp@1.2.0"]
+      "args": ["-y", "postgres-steward-mcp@1.2.1"]
     }
   },
   "settings": [
