@@ -113,9 +113,10 @@ func TestSkipped(t *testing.T) {
 		"No index recommendation: no candidate lowers the workload cost by at least 10%.\n"+
 			"Workload cost <n> (1 query, 6 candidates evaluated), <ms>\nSkipped: "+strings.Join(skipped, "; ")+"\n")
 	test.Equal(t, testmcp.New(t, Register, "--access-mode=unrestricted", dsn).OK(t, "analyze_query_indexes",
-		`{"queries":["DELETE FROM t","SELECT 1; SELECT 2","SELEC","WITH x AS (SELECT 1) SELECT * FROM x"]}`),
+		`{"queries":["DELETE FROM t","SELECT 1; SELECT 2","SELEC","WITH x AS (SELECT 1) SELECT * FROM x","SELECT * FROM t NATURAL JOIN t u"]}`),
 		"No index recommendation: the queries have no column in WHERE, JOIN, HAVING or ORDER BY that an index could serve.\n"+
-			`Skipped: Q1 (not a single SELECT); Q2 (not a single SELECT); Q3 (syntax error: syntax error at or near "SELEC" (position 1))`+"\n")
+			`Skipped: Q1 (not a single SELECT); Q2 (not a single SELECT); Q3 (syntax error: syntax error at or near "SELEC" (position 1)); `+
+			"Q5 (the columns of a NATURAL JOIN are not known: name them with USING or ON)\n")
 }
 
 // Each step repairs what the call before complained about.

@@ -44,6 +44,8 @@ func TestChains(t *testing.T) {
 			"4 chains, root pid 7, active for 303s, 1 session waiting; root pid 1, active for 12s, 1 session waiting; root pid 3, 1 session waiting; root pid 5, 1 session waiting"},
 		{"a session with two direct blockers counts once", []row{wait(3, 1, 0), wait(3, 2, 0), wait(2, 1, 0)}, []int32{1, 1, 1},
 			"1 chain, root pid 1, 2 sessions waiting"},
+		{"a prepared transaction", []row{wait(3, 0, 0)}, []int32{0},
+			"1 chain, root pid 0 (a prepared transaction of pg_prepared_xacts, ended by COMMIT PREPARED or ROLLBACK PREPARED), 1 session waiting"},
 		{"a session waiting for itself", []row{wait(1, 1, 5)}, []int32{1}, "1 chain, root pid 1, active for 5s, 1 session waiting"},
 		// The walk stops at the last distinct blocker instead of looping. No row of a group names its root as the
 		// blocker, so the state and age of the root come from the row of another group.
@@ -104,6 +106,10 @@ func TestRender(t *testing.T) {
 		hide(&one.rows[0])
 		test.Contains(t, render(t, one), "\n"+note+lockHeader)
 	}
+
+	prepared := snap(wait(1, 0, 0)) // no grant shows the session that it does not have
+	prepared.rows[0].HasStats = false
+	test.Lacks(t, render(t, prepared), "session details hidden")
 
 	hidden := session{PID: 1, Hidden: true, Role: "pgdba_ro"}
 	test.Equal(t, render(t, snapshot{sessions: []session{hidden, hidden, hidden}}), "-- no lock wait in progress\n-- open transactions, oldest first\n"+

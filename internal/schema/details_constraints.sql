@@ -1,4 +1,4 @@
--- $1 relation oid. Primary keys, foreign keys and checks of that relation only (never joined by name).
+-- $1 relation oid. Primary keys, foreign keys, checks and exclusions of that relation only (never joined by name).
 SELECT con.conname::text AS name,
        con.contype::text AS type,
        pg_get_constraintdef(con.oid) AS def,
@@ -13,5 +13,5 @@ SELECT con.conname::text AS name,
 FROM pg_constraint con
 LEFT JOIN pg_class rc ON rc.oid = con.confrelid
 LEFT JOIN pg_namespace rn ON rn.oid = rc.relnamespace
-WHERE con.conrelid = $1::oid AND con.contype IN ('p', 'f', 'c')
+WHERE con.conrelid = $1::oid AND con.contype IN ('p', 'f', 'c', 'x')
 ORDER BY con.conname COLLATE "C"

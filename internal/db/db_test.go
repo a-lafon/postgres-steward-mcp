@@ -87,9 +87,13 @@ func TestNewRefusals(t *testing.T) {
 	_, err := newDB(t, "postgres://u@h/db?sslmod=verify-full")
 	test.Err(t, err, `database URI: "sslmod" is not a connection option; the TLS options are `)
 	test.Equal(t, open(t, "postgres://u@h/db?sslmode=verify-full").pool.Config().ConnConfig.TLSConfig.InsecureSkipVerify, false)
-	_, err = newDB(t, "postgres://u:s3cret@h:notaport/db")
-	test.Err(t, err, "parse database URI: ")
-	test.Lacks(t, fmt.Sprint(err), "s3cret")
+	for _, dsn := range []string{"postgres://u:s3cret@h:notaport/db", "host=h password = s3cret port=notaport", "password = 's3`cret' port=x"} {
+		_, err = newDB(t, dsn)
+		test.Err(t, err, "parse database URI: invalid port")
+		test.Lacks(t, fmt.Sprint(err), "s3", "cret")
+	}
+	_, err = newDB(t, "host=h password=s3 cret port=5432")
+	test.Err(t, err, "parse database URI: it must be key=value pairs, with quotes around a value that holds a space")
 }
 
 func TestRetryable(t *testing.T) {

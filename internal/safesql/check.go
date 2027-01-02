@@ -107,7 +107,8 @@ const (
 
 // activity maps the relations and functions that return other sessions' query texts, as path.Match
 // patterns of a lowercase name in any schema, to the tools that answer what they are read for. The views
-// and functions of pg_stat_statements, pg_stat_monitor and pg_qualstats share their names.
+// and functions of pg_stat_statements, pg_stat_monitor and pg_qualstats share their names. The views of Citus
+// show the sessions of every node.
 var activity = []struct{ pattern, hint string }{
 	{"pg_stat_activity", sessionsHint},
 	{"pg_stat_get_activity", sessionsHint},
@@ -115,6 +116,9 @@ var activity = []struct{ pattern, hint string }{
 	{"pg_stat_statements", statementsHint},
 	{"pg_stat_monitor*", statementsHint},
 	{"pg_qualstats*", statementsHint},
+	{"citus_*stat_activity", sessionsHint},
+	{"citus_lock_waits", sessionsHint},
+	{"citus_stat_statements", statementsHint},
 }
 
 // activityRef returns the refusal of the first relation under n, or else of the first of calls, that activity

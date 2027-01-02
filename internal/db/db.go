@@ -183,11 +183,24 @@ func (c *cached[T]) set(v T) {
 	c.v, c.read = v, time.Now()
 }
 
+// ParseError is the error of a connection URI that the driver cannot read, without the URI that its message quotes: the
+// driver misses a password there, as in "password = secret".
+func ParseError(err error) error {
+	text := err.Error()
+	if i := strings.LastIndex(text, "`: "); i >= 0 {
+		text = text[i+3:]
+	}
+	if strings.HasPrefix(text, "failed to parse as keyword/value") { // it names a word, which can be a part of the password
+		text = "it must be key=value pairs, with quotes around a value that holds a space"
+	}
+	return errors.New("parse database URI: " + text)
+}
+
 // New builds the pool. It opens no connection: the first one is opened by the first call.
 func New(cfg *config.Config) (*DB, error) {
 	pc, err := pgxpool.ParseConfig(cfg.DSN)
 	if err != nil {
-		return nil, fmt.Errorf("parse database URI: %w", err)
+		return nil, ParseError(err)
 	}
 	pc.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
 	pc.ConnConfig.MaxProtocolMessageBodyLen = MaxRowBytes

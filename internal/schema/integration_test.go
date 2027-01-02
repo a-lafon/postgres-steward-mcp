@@ -264,3 +264,51 @@ func TestDetailsCutBetweenLines(t *testing.T) {
 		t.Errorf("%d bytes:\n%s", len(cut), cut)
 	}
 }
+
+// What the catalog says apart: the column that limits its sequence, the foreign table, the foreign key that the older
+// rows were not checked against.
+func TestLimitsAndForeignTables(t *testing.T) {
+	c := testmcp.New(t, Register, testpg.Fresh(t, `
+		CREATE SCHEMA s;
+		CREATE TABLE s.small (id smallint PRIMARY KEY);
+		CREATE SEQUENCE s.wide OWNED BY s.small.id;
+		SELECT setval('s.wide', 32050);
+		CREATE TABLE s.child (small_id smallint);
+		ALTER TABLE s.child ADD FOREIGN KEY (small_id) REFERENCES s.small NOT VALID;
+		CREATE FOREIGN DATA WRAPPER w;
+		CREATE SERVER far FOREIGN DATA WRAPPER w;
+		CREATE FOREIGN TABLE s.remote (id integer) SERVER far;
+		CREATE TABLE s.booking (during tstzrange, CONSTRAINT one_at_a_time EXCLUDE USING gist (during WITH &&));
+		CREATE TRIGGER a BEFORE UPDATE ON s.booking FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger();
+		CREATE TRIGGER b BEFORE UPDATE ON s.booking FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger();
+		ALTER TABLE s.booking DISABLE TRIGGER a, ENABLE REPLICA TRIGGER b;
+		GRANT USAGE ON SCHEMA s TO pgdba_ro;
+		GRANT SELECT ON ALL TABLES IN SCHEMA s TO pgdba_ro;
+		GRANT SELECT ON ALL SEQUENCES IN SCHEMA s TO pgdba_ro;`))
+	for _, tt := range []struct{ tool, args, want string }{
+		{"list_objects", `{"schema_name":"s","object_type":"sequence"}`, "name,data_type,last_value,max_value,used\nwide,bigint,32050,32767,97.8%\n-- 1 row, <ms>\n"},
+		{"get_object_details", `{"schema_name":"s","object_name":"wide","object_type":"sequence"}`, "sequence s.wide: bigint, start 1, increment 1, min 1, " +
+			"max 9223372036854775807, no cycle, last value 32050 (97.8% used of what its column can hold), owned by small.id"},
+		{"list_objects", `{"schema_name":"s"}`, `name,kind,rows,size
+booking,table,\N,<size>
+child,table,\N,0 bytes
+remote,foreign table,\N,0 bytes
+small,table,\N,<size>
+-- 4 rows, <ms>
+`},
+		{"get_object_details", `{"schema_name":"s","object_name":"remote"}`, "foreign table s.remote: rows unknown, 0 bytes\n  id integer"},
+		{"get_object_details", `{"schema_name":"s","object_name":"child"}`, "table s.child: rows unknown, 0 bytes\n  small_id smallint → small(id) NOT VALID"},
+		{"get_object_details", `{"schema_name":"s","object_name":"booking"}`, `table s.booking: rows unknown, <size> + <size> indexes
+  during tstzrange
+indexes:
+  one_at_a_time gist (during)
+exclusion constraints:
+  one_at_a_time EXCLUDE USING gist (during WITH &&)
+triggers:
+  a BEFORE UPDATE FOR EACH ROW DISABLED
+  b BEFORE UPDATE FOR EACH ROW ENABLED REPLICA`},
+	} {
+		test.Like(t, c.OK(t, tt.tool, tt.args), tt.want, tt.args)
+	}
+	test.Match(t, c.OK(t, "list_schemas", nil), `(?m)^s,\w+,user,4$`)
+}

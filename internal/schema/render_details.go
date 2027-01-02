@@ -62,6 +62,9 @@ func rowsText(rows *int64) string {
 func tableLines(d objectDetails, maxCell int) []string {
 	r := d.Relation
 	head := fmt.Sprintf("table %s.%s", d.Schema, d.Name)
+	if r.Kind == "f" {
+		head = "foreign " + head
+	}
 	if r.ParentName != "" {
 		head += fmt.Sprintf(" (partition of %s %s)", qualify(d.Schema, string(r.ParentSchema), string(r.ParentName)), r.Bound)
 	}
@@ -76,12 +79,14 @@ func tableLines(d objectDetails, maxCell int) []string {
 
 	pk := map[string]bool{}
 	fk := map[string]constraint{} // the foreign key written on the line of its column
-	var foreignKeys, indexes, checks, partitions, references, triggers []string
+	var foreignKeys, indexes, checks, exclusions, partitions, references, triggers []string
 	for _, c := range d.Constraints {
 		line := c.Name + " " + format.Shorten(c.Def, maxCell*definitionCells)
 		switch {
 		case c.Type == "c":
 			checks = append(checks, line)
+		case c.Type == "x":
+			exclusions = append(exclusions, line)
 		case c.Type == "p" && len(c.Columns) == 1:
 			pk[c.Columns[0]] = true
 		case c.Type == "f" && len(c.Columns) == 1 && fk[c.Columns[0]].Name == "":
@@ -125,12 +130,13 @@ func tableLines(d objectDetails, maxCell int) []string {
 		references = append(references, qualify(d.Schema, ref.Schema, ref.Table)+columns)
 	}
 	for _, t := range d.Triggers {
-		triggers = append(triggers, t.Name+" "+triggerText(t.Type))
+		triggers = append(triggers, t.Name+" "+triggerText(t.Type)+triggerStates[t.Enabled])
 	}
 
 	lines = appendSection(lines, "foreign keys:", foreignKeys)
 	lines = appendSection(lines, "indexes:", indexes)
 	lines = appendSection(lines, "checks:", checks)
+	lines = appendSection(lines, "exclusion constraints:", exclusions)
 	lines = appendSection(lines, partitionsTitle, partitions)
 	if len(references) > 0 {
 		lines = append(lines, "referenced by: "+strings.Join(references, ", "))
@@ -180,9 +186,17 @@ func columnLine(schema string, c column, pk bool, fk constraint, maxCell int) st
 		if a, ok := fkActions[fk.OnUpdate]; ok {
 			line += " ON UPDATE " + a
 		}
+		for _, state := range []string{" NOT VALID", " NOT ENFORCED"} { // the older rows, or all of them, can break the key
+			if strings.HasSuffix(fk.Def, state) {
+				line += state
+			}
+		}
 	}
 	return line + commentSuffix(c.Comment, maxCell)
 }
+
+// triggerStates names the pg_trigger.tgenabled codes of a trigger that an ordinary session does not fire.
+var triggerStates = map[string]string{"D": " DISABLED", "R": " ENABLED REPLICA"}
 
 // triggerText decodes pg_trigger.tgtype: timing, events and level. A table has no INSTEAD OF trigger.
 func triggerText(typ int32) string {
@@ -227,7 +241,11 @@ func sequenceLine(d objectDetails) string {
 	}
 	last := "last value unknown"
 	if s.LastValue != nil {
-		last = fmt.Sprintf("last value %d (%s used)", *s.LastValue, sequenceUsed(*s.LastValue, s.Min, s.Max, s.Increment))
+		lo, hi, of := s.Min, s.Max, ""
+		if s.ColumnMax != nil && (*s.ColumnMax < hi || *s.ColumnMin > lo) {
+			lo, hi, of = max(lo, *s.ColumnMin), min(hi, *s.ColumnMax), " of what its column can hold"
+		}
+		last = fmt.Sprintf("last value %d (%s used%s)", *s.LastValue, sequenceUsed(*s.LastValue, lo, hi, s.Increment), of)
 	}
 	line := fmt.Sprintf("sequence %s.%s: %s, start %d, increment %d, min %d, max %d, %s, %s",
 		d.Schema, d.Name, s.DataType, s.Start, s.Increment, s.Min, s.Max, cycle, last)

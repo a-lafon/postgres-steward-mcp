@@ -1,5 +1,5 @@
 -- Index list shared by the invalid and duplicate checks. Adapted from crystaldba/postgres-mcp 0.3.0 (PgHero):
--- key columns come from pg_index.indkey and pg_attribute instead of parsing pg_get_indexdef; INCLUDE columns are left out.
+-- key columns come from pg_index.indkey and pg_attribute instead of parsing pg_get_indexdef.
 SELECT
     ui.schemaname AS schema,
     t.relname AS table,
@@ -12,6 +12,13 @@ SELECT
         WHERE k.ord <= i.indnkeyatts
         ORDER BY k.ord
     ) AS columns,
+    ARRAY(
+        SELECT a.attname::text
+        FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum
+        WHERE k.ord > i.indnkeyatts
+        ORDER BY k.ord
+    ) AS included,
     -- per key column: operator class, collation and options (DESC, NULLS FIRST) oids, which the duplicate check compares
     ARRAY(
         SELECT k.opc::text || '/' || k.coll::text || '/' || k.opt::text
@@ -19,7 +26,7 @@ SELECT
         WHERE k.ord <= i.indnkeyatts
         ORDER BY k.ord
     ) AS key_opts,
-    i.indisunique AS "unique",
+    i.indisunique OR i.indisexclusion AS "unique", -- an index that enforces a constraint is never redundant
     i.indisprimary AS "primary",
     i.indisvalid AS valid,
     coalesce(i.indexprs::text, '') AS exprs,

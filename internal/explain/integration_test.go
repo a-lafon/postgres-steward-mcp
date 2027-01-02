@@ -55,6 +55,10 @@ Hypothetical indexes used: none (the planner did not choose them)
 	test.Match(t, c.OK(t, "explain_query", `{"sql":"SELECT * FROM events ORDER BY payload","analyze":true}`),
 		`^Total cost [\d.]+, estimated rows 200k, actual rows 200k, execution [\d.]+ m?s$`,
 		`^-> Sort: [\d.]+% of time, rows 200k \(actual 200k\)\n   WARNING: sort spilled to disk \(\d+ MB\); raise work_mem or add an index that provides the order$`)
+	// A CTE is read to its end, as the plan of an EXISTS is not.
+	test.Contains(t, c.OK(t, "explain_query", `{"sql":"WITH w AS MATERIALIZED (SELECT * FROM events WHERE kind = 'none') SELECT count(*) FROM w","analyze":true}`),
+		"WARNING: sequential scan of ~200k rows returns ~0;")
+	test.Lacks(t, c.OK(t, "explain_query", `{"sql":"SELECT EXISTS (SELECT 1 FROM events WHERE payload IS NOT NULL)","analyze":true}`), "WARNING")
 	// A position counts from the start of the caller's text, not of the EXPLAIN or the PREPARE around it.
 	for _, where := range []string{"", " WHERE account_id = $1"} {
 		test.Equal(t, c.Fails(t, "explain_query", `{"sql":"SELECT nme FROM events`+where+`"}`), "ERROR: column \"nme\" does not exist (SQLSTATE 42703)\nPOSITION: 8")

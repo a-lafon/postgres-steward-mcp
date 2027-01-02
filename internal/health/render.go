@@ -69,8 +69,7 @@ func (r indexResult) render(s *section) {
 			root, pattern := same[0].pattern()
 			return fmt.Sprintf("duplicate on %d partitions of %s: %s; e.g. %s", len(same), root, pattern, ix.Table)
 		}
-		return fmt.Sprintf("duplicate: %s.%s (%s) covered by %s.%s (%s)",
-			ix.Schema, ix.Name, strings.Join(ix.Columns, ", "), cov.Schema, cov.Name, strings.Join(cov.Columns, ", "))
+		return fmt.Sprintf("duplicate: %s.%s%s covered by %s.%s%s", ix.Schema, ix.Name, ix.columns(), cov.Schema, cov.Name, cov.columns())
 	})
 	addAll(s, "bloated", r.Bloated, func(b bloatedIndex) string {
 		return fmt.Sprintf("bloated: %s.%s on %s.%s, ~%s wasted of %s", b.Schema, b.Name, b.Schema, b.Table, format.Size(b.Wasted), format.Size(b.Size))
@@ -143,8 +142,17 @@ func byPartition[T any](found []T, pattern func(T) (root, text string)) [][]T {
 }
 
 func (d dupPair) pattern() (root, text string) {
-	return d.Index.Root, fmt.Sprintf("%s (%s) covered by %s (%s)", template(d.Index.Name, d.Index.Table), strings.Join(d.Index.Columns, ", "),
-		template(d.Covering.Name, d.Covering.Table), strings.Join(d.Covering.Columns, ", "))
+	return d.Index.Root, template(d.Index.Name, d.Index.Table) + d.Index.columns() + " covered by " +
+		template(d.Covering.Name, d.Covering.Table) + d.Covering.columns()
+}
+
+// columns is what the index holds, after a space.
+func (ix indexInfo) columns() string {
+	text := " (" + strings.Join(ix.Columns, ", ") + ")"
+	if len(ix.Included) > 0 {
+		text += " INCLUDE (" + strings.Join(ix.Included, ", ") + ")"
+	}
+	return text
 }
 
 func (u unusedIndex) pattern() (root, text string) {
@@ -156,8 +164,9 @@ func template(name, table string) string { return strings.ReplaceAll(name, table
 
 func (r connectionResult) render(s *section) {
 	total, idle := format.Approx(r.Total), format.Approx(r.IdleInTx)
-	if r.Total > maxConnections {
-		s.add("%s connections (threshold %s)", total, format.Approx(maxConnections))
+	if float64(r.Total) > maxConnectionsUsed*float64(r.Limit) {
+		s.add("%s of %s client connections used (threshold %.0f%%; the limit is max_connections minus the reserved ones)",
+			total, format.Approx(r.Limit), maxConnectionsUsed*100)
 	}
 	if r.IdleInTx > maxIdleInTx {
 		s.add("%s idle in transaction (threshold %s)", idle, format.Approx(maxIdleInTx))
@@ -166,7 +175,7 @@ func (r connectionResult) render(s *section) {
 		s.add("%s of %s sessions hidden, idle in transaction not counted for them: grant pg_read_all_stats to %s to read their state",
 			format.Approx(r.Hidden), total, format.Field(r.Role))
 	}
-	s.facts = fmt.Sprintf("cluster: %s total, %s idle in transaction", total, idle)
+	s.facts = fmt.Sprintf("cluster: %s of %s client connections used, %s idle in transaction", total, format.Approx(r.Limit), idle)
 }
 
 func (r vacuumResult) render(s *section) {
@@ -207,9 +216,17 @@ func (r replicationResult) render(s *section) {
 		receiverMsg, receiverCode = errText(r.ReceiverErr)
 		receiverMsg = cmp.Or(receiverMsg, receiverCode)
 	}
+	var lag time.Duration
+	if r.Lag != nil {
+		lag = time.Duration(*r.Lag * float64(time.Second))
+	}
+	limit := maxLag + time.Duration(r.Delay*float64(time.Second))
 	switch {
 	case !r.Replica:
 		s.facts = fmt.Sprintf("primary, %d replicas, %d slots", r.Replicas, r.Slots)
+		if lag > maxLag {
+			s.add("a replica is %s behind (threshold %s), which is normal only if it sets recovery_min_apply_delay", format.Duration(lag), format.Duration(maxLag))
+		}
 	case r.ReceiverErr == nil && !r.Streaming:
 		s.add("replica is not streaming from its primary")
 	default:
@@ -217,14 +234,23 @@ func (r replicationResult) render(s *section) {
 		if r.ReceiverErr == nil {
 			s.facts += ", streaming"
 		}
-		if r.Lag != nil && *r.Lag == 0 {
+		switch {
+		case r.Lag == nil:
+			s.facts += ", lag unknown"
+		case lag == 0:
 			s.facts += ", lag 0"
-		} else if r.Lag != nil {
-			s.facts += ", lag " + format.Duration(time.Duration(*r.Lag*float64(time.Second)))
+		default:
+			s.facts += ", lag " + format.Duration(lag)
+		}
+		if lag > limit {
+			s.add("replica is %s behind its primary (threshold %s)", format.Duration(lag), format.Duration(limit))
 		}
 		if receiverCode == "0A000" {
 			s.facts += ", receiver state not available: " + receiverMsg
 		}
+	}
+	if r.Paused {
+		s.add("replay is paused on this replica, which shows older and older data: SELECT pg_wal_replay_resume() resumes it")
 	}
 	addAll(s, "inactive slot", r.Inactive, func(sl inactiveSlot) string {
 		text := fmt.Sprintf("inactive slot %s (%s)", sl.Name, sl.Type)

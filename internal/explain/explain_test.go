@@ -1,11 +1,13 @@
 package explain
 
 import (
+	"cmp"
 	"maps"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/a-lafon/postgres-steward-mcp/internal/format"
 	"github.com/a-lafon/postgres-steward-mcp/internal/hypo"
 	"github.com/a-lafon/postgres-steward-mcp/internal/test"
 	"github.com/a-lafon/postgres-steward-mcp/internal/testmcp"
@@ -112,6 +114,37 @@ func TestNodes(t *testing.T) {
 	}
 }
 
+// PostgreSQL gives the cost of one run of the inner side of a nested loop and of a subquery, and puts the cost of all of
+// them in the node above. Each plan costs 1000, of which 10 for the scan of orders.
+func TestRepeatedNodes(t *testing.T) {
+	orders := &hypo.Node{NodeType: "Seq Scan", Relation: "orders", ParentRelationship: "Outer", TotalCost: 10, PlanRows: 50}
+	items := func(relationship string, cost float64) *hypo.Node {
+		return &hypo.Node{NodeType: "Seq Scan", Relation: "items", ParentRelationship: relationship, SubplanName: "SubPlan 1", TotalCost: cost, PlanRows: 4}
+	}
+	sort := &hypo.Node{NodeType: "Sort", ParentRelationship: "Inner", TotalCost: 18, PlanRows: 4, Plans: []*hypo.Node{items("Outer", 16)}}
+	kept := &hypo.Node{NodeType: "Materialize", ParentRelationship: "Inner", TotalCost: 18, PlanRows: 4, Plans: []*hypo.Node{items("Outer", 18)}}
+	for _, tt := range []struct {
+		name string
+		root *hypo.Node
+		want string // node and share of each line
+	}{
+		{"inner side of a nested loop, with what is below it", &hypo.Node{NodeType: "Nested Loop", Plans: []*hypo.Node{orders, sort}}, "items 80.0% Sort 10.0%"},
+		{"never more than the node above has left", &hypo.Node{NodeType: "Nested Loop", Plans: []*hypo.Node{orders, items("Inner", 500)}}, "items 99.0%"},
+		{"a hash join reads its inner side once", &hypo.Node{NodeType: "Hash Join", Plans: []*hypo.Node{orders, items("Inner", 18)}}, "Hash Join 97.2%"},
+		{"a Materialize keeps its rows", &hypo.Node{NodeType: "Nested Loop", Plans: []*hypo.Node{orders, kept}}, "Nested Loop 97.2%"},
+		{"subquery in a filter: for every row read", &hypo.Node{NodeType: "Seq Scan", Filter: "((SubPlan 1) > 5)", PlanRows: 2, Plans: []*hypo.Node{items("SubPlan", 18)}}, "items 100.0%"},
+		{"subquery in the output: for every row returned", &hypo.Node{NodeType: "Seq Scan", Output: []string{"id", "(SubPlan 1)"}, PlanRows: 20, Plans: []*hypo.Node{items("SubPlan", 18)}}, "Seq Scan 64.0% items 36.0%"},
+		{"hashed subquery: once", &hypo.Node{NodeType: "Seq Scan", Filter: "(NOT (hashed SubPlan 1))", PlanRows: 2, Plans: []*hypo.Node{items("SubPlan", 180)}}, "Seq Scan 82.0% items 18.0%"},
+	} {
+		tt.root.TotalCost = 1000
+		var got []string
+		for _, s := range weigh(tt.root, false) {
+			got = append(got, cmp.Or(s.Node.Relation, s.Node.NodeType), format.Percent(s.Share))
+		}
+		test.Equal(t, strings.Join(got, " "), tt.want, tt.name)
+	}
+}
+
 // ran gives n its real figures: rows and ms are those of one loop.
 func ran(n hypo.Node, rows, loops, ms float64) *hypo.Node {
 	n.ActualRows, n.Loops, n.ActualTotalMs = rows, loops, ms
@@ -122,6 +155,54 @@ func TestAnalyzedNodes(t *testing.T) {
 	inner := ran(hypo.Node{NodeType: "Index Scan", PlanRows: 3}, 3, 10, 2)
 	test.Equal(t, report(ran(hypo.Node{NodeType: "Nested Loop", PlanRows: 30, Plans: []*hypo.Node{inner}}, 30, 1, 30), true),
 		"-> Index Scan: 66.7% of time, rows 3 (actual 30)\n-> Nested Loop: 33.3% of time, rows 30 (actual 30)")
+	// PostgreSQL gives the rows that a filter removes per loop too.
+	test.Equal(t, report(ran(hypo.Node{NodeType: "Seq Scan", RowsRemovedByFilter: new(19600.0)}, 400, 50, 1), true),
+		"-> Seq Scan: 100.0% of time, rows 0 (actual 20k), removed by filter 980k\n"+
+			"   WARNING: row estimate off by 400x (estimated 0, actual 400 per loop); statistics may be stale")
+}
+
+// A node that ends before it has returned all its rows, as below a LIMIT, tells nothing of the rows that match.
+func TestStoppedNodes(t *testing.T) {
+	const few, off = "sequential scan of", "row estimate off"
+	scan := func(relationship string, planned, actual float64) *hypo.Node {
+		return ran(hypo.Node{NodeType: "Seq Scan", ParentRelationship: relationship, Schema: "public", Relation: "events", Filter: "(a = 1)", PlanRows: planned}, actual, 1, 10)
+	}
+	above := func(n hypo.Node, rows float64, plans ...*hypo.Node) *hypo.Node {
+		n.Plans = plans
+		n.PlanRows = cmp.Or(n.PlanRows, rows)
+		return ran(n, rows, 1, 10)
+	}
+	limit := hypo.Node{NodeType: "Limit", PlanRows: 20}
+	whole := scan("InitPlan", 50000, 5)
+	whole.Output = []string{"id"}
+	for _, tt := range []struct {
+		name string
+		root *hypo.Node
+		want []string // the warnings
+	}{
+		{"limit reached", above(limit, 20, scan("Outer", 50000, 20)), nil},
+		{"limit not reached: all the rows are read", above(limit, 3, scan("Outer", 50000, 3)), []string{few, off}},
+		{"more rows than estimated, in spite of the limit", above(limit, 20, above(hypo.Node{NodeType: "Unique"}, 20, scan("Outer", 50, 900))), []string{few, off}},
+		{"few rows match: the limit changes nothing", above(limit, 20, scan("Outer", 90, 20)), []string{few}},
+		{"a sort reads them all", above(limit, 20, above(hypo.Node{NodeType: "Sort"}, 20, scan("Outer", 50000, 30))), []string{few, off}},
+		{"so does a hash aggregate", above(limit, 20, above(hypo.Node{NodeType: "Aggregate", Strategy: "Hashed"}, 20, scan("Outer", 50000, 30))), []string{few, off}},
+		{"not a sorted one", above(limit, 20, above(hypo.Node{NodeType: "Aggregate", Strategy: "Sorted"}, 20, scan("Outer", 50000, 30))), nil},
+		{"semi join: one match per row", above(hypo.Node{NodeType: "Nested Loop", JoinType: "Semi"}, 1, scan("Inner", 50000, 1)), nil},
+		{"inner join: every match", above(hypo.Node{NodeType: "Nested Loop", JoinType: "Inner"}, 1, scan("Inner", 50000, 1)), []string{few, off}},
+		{"EXISTS", above(hypo.Node{NodeType: "Result"}, 1, scan("InitPlan", 50000, 1)), nil},
+		{"CTE, ARRAY or NOT IN: every row", above(hypo.Node{NodeType: "Result"}, 1, whole), []string{few, off}},
+	} {
+		var got []string
+		for line := range strings.Lines(report(tt.root, true)) {
+			if _, warning, ok := strings.Cut(line, "WARNING: "); ok {
+				got = append(got, warning)
+			}
+		}
+		test.Equal(t, len(got), len(tt.want), tt.name, " ", got)
+		for i, want := range tt.want {
+			test.Contains(t, got[i], want)
+		}
+	}
 }
 
 func TestUsedIndexes(t *testing.T) {
@@ -145,6 +226,7 @@ func TestWarnings(t *testing.T) {
 	scan := func(table string, rows float64) hypo.Node {
 		return hypo.Node{NodeType: "Seq Scan", Schema: "public", Relation: table, Filter: "(a = 1)", PlanRows: rows}
 	}
+	parallel := func(n hypo.Node) hypo.Node { n.ParallelAware = true; return n }
 	join := func(rows float64) hypo.Node { return hypo.Node{NodeType: "Hash Join", PlanRows: rows} }
 	sort := hypo.Node{NodeType: "Sort", PlanRows: 5, SortSpaceType: "Disk", SortSpaceUsedKB: 2048}
 	for _, tt := range []struct {
@@ -159,6 +241,9 @@ func TestWarnings(t *testing.T) {
 		{scan("small", 1), 0, 0, ""},  // less than 10,000 rows
 		{hypo.Node{NodeType: "Seq Scan", Schema: "public", Relation: "events", PlanRows: 17}, 0, 0, ""}, // no filter
 		{scan("events", 2100), 1990, 1, "sequential scan of ~200k rows returns ~2.0k; an index on the filtered columns may help"},
+		// Each of 50 loops reads the whole table, while those of a parallel scan share one read.
+		{scan("tenk", 90), 90, 50, "sequential scan of ~10k rows returns ~90 per loop; an index on the filtered columns may help"},
+		{parallel(scan("tenk", 90)), 90, 3, ""},
 		{scan("events", 17), 90000, 1, "row estimate off by 5294x (estimated 17, actual 90k); statistics may be stale (ANALYZE public.events)"},
 		{join(10), 100, 1, "row estimate off by 10x (estimated 10, actual 100); statistics may be stale"},
 		{join(11), 100, 1, ""}, // less than 10 times

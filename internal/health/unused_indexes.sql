@@ -17,6 +17,7 @@ INNER JOIN pg_index i ON ui.indexrelid = i.indexrelid
 CROSS JOIN (SELECT coalesce((SELECT stats_reset FROM pg_stat_database WHERE datname = current_database()),
                             pg_postmaster_start_time()) AS since) w
 WHERE NOT indisunique
+    AND NOT indisexclusion
     AND idx_scan <= $1::bigint
 ORDER BY
     pg_relation_size(i.indexrelid) DESC,

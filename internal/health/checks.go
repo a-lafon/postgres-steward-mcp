@@ -55,9 +55,9 @@ func readRow[T any](ctx context.Context, tx pgx.Tx, what, sql string) (T, error)
 
 // connectionResult holds the cluster-wide session counts.
 type connectionResult struct {
-	Total, IdleInTx int64
-	Hidden          int64 // sessions whose state the role may not read
-	Role            string
+	Total, Limit, IdleInTx int64 // Limit: client sessions open to a role without special rights
+	Hidden                 int64 // sessions whose state the role may not read
+	Role                   string
 }
 
 func checkConnection(ctx context.Context, tx pgx.Tx) (result, error) {
@@ -123,10 +123,12 @@ type inactiveSlot struct{ Name, Type, Database zeronull.Text } // Database is ""
 type replicationResult struct {
 	Replica         bool
 	Streaming       bool     // replica only: the WAL receiver is streaming
-	Lag             *float64 // replica only, seconds; nil when unknown
+	Paused          bool     // replica only: someone paused the replay
+	Lag             *float64 // seconds, of the replica furthest behind on a primary; nil when unknown
+	Delay           float64  // recovery_min_apply_delay, the lag in seconds that was asked for
 	Replicas, Slots int64
 	Inactive        []inactiveSlot
-	ReceiverErr     error // replica only: why the receiver state could not be read; Streaming is then unknown
+	ReceiverErr     error // replica only: why the receiver state could not be read; Streaming and Paused are then unknown
 }
 
 func checkReplication(ctx context.Context, tx pgx.Tx) (result, error) {
@@ -134,7 +136,7 @@ func checkReplication(ctx context.Context, tx pgx.Tx) (result, error) {
 	var slot inactiveSlot // empty when there is none
 	// ForEachRow returns the error of Query too.
 	rows, _ := tx.Query(ctx, replicationSQL)
-	_, err := pgx.ForEachRow(rows, []any{&res.Replica, &res.Replicas, &res.Slots, &res.Lag, &slot.Name, &slot.Type, &slot.Database}, func() error {
+	_, err := pgx.ForEachRow(rows, []any{&res.Replica, &res.Replicas, &res.Slots, &res.Lag, &res.Delay, &slot.Name, &slot.Type, &slot.Database}, func() error {
 		if slot.Name != "" {
 			res.Inactive = append(res.Inactive, slot)
 		}
@@ -146,7 +148,7 @@ func checkReplication(ctx context.Context, tx pgx.Tx) (result, error) {
 	// The receiver state runs under its own savepoint: Aurora refuses it, and the rest of the check still stands.
 	if res.Replica {
 		res.ReceiverErr = savepoint(ctx, tx, func(tx pgx.Tx) error {
-			return tx.QueryRow(ctx, walReceiverSQL).Scan(&res.Streaming)
+			return tx.QueryRow(ctx, walReceiverSQL).Scan(&res.Streaming, &res.Paused)
 		})
 	}
 	return res, ctx.Err() // a cancelled call is no failure of the receiver

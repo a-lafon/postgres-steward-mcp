@@ -33,6 +33,7 @@ type query struct {
 
 	n           int // its position, from 1, which names it Q1, Q2, ...
 	rels        []safesql.RelRef
+	refs        []safesql.ColumnRef
 	tables      []*table // of rels, nil for a relation that is not resolved
 	exact       bool     // every relation is a resolved table, so its plan depends on the indexes of q.tables only
 	cost        float64  // the planner's, without any hypothetical index
@@ -71,6 +72,9 @@ func (a *advisor) intake(ctx context.Context, tx pgx.Tx, qs []*query) (kept []*q
 			if _, failed := errors.AsType[*pgconn.PgError](err); failed || err != nil && ctx.Err() != nil {
 				return nil, err
 			}
+		}
+		if err == nil {
+			q.refs, err = safesql.Refs(q.SQL)
 		}
 		if err != nil {
 			q.skipped = err

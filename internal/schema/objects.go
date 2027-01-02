@@ -143,6 +143,9 @@ func requireSchema(ctx context.Context, tx pgx.Tx, name string) error {
 // sequenceUsed returns the share of the sequence range already consumed, e.g. "0.0%". An ascending sequence
 // counts from min toward max, a descending one (negative increment) from max toward min.
 func sequenceUsed(last, minValue, maxValue, increment int64) string {
+	if maxValue <= minValue { // no value left, such as a sequence that starts past what its column holds
+		return format.Percent(1)
+	}
 	// float64 differences: int64 ones overflow on a range wider than 2^63.
 	consumed := float64(last) - float64(minValue)
 	if increment < 0 {

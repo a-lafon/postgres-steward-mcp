@@ -55,7 +55,7 @@ func check(ctx context.Context, dsn string) (report, error) {
 	defer cancel()
 	cc, err := pgx.ParseConfig(dsn)
 	if err != nil {
-		return r, fmt.Errorf("parse database URI: %w", err)
+		return r, db.ParseError(err)
 	}
 	r.app, r.appGiven = db.ApplicationName(cc.RuntimeParams), cc.RuntimeParams["application_name"] != ""
 	// Like the server, send no setting at connection time and keep no prepared statement: a transaction pooler refuses the

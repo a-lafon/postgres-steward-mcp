@@ -27,6 +27,10 @@ type Plan struct {
 // Node is one node of a plan. ActualRows, ActualTotalMs, Loops and the sort space come with ANALYZE.
 type Node struct {
 	NodeType            string   `json:"Node Type"`
+	ParentRelationship  string   `json:"Parent Relationship"`
+	SubplanName         string   `json:"Subplan Name"`
+	Output              []string `json:"Output"`
+	Strategy            string   `json:"Strategy"`
 	ParallelAware       bool     `json:"Parallel Aware"`
 	ScanDirection       string   `json:"Scan Direction"`
 	WorkersPlanned      int      `json:"Workers Planned"`
